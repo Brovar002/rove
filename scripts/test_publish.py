@@ -1,0 +1,111 @@
+"""Exercise the release workflow offline with fake assets and a local gh stub."""
+
+import hashlib
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = (ROOT / ".github/workflows/macos.yml").read_text()
+
+
+def step(name):
+    """Read one literal run block so the tests execute the same commands as CI."""
+    body = WORKFLOW.split(f"        id: {name}\n", 1)[1].split("        run: |\n", 1)[1]
+    lines = []
+    for line in body.splitlines():
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines))
+
+
+STUBS = """
+git() { echo tested; }
+gh() {
+  case "$1 $2" in
+    "api "*) echo "$HEAD_COMMIT" ;;
+    "release view") [[ "$STATE" != missing ]] && echo "$STATE" ;;
+    "release create") printf '%s\\n' "$@" ;;
+    *) exit 99 ;;
+  esac
+}
+"""
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.packages = self.root / "packages"
+        self.packages.mkdir()
+
+    def fixture(self, version):
+        self.tag = "v" + version
+        stem = "Rove-" + version
+        (self.root / "Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
+        source = self.packages / f"{stem}-source.zip"
+        notes = f"## {version} · 2026-01-01\n\n[Guide](docs/guide.md)\n\n## older\n\nEarlier"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr(stem + "/CHANGELOG.md", notes)
+        self.dmg = self.packages / f"{stem}-macos-arm64.dmg"
+        self.dmg.write_bytes(b"fixture")
+        (self.packages / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (source, self.dmg)
+        ))
+
+    def execute(self, name, ok=True, **extra):
+        env = {
+            "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+            "HOME": str(self.root), "RUNNER_TEMP": str(self.root),
+            "GITHUB_OUTPUT": str(self.root / "outputs"),
+            "GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": self.tag,
+            "GITHUB_REPOSITORY": "example/rove", "GITHUB_SERVER_URL": "https://example.invalid",
+            "BUILT_COMMIT": "tested", "HEAD_COMMIT": "tested", "STATE": "missing", **extra,
+        }
+        run = subprocess.run(
+            ["/bin/bash", "-e", "-c", STUBS + step(name)],
+            cwd=self.root if name == "version" else self.packages,
+            env=env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(run.returncode == 0, ok, run.stderr)
+        return run.stdout.splitlines()
+
+    def test_alpha_and_stable(self):
+        for version in ("0.1.0-alpha", "0.1.0"):
+            self.fixture(version)
+            self.execute("version")
+            self.execute("assets")
+            body = (self.root / "notes.md").read_text()
+            self.assertIn(f"/blob/{self.tag}/docs/guide.md", body)
+            self.assertNotIn("Earlier", body)
+            args = self.execute("publish")
+            self.assertEqual(args[:3], ["release", "create", self.tag])
+            self.assertIn("--verify-tag", args)
+            self.assertEqual("--prerelease" in args, "-" in version)
+            self.assertEqual("--latest=false" in args, "-" in version)
+            self.assertEqual(set(args[-3:]), {f.name for f in self.packages.iterdir()})
+            for file in self.packages.iterdir():
+                file.unlink()
+
+    def test_mismatch_and_changed_files(self):
+        self.fixture("0.1.0-alpha")
+        self.execute("version", ok=False, GITHUB_REF_NAME="v0.1.0")
+        self.execute("assets", ok=False, GITHUB_REF_NAME="v0.1.0")
+        self.dmg.write_bytes(b"modified")
+        self.execute("assets", ok=False)
+
+    def test_moved_tags_drafts_and_reruns(self):
+        self.fixture("0.1.0-alpha")
+        self.execute("publish", ok=False, HEAD_COMMIT="changed")
+        self.execute("publish", ok=False, STATE="true")
+        self.assertNotIn("create", self.execute("publish", STATE="false"))
+
+
+if __name__ == "__main__":
+    unittest.main()

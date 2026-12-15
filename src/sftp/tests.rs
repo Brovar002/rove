@@ -1,0 +1,554 @@
+use super::*;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::sync::atomic::AtomicUsize;
+
+static GO: AtomicBool = AtomicBool::new(false);
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct Fixture(pub(crate) PathBuf);
+impl Fixture {
+    pub(crate) fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "rove-sftp-test-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let path = path.canonicalize().unwrap();
+        for dir in ["remote", "local", "dest"] {
+            fs::create_dir(path.join(dir)).unwrap();
+        }
+        Self(path)
+    }
+    pub(crate) fn session(&self) -> Sftp {
+        // Only the local SFTP protocol server. No SSH, credentials, or network.
+        let mut command = Command::new("/usr/libexec/sftp-server");
+        command
+            .env_clear()
+            .args(["-e", "-d"])
+            .arg(self.0.join("remote"))
+            .current_dir(&self.0);
+        Sftp::start(command, &GO).unwrap()
+    }
+    fn assert_clean(&self) {
+        for dir in ["remote", "local", "dest"] {
+            for entry in fs::read_dir(self.0.join(dir)).unwrap() {
+                assert!(
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .as_bytes()
+                        .starts_with(b".rove-sftp-")
+                );
+            }
+        }
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn preview_rechecks_replaced_members_and_accepts_exactly_32_mib() {
+    let f = Fixture::new();
+    let path = f.0.join("remote/preview");
+    let dest = f.0.join("dest");
+    fs::write(&path, b"small").unwrap();
+    let s = f.session();
+    let (_, entries) = s.list(Path::new("."), &GO).unwrap();
+    let listed = &entries[0].path;
+    assert_eq!(entries[0].size, 5);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("nested"), b"must not transfer").unwrap();
+    let no_data = |_| panic!("unexpected preview body");
+    assert!(s.download_preview(listed, &dest, &GO, no_data).is_err());
+    fs::remove_dir_all(&path).unwrap();
+    let limit = 32 * 1024 * 1024;
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(limit + 1).unwrap();
+    assert!(s.download_preview(listed, &dest, &GO, no_data).is_err());
+    assert!(fs::read_dir(&dest).unwrap().next().is_none());
+    file.set_len(limit).unwrap();
+    let mut transferred = 0;
+    s.download_preview(listed, &dest, &GO, |n| transferred = n)
+        .unwrap();
+    assert_eq!(transferred, limit);
+    assert_eq!(fs::metadata(dest.join("preview")).unwrap().len(), limit);
+    f.assert_clean();
+}
+
+#[test]
+fn local_sftp_server_roundtrips_nested_unicode_empty_and_large_members() {
+    let f = Fixture::new();
+    let local = f.0.join("local/Документы");
+    let remote = f.0.join("remote");
+    let dest = f.0.join("dest");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(local.join("empty")).unwrap();
+    let data: Vec<_> = (0..CHUNK * 2 + 37).map(|i| i as u8).collect();
+    fs::write(local.join("привет #1.txt"), &data).unwrap();
+    fs::write(local.join(".dot"), b"").unwrap();
+    let s = f.session();
+    assert!(s.is_connected());
+    let (path, entries) = s.list(Path::new(""), &GO).unwrap();
+    assert_eq!(path, remote);
+    assert!(entries.is_empty());
+    let mut progress = Vec::new();
+    s.upload(&[local], &remote, &GO, |n| progress.push(n))
+        .unwrap();
+    assert_eq!(progress.last(), Some(&(data.len() as u64)));
+    let (path, entries) = s.list(&remote.join("Документы"), &GO).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert!(entries[0].is_dir);
+    assert_eq!(entries[2].name, "привет #1.txt");
+    assert_eq!(entries[2].size, data.len() as u64);
+    s.download(&[path], &dest, &GO, |_| {}).unwrap();
+    assert_eq!(
+        fs::read(dest.join("Документы/привет #1.txt")).unwrap(),
+        data
+    );
+    assert!(dest.join("Документы/empty").is_dir());
+    assert!(dest.join("Документы/.dot").is_file());
+    f.assert_clean();
+}
+
+#[test]
+fn local_sftp_server_preserves_existing_destinations_and_never_follows_links() {
+    let f = Fixture::new();
+    let remote = f.0.join("remote");
+    let local = f.0.join("local");
+    let s = f.session();
+    s.mkdir(&remote.join("dir"), &GO).unwrap();
+    fs::write(remote.join("same"), b"old").unwrap();
+    fs::write(local.join("same"), b"new").unwrap();
+    assert_eq!(
+        s.upload(&[local.join("same")], &remote, &GO, |_| {})
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        s.download(&[remote.join("same")], &local, &GO, |_| {})
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    let (_, entries) = s.list(&remote, &GO).unwrap();
+    let selected = |name| {
+        let entry = entries.iter().find(|e| e.name == name).unwrap();
+        RenameSource::prepare(&remote, entry).unwrap()
+    };
+    assert!(
+        s.rename(&selected("dir"), &remote.join("same"), &GO)
+            .is_err()
+    );
+    s.rename(&selected("same"), &remote.join("другое имя"), &GO)
+        .unwrap();
+    assert_eq!(fs::read(remote.join("другое имя")).unwrap(), b"old");
+    assert_eq!(fs::read(local.join("same")).unwrap(), b"new");
+    symlink("../другое имя", remote.join("dir/link")).unwrap();
+    symlink("same", local.join("link")).unwrap();
+    assert!(s.list(&remote.join("dir"), &GO).unwrap().1[0].is_symlink);
+    assert!(
+        s.download(&[remote.join("dir")], &local, &GO, |_| {})
+            .is_err()
+    );
+    assert!(
+        s.upload(&[local.join("link")], &remote, &GO, |_| {})
+            .is_err()
+    );
+    assert!(!local.join("dir").exists());
+    assert!(!remote.join("link").exists());
+    f.assert_clean();
+}
+
+#[test]
+fn rename_rechecks_the_listed_item_and_canonical_parent() {
+    let f = Fixture::new();
+    let client = f.session();
+    let root = f.0.join("remote");
+    let dir = root.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let old = dir.join("original");
+    let new = dir.join("renamed");
+    fs::write(&old, b"before").unwrap();
+    let listed = client.list(&dir, &GO).unwrap().1.pop().unwrap();
+    let source = RenameSource::prepare(&dir, &listed).unwrap();
+    assert!(RenameSource::prepare(&root, &listed).is_err());
+    let mut missing = listed;
+    missing.modified = None;
+    assert!(RenameSource::prepare(&dir, &missing).is_err());
+    assert!(client.rename(&source, &root.join("other"), &GO).is_err());
+    assert!(
+        client
+            .rename(&source, &new, &AtomicBool::new(true))
+            .is_err()
+    );
+    fs::rename(&old, dir.join("previous")).unwrap();
+    fs::write(&old, b"replaced by another client").unwrap();
+    assert!(client.rename(&source, &new, &GO).is_err());
+    assert_eq!(fs::read(&old).unwrap(), b"replaced by another client");
+    assert!(!new.exists());
+
+    // Keep the exact original attributes, but replace its parent with a link.
+    fs::remove_file(&old).unwrap();
+    fs::rename(dir.join("previous"), &old).unwrap();
+    let moved = root.join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    symlink(&moved, &dir).unwrap();
+    assert!(client.rename(&source, &new, &GO).is_err());
+    assert_eq!(fs::read(&old).unwrap(), b"before");
+    assert!(!new.exists());
+}
+
+#[test]
+fn rename_accepts_folders_and_broken_symlinks_as_links() {
+    let f = Fixture::new();
+    let client = f.session();
+    let root = f.0.join("remote");
+    fs::create_dir(root.join("folder")).unwrap();
+    fs::write(root.join("folder/file"), b"keep").unwrap();
+    symlink("missing", root.join("link")).unwrap();
+    let (_, entries) = client.list(&root, &GO).unwrap();
+    for entry in &entries {
+        let source = RenameSource::prepare(&root, entry).unwrap();
+        let target = root.join(format!("new-{}", entry.name));
+        client.rename(&source, &target, &GO).unwrap();
+    }
+    assert_eq!(fs::read(root.join("new-folder/file")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read_link(root.join("new-link")).unwrap(),
+        Path::new("missing")
+    );
+}
+
+#[test]
+fn download_cleanup_keeps_unrelated_files_on_success_and_cancellation() {
+    let f = Fixture::new();
+    let s = f.session();
+    let source = f.0.join("remote/tree");
+    let data = vec![3; CHUNK + 1];
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::write(source.join("nested/file"), &data).unwrap();
+    for (folder, interrupt) in [("dest", false), ("local", true)] {
+        let dest = f.0.join(folder);
+        let cancel = AtomicBool::new(false);
+        let mut leftover = None;
+        let result = s.download(std::slice::from_ref(&source), &dest, &cancel, |_| {
+            if leftover.is_some() {
+                return;
+            }
+            let stage = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
+            fs::write(stage.join("unrelated"), b"keep").unwrap();
+            if interrupt {
+                fs::write(stage.join("item/nested/added"), b"keep too").unwrap();
+                cancel.store(true, Ordering::Release);
+            }
+            leftover = Some(stage);
+        });
+        let stage = leftover.unwrap();
+        assert_eq!(fs::read(stage.join("unrelated")).unwrap(), b"keep");
+        if interrupt {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(!dest.join("tree").exists());
+            assert!(!stage.join("item/nested/file").exists());
+            assert_eq!(
+                fs::read(stage.join("item/nested/added")).unwrap(),
+                b"keep too"
+            );
+        } else {
+            result.unwrap();
+            assert!(!stage.join("item").exists());
+            assert_eq!(fs::read(dest.join("tree/nested/file")).unwrap(), data);
+        }
+    }
+}
+
+#[test]
+fn replaced_download_payload_is_neither_published_nor_deleted() {
+    let f = Fixture::new();
+    let s = f.session();
+    let source = f.0.join("remote/file");
+    fs::write(&source, b"transfer").unwrap();
+    let dest = f.0.join("dest");
+    let mut leftover = None;
+    let result = s.download(&[source], &dest, &GO, |_| {
+        let stage = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
+        fs::rename(stage.join("item"), stage.join("moved")).unwrap();
+        fs::write(stage.join("item"), b"replacement").unwrap();
+        leftover = Some(stage);
+    });
+    assert!(result.is_err());
+    assert!(!dest.join("file").exists());
+    let stage = leftover.unwrap();
+    assert_eq!(fs::read(stage.join("item")).unwrap(), b"replacement");
+    assert_eq!(fs::read(stage.join("moved")).unwrap(), b"transfer");
+}
+
+#[test]
+fn cancelling_an_upload_reports_staging_when_cleanup_is_incomplete() {
+    let f = Fixture::new();
+    let remote = f.0.join("remote");
+    let file = f.0.join("local/upload");
+    fs::write(&file, vec![2; CHUNK + 1]).unwrap();
+    let s = f.session();
+    let cancel = AtomicBool::new(false);
+    let mut leftover = None;
+    let error = s
+        .upload_with_progress(&[file], &remote, &cancel, |done, _, _| {
+            if done > 0 && leftover.is_none() {
+                let stage = fs::read_dir(&remote)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                fs::write(stage.join("unrelated"), b"keep").unwrap();
+                leftover = Some(stage);
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+    let stage = leftover.unwrap();
+    assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(error.to_string().contains(stage.to_str().unwrap()));
+    assert_eq!(fs::read(stage.join("unrelated")).unwrap(), b"keep");
+    assert!(!remote.join("upload").exists());
+}
+
+#[test]
+fn cancellation_cleans_staging_and_keeps_synchronised_channel_reusable() {
+    let f = Fixture::new();
+    let remote = f.0.join("remote");
+    let local = f.0.join("local");
+    let s = f.session();
+    fs::write(local.join("upload"), vec![2; CHUNK + 37]).unwrap();
+    fs::write(remote.join("download"), vec![3; CHUNK + 39]).unwrap();
+    let cancel = AtomicBool::new(false);
+    let result = s.upload(&[local.join("upload")], &remote, &cancel, |_| {
+        cancel.store(true, Ordering::Release)
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert!(!remote.join("upload").exists());
+    cancel.store(false, Ordering::Release);
+    let result = s.download(&[remote.join("download")], &local, &cancel, |_| {
+        cancel.store(true, Ordering::Release)
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert!(!local.join("download").exists());
+    assert_eq!(s.list(Path::new("."), &GO).unwrap().1.len(), 1);
+    f.assert_clean();
+}
+
+#[test]
+fn cancellation_interrupts_a_stalled_handshake_and_a_busy_mutex() {
+    let f = Fixture::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let mut command = Command::new("/bin/sleep");
+    command.arg("30").env_clear().current_dir(&f.0);
+    let started = Instant::now();
+    let pending = std::thread::spawn(move || Sftp::start(command, &stop));
+    std::thread::sleep(Duration::from_millis(100));
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        pending.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let s = f.session();
+    let _locked = s.lock(&GO).unwrap();
+    assert!(s.is_connected());
+    assert_eq!(
+        s.list(Path::new("."), &cancel).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
+fn validates_remote_names_and_ssh_arguments_without_launching_ssh() {
+    let mut endpoint = Endpoint {
+        host: "workstation".into(),
+        user: String::new(),
+        port: 0,
+    };
+    let command = ssh_command(&endpoint, &Login::Keys).unwrap();
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert!(args.contains(&"StrictHostKeyChecking=yes"));
+    assert!(args.contains(&"BatchMode=yes"));
+    assert!(args.contains(&"ClearAllForwardings=yes"));
+    assert!(!args.contains(&"-p"));
+    assert!(!args.contains(&"-l"));
+    assert!(args.ends_with(&["--", "workstation", "sftp"]));
+    for bad in [
+        "-V",
+        "-oProxyCommand=foo",
+        "host name",
+        "a;ls",
+        "user@a",
+        "x/../../foo",
+    ] {
+        endpoint.host = bad.into();
+        assert!(ssh_command(&endpoint, &Login::Keys).is_err());
+    }
+    endpoint.host = "::1".into();
+    endpoint.port = 2222;
+    endpoint.user = "someone".into();
+    assert!(ssh_command(&endpoint, &Login::Keys).is_ok());
+    endpoint.user = "-o".into();
+    assert!(ssh_command(&endpoint, &Login::Keys).is_err());
+    for bad in ["/", "../foo", "/tmp/../foo", "/tmp/x\0y", "/dir/."] {
+        assert!(remote_entry(Path::new(bad)).is_err());
+    }
+}
+
+#[test]
+fn transfer_totals_exclude_only_nested_private_folders_in_both_directions() {
+    let f = Fixture::new();
+    let local = f.0.join("local");
+    let remote = f.0.join("remote");
+    let dest = f.0.join("dest");
+    let s = f.session();
+    let hidden = [
+        transfer::temporary_name("edit-"),
+        transfer::temporary_name("trash-"),
+        transfer::temporary_name(""),
+        ".rove-operation-1582-1799987654321000000-1".into(),
+        ".rove-sync-backup-18f123456789abcf-0".into(),
+        ".rove-ai-recovery-18f123456789abcf-ab-2".into(),
+        ".rove-rename-18f123456789abcf-1".into(),
+    ];
+    let ordinary_file = transfer::temporary_name("edit-");
+    let keep = [
+        ".git",
+        ".rove-sftp-edit-mine",
+        ".rove-sftp-0123456789abcdef0123456789abcdeg",
+        ".rove-sftp-trash-0123456789abcdef0123456789abcdef-copy",
+        ".rove-ai-recovery-me",
+        ".rove-sync-backup-18f123456789abcf",
+        ".rove-operation-123-456-789",
+    ];
+    for upload in [true, false] {
+        let (source, target, folder) = if upload {
+            (&local, &remote, "upload")
+        } else {
+            (&remote, &dest, "download")
+        };
+        let root = source.join(folder);
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        for name in &hidden {
+            fs::create_dir(nested.join(name)).unwrap();
+            fs::write(nested.join(name).join("original"), b"private").unwrap();
+        }
+        for name in keep {
+            fs::create_dir(nested.join(name)).unwrap();
+            fs::write(nested.join(name).join("data"), b"x").unwrap();
+        }
+        fs::write(nested.join(&ordinary_file), b"text").unwrap();
+        fs::write(root.join(".env"), b"ok").unwrap();
+        fs::write(root.join("zero"), b"").unwrap();
+        let other = source.join(format!("{folder}.bin"));
+        fs::write(&other, vec![1; CHUNK + 4]).unwrap();
+        // Copy both the parent and a precisely selected recovery folder.
+        let sources = [root, other, nested.join(&hidden[0])];
+        let mut events = Vec::new();
+        let report = |n, total, skipped| events.push((n, total, skipped));
+        if upload {
+            s.upload_with_progress(&sources, target, &GO, report)
+                .unwrap();
+        } else {
+            s.download_with_progress(&sources, target, &GO, report)
+                .unwrap();
+        }
+        let bytes = (keep.len() + 4 + 2 + CHUNK + 4 + 7) as u64;
+        assert_eq!(events[0], (0, bytes, hidden.len()));
+        assert_eq!(events.last(), Some(&(bytes, bytes, hidden.len())));
+        for pair in events.windows(2) {
+            assert!(pair[0].0 < pair[1].0);
+            assert_eq!((pair[1].1, pair[1].2), (bytes, hidden.len()));
+        }
+        let out = target.join(folder);
+        for name in &hidden {
+            assert!(!out.join("nested").join(name).exists());
+        }
+        for name in keep {
+            assert_eq!(
+                fs::read(out.join("nested").join(name).join("data")).unwrap(),
+                b"x"
+            );
+        }
+        assert_eq!(
+            fs::read(out.join("nested").join(&ordinary_file)).unwrap(),
+            b"text"
+        );
+        assert_eq!(fs::read(out.join(".env")).unwrap(), b"ok");
+        assert_eq!(fs::read(out.join("zero")).unwrap(), b"");
+        assert_eq!(
+            fs::read(target.join(&hidden[0]).join("original")).unwrap(),
+            b"private"
+        );
+    }
+}
+
+#[test]
+fn preflight_rejects_changed_members_and_allows_cancellation_before_publication() {
+    let f = Fixture::new();
+    let s = f.session();
+    let local = f.0.join("local");
+    let remote = f.0.join("remote");
+    for upload in [true, false] {
+        let (source, target, name) = if upload {
+            (&local, &remote, "up")
+        } else {
+            (&remote, &local, "down")
+        };
+        let tree = source.join(name);
+        fs::create_dir(&tree).unwrap();
+        let file = tree.join("file");
+        fs::write(&file, b"").unwrap();
+        let cancel = AtomicBool::new(false);
+        let stop = |bytes, total, skipped| {
+            assert_eq!((bytes, total, skipped), (0, 0, 0));
+            cancel.store(true, Ordering::Release);
+        };
+        let sources = [tree];
+        let result = if upload {
+            s.upload_with_progress(&sources, target, &cancel, stop)
+        } else {
+            s.download_with_progress(&sources, target, &cancel, stop)
+        };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!target.join(name).exists());
+        let mutate = |bytes, total, skipped| {
+            assert_eq!((bytes, total, skipped), (0, 0, 0));
+            fs::write(&file, b"changed").unwrap();
+        };
+        let result = if upload {
+            s.upload_with_progress(&sources, target, &GO, mutate)
+        } else {
+            s.download_with_progress(&sources, target, &GO, mutate)
+        };
+        assert!(result.is_err());
+        assert!(!target.join(name).exists());
+        assert_eq!(fs::read(file).unwrap(), b"changed");
+        assert!(s.is_connected());
+    }
+    f.assert_clean();
+}
+
+pub(crate) fn disconnect(session: &Sftp) {
+    session.lock(&GO).unwrap().stop();
+}

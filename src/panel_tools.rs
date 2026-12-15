@@ -1,0 +1,465 @@
+//! Virtual archive paths are relative to the index. They never become a shell
+//! cwd, a persisted directory or filesystem operation sources directly.
+use crate::{
+    app::{Command, Rove},
+    archive::{Archive, Extraction},
+    bulk::{BulkEvent, BulkRename},
+    compare::{CompareEvent, FolderCompare},
+    operations::OperationKind,
+};
+use gpui::{AppContext as _, ClipboardItem, Context, Entity, ScrollStrategy, Subscription, Window};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub(crate) struct ArchiveView {
+    pub index: Archive,
+    pub directory: PathBuf,
+    forward: Vec<PathBuf>,
+}
+
+impl ArchiveView {
+    pub fn name(&self) -> String {
+        self.index
+            .path()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+    pub fn label(&self) -> String {
+        format!("{} /{}", self.name(), self.directory.display())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PanelTools {
+    pub bulk: Option<Entity<BulkRename>>,
+    pub compare: Option<Entity<FolderCompare>>,
+    subscription: Option<Subscription>,
+    pub preview: Option<Extraction>,
+    pub worker: Option<(&'static str, Arc<AtomicBool>)>,
+}
+
+impl PanelTools {
+    pub fn busy(&self) -> bool {
+        self.worker.is_some()
+    }
+    pub fn cancel(&self) {
+        if let Some((_, cancel)) = &self.worker {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+    pub fn clear(&mut self) {
+        self.bulk = None;
+        self.compare = None;
+        self.subscription = None;
+    }
+}
+
+impl Rove {
+    pub fn open_bulk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.operation_job.is_some() {
+            self.status = Some(crate::tr::common::FILE_OPERATION_BUSY.get().into());
+            return;
+        }
+        let tab = self.panes[self.active].tab();
+        let entries: Vec<_> = if tab.selection.is_empty() {
+            tab.current_entry().cloned().into_iter().collect()
+        } else {
+            tab.visible
+                .iter()
+                .map(|&i| &tab.entries[i])
+                .filter(|entry| tab.selection.contains(&entry.path))
+                .cloned()
+                .collect()
+        };
+        if entries.is_empty() {
+            self.status = Some(crate::tr::panels::BATCH_RENAME_HINT.get().into());
+            return;
+        }
+        let bulk = cx.new(|cx| BulkRename::new(entries, cx));
+        self.tools.subscription =
+            Some(
+                cx.subscribe_in(&bulk, window, |this, _, event, window, cx| {
+                    match event {
+                        BulkEvent::Close => {
+                            this.reload(0, cx);
+                            this.reload(1, cx);
+                        }
+                        BulkEvent::Applied(changes) => {
+                            this.reflect_renames(changes, cx);
+                            this.status = Some(crate::tr::panels::renamed(&changes.len()));
+                        }
+                    }
+                    this.tools.clear();
+                    this.focus.focus(window);
+                    cx.notify();
+                }),
+            );
+        bulk.read(cx).focus_prompt(window, cx);
+        self.tools.bulk = Some(bulk);
+        cx.notify();
+    }
+
+    pub fn open_compare(&mut self, sync: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.operation_job.is_some() {
+            self.status = Some(crate::tr::common::FILE_OPERATION_BUSY.get().into());
+            return;
+        }
+        if self
+            .panes
+            .iter()
+            .any(|pane| pane.tab().archive.is_some() || pane.tab().remote.is_some())
+        {
+            self.status = Some(crate::tr::panels::COMPARE_FOLDERS_REQUIRED.get().into());
+            return;
+        }
+        let left = self.panes[0].tab().path.clone();
+        let right = self.panes[1].tab().path.clone();
+        let compare = cx.new(|cx| {
+            if sync {
+                FolderCompare::new_sync(left, right, self.show_hidden, cx)
+            } else {
+                FolderCompare::new(left, right, self.show_hidden, cx)
+            }
+        });
+        self.tools.subscription = Some(cx.subscribe_in(
+            &compare,
+            window,
+            |this, _, event, window, cx| {
+                if this.has_conflict() || this.viewer.is_some() {
+                    return;
+                }
+                match event {
+                    CompareEvent::Synced => {
+                        this.reload(0, cx);
+                        this.reload(1, cx);
+                    }
+                    CompareEvent::Close => this.close_foreground(window, cx),
+                    CompareEvent::Preview(path) => {
+                        this.preview_path(path.clone(), None, window, cx)
+                    }
+                    CompareEvent::Reveal(left, right) => {
+                        this.close_foreground(window, cx);
+                        let active = this.active;
+                        let reveal_hidden = !this.show_hidden
+                            && [left, right].iter().any(|path| {
+                                path.as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+                            });
+                        if reveal_hidden {
+                            this.show_hidden = true;
+                        }
+                        for (pane, path) in [left, right].into_iter().enumerate() {
+                            if let Some(path) = path
+                                && let Some(parent) = path.parent()
+                            {
+                                this.navigate_at(
+                                    pane,
+                                    parent.to_owned(),
+                                    true,
+                                    Some(path.to_owned()),
+                                    cx,
+                                );
+                            } else if reveal_hidden {
+                                this.reload(pane, cx);
+                            }
+                        }
+                        this.active = if left.is_none() {
+                            1
+                        } else if right.is_none() {
+                            0
+                        } else {
+                            active
+                        };
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        compare.read(cx).focus_handle.focus(window);
+        self.tools.compare = Some(compare);
+        cx.notify();
+    }
+
+    pub fn open_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.panes[self.active].tab();
+        let Some(entry) = tab
+            .current_entry()
+            .filter(|entry| !entry.is_dir && !entry.is_symlink)
+        else {
+            self.status = Some(crate::tr::panels::ARCHIVE_FILE_REQUIRED.get().into());
+            return;
+        };
+        self.read_archive(entry.path.clone(), None, window, cx);
+    }
+
+    fn read_archive(
+        &mut self,
+        path: PathBuf,
+        directory: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active;
+        let id = self.panes[pane].tab().id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tools.worker = Some((crate::tr::panels::READING_ARCHIVE.get(), cancel.clone()));
+        self.focus.focus(window);
+        let work = cx.background_executor().spawn(async move {
+            let result = Archive::open(&path, &cancel);
+            (result, cancel.load(Ordering::Acquire))
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let (result, cancelled) = work.await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                let stopped = this
+                    .tools
+                    .worker
+                    .take()
+                    .is_none_or(|(_, flag)| flag.load(Ordering::Acquire));
+                if this.quitting || cancelled || stopped || this.panes[pane].tab().id != id {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(index) => {
+                        let tab = this.panes[pane].tab_mut();
+                        let mut directory = directory.unwrap_or_default();
+                        // A refreshed archive may no longer contain the old folder.
+                        if !directory.as_os_str().is_empty()
+                            && !index
+                                .entries(directory.parent().unwrap_or(Path::new("")), true)
+                                .iter()
+                                .any(|entry| entry.is_dir && entry.path == directory)
+                        {
+                            directory.clear();
+                        }
+                        tab.archive = Some(ArchiveView {
+                            index,
+                            directory,
+                            forward: Vec::new(),
+                        });
+                        this.reset_archive_directory(pane, None, cx);
+                    }
+                    Err(error) => this.status = Some(crate::tr::panels::archive_error(&error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn reset_archive_directory(
+        &mut self,
+        pane: usize,
+        reveal: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.panes[pane];
+        state.editing_path = false;
+        state.filter_visible = false;
+        state
+            .filter_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        let tab = state.tab_mut();
+        tab.entries.clear();
+        tab.counts = Default::default();
+        tab.visible.clear();
+        tab.clear_selection();
+        tab.cursor = None;
+        tab.filter.clear();
+        tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.status = None;
+        self.refresh_archive_rows(pane, reveal, cx);
+    }
+
+    pub fn refresh_archive_rows(
+        &mut self,
+        pane: usize,
+        reveal: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.panes[pane].tab_mut();
+        let Some(view) = &tab.archive else {
+            return;
+        };
+        let entries = view.index.entries(&view.directory, self.show_hidden);
+        tab.revision += 1;
+        tab.loading = false;
+        tab.error = None;
+        tab.replace_entries(entries);
+        if let Some(target) = reveal
+            && let Some(row) = tab
+                .visible
+                .iter()
+                .position(|&i| tab.entries[i].path == target)
+        {
+            tab.cursor = Some(row);
+            tab.scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    fn archive_parent(&mut self, cx: &mut Context<Self>) {
+        let pane = self.active;
+        let Some(view) = &mut self.panes[pane].tab_mut().archive else {
+            return;
+        };
+        if view.directory.as_os_str().is_empty() {
+            self.leave_archive(cx);
+        } else {
+            let previous = view.directory.clone();
+            view.forward.push(previous.clone());
+            view.directory.pop();
+            self.reset_archive_directory(pane, Some(previous), cx);
+        }
+    }
+
+    pub fn leave_archive(&mut self, cx: &mut Context<Self>) {
+        let pane = self.active;
+        let tab = self.panes[pane].tab();
+        if let Some(view) = &tab.archive {
+            self.navigate_at(
+                pane,
+                tab.path.clone(),
+                false,
+                Some(view.index.path().to_owned()),
+                cx,
+            );
+        }
+    }
+
+    fn preview_member(
+        &mut self,
+        index: Archive,
+        member: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tools.worker = Some((
+            crate::tr::panels::OPENING_ARCHIVE_FILE.get(),
+            cancel.clone(),
+        ));
+        self.focus.focus(window);
+        let label = format!("{}!/{}", index.path().display(), member.display());
+        let task = cx
+            .background_executor()
+            .spawn(async move { index.materialize(&[member], &cancel) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                let stopped = this
+                    .tools
+                    .worker
+                    .take()
+                    .is_none_or(|(_, flag)| flag.load(Ordering::Acquire));
+                if !stopped && !this.quitting {
+                    match result {
+                        Ok(temp) => {
+                            let Some(path) = temp.paths.first().cloned() else {
+                                cx.notify();
+                                return;
+                            };
+                            this.tools.preview = Some(temp);
+                            this.preview_path(path, None, window, cx);
+                            if let Some(viewer) = &this.viewer {
+                                viewer.update(cx, |v, cx| {
+                                    v.display_path = Some(label);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        Err(error) => this.status = Some(crate::tr::panels::preview_error(&error)),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn handle_archive_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pane = self.active;
+        if matches!(command, Command::Copy | Command::Move)
+            && self.panes[1 - pane].tab().archive.is_some()
+        {
+            self.status = Some(crate::tr::panels::LOCAL_DESTINATION_HINT.get().into());
+            return true;
+        }
+        let tab = self.panes[pane].tab();
+        let Some(view) = &tab.archive else {
+            return false;
+        };
+        match command {
+            Command::Open | Command::Preview => {
+                let Some(entry) = tab.current_entry() else {
+                    if matches!(command, Command::Open) {
+                        self.archive_parent(cx);
+                    }
+                    return true;
+                };
+                if entry.is_dir {
+                    let path = entry.path.clone();
+                    let view = self.panes[pane].tab_mut().archive.as_mut().unwrap();
+                    view.directory = path;
+                    view.forward.clear();
+                    self.reset_archive_directory(pane, None, cx);
+                } else {
+                    self.preview_member(view.index.clone(), entry.path.clone(), window, cx);
+                }
+            }
+            Command::Back | Command::Parent => self.archive_parent(cx),
+            Command::Forward => {
+                let view = self.panes[pane].tab_mut().archive.as_mut().unwrap();
+                if let Some(next) = view.forward.pop() {
+                    view.directory = next;
+                    self.reset_archive_directory(pane, None, cx);
+                }
+            }
+            Command::Refresh => self.read_archive(
+                view.index.path().to_owned(),
+                Some(view.directory.clone()),
+                window,
+                cx,
+            ),
+            Command::Reveal => cx.reveal_path(view.index.path()),
+            Command::CopyPath => {
+                let member = tab
+                    .current_entry()
+                    .map_or(&view.directory, |entry| &entry.path);
+                cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                    "{}!/{}",
+                    view.index.path().display(),
+                    member.display()
+                )));
+                self.status = Some(crate::tr::panels::ARCHIVE_PATH_COPIED.get().into());
+            }
+            Command::Copy => self.begin_operation(OperationKind::Copy, window, cx),
+            Command::Compare
+            | Command::Sync
+            | Command::Connect
+            | Command::ToggleHidden
+            | Command::FocusFilter
+            | Command::NewTab
+            | Command::CloseTab
+            | Command::SwapPanes
+            | Command::FocusPath
+            | Command::Terminal => return false,
+            _ => self.status = Some(crate::tr::panels::EXTRACT_HINT.get().into()),
+        }
+        true
+    }
+}

@@ -1,0 +1,234 @@
+//! A cut belongs to this Rove window and this clipboard generation.
+//! External files always start as copy requests.
+use crate::operations::SourceIds;
+use crate::platform::clipboard::{Board, Prepared};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+pub struct Paste {
+    pub paths: Vec<PathBuf>,
+    pub cut: Option<SourceIds>,
+    pub generation: isize,
+}
+
+struct Cut {
+    generation: isize,
+    paths: SourceIds,
+}
+
+#[derive(Default)]
+pub struct FileClipboard {
+    cut: Option<Cut>,
+    // The system clipboard belongs to the user. Never clear it on completion.
+    // Ignore stale references even if another file later reuses a moved name.
+    consumed: Option<isize>,
+}
+
+impl FileClipboard {
+    pub fn write(&mut self, paths: &[PathBuf], cut: Option<SourceIds>) -> Result<(), String> {
+        let board = Board::system()?;
+        self.write_to(&board, paths, cut)
+    }
+
+    fn write_to(
+        &mut self,
+        board: &Board,
+        paths: &[PathBuf],
+        cut: Option<SourceIds>,
+    ) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err(crate::tr::common::SELECTION_REQUIRED.get().into());
+        }
+        let items = Prepared::new(paths)?;
+        self.cut = None;
+        self.consumed = None;
+        board.publish(items)?;
+        if let Some(paths) = cut {
+            self.cut = Some(Cut {
+                generation: board.generation(),
+                paths,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn read(&mut self) -> Result<Paste, String> {
+        let board = Board::system()?;
+        self.read_from(&board)
+    }
+
+    fn read_from(&mut self, board: &Board) -> Result<Paste, String> {
+        let generation = board.generation();
+        self.invalidate_if_changed(generation);
+        if self.consumed == Some(generation) {
+            return Err(crate::tr::clipboard::FILES_ALREADY_MOVED.get().into());
+        }
+        let mut unique = HashSet::new();
+        let paths = board.paths().filter(|p| unique.insert(p.clone())).collect();
+        self.validate_paste(paths, generation, board.generation())
+    }
+
+    fn validate_paste(
+        &mut self,
+        paths: Vec<PathBuf>,
+        generation: isize,
+        current: isize,
+    ) -> Result<Paste, String> {
+        if current != generation {
+            self.invalidate_if_changed(current);
+            return Err(crate::tr::clipboard::PASTE_STALE.get().into());
+        }
+        if paths.is_empty() {
+            self.cancel_cut();
+            return Err(crate::tr::clipboard::EMPTY.get().into());
+        }
+        // Some clipboard providers resolve their representations lazily.
+        // Only the exact set we put there can ever authorize a move.
+        if self.cut.as_ref().is_some_and(|cut| {
+            cut.paths.len() != paths.len() || !paths.iter().all(|p| cut.paths.contains_key(p))
+        }) {
+            self.cancel_cut();
+            return Err(crate::tr::clipboard::CUT_SELECTION_CHANGED.get().into());
+        }
+        Ok(Paste {
+            paths,
+            generation,
+            cut: self.cut.as_ref().map(|cut| cut.paths.clone()),
+        })
+    }
+
+    pub fn finish_cut(&mut self, generation: isize) {
+        if self
+            .cut
+            .as_ref()
+            .is_some_and(|cut| cut.generation == generation)
+        {
+            self.cut = None;
+            self.consumed = Some(generation);
+        }
+    }
+
+    pub fn cancel_cut(&mut self) -> bool {
+        self.cut.take().is_some()
+    }
+
+    pub fn is_cut(&self, path: &Path) -> bool {
+        self.cut
+            .as_ref()
+            .is_some_and(|cut| cut.paths.contains_key(path))
+    }
+
+    /// Check only the ownership counter while cuts are highlighted. Reading
+    /// pasteboard contents is reserved for an explicit Paste command.
+    pub fn refresh(&mut self) -> bool {
+        if self.cut.is_none() {
+            return false;
+        }
+        match Board::system() {
+            Ok(board) => self.invalidate_if_changed(board.generation()),
+            Err(_) => self.cancel_cut(),
+        }
+    }
+
+    fn invalidate_if_changed(&mut self, generation: isize) -> bool {
+        if self.consumed != Some(generation) {
+            self.consumed = None;
+        }
+        self.cut
+            .as_ref()
+            .is_some_and(|cut| cut.generation != generation)
+            && self.cancel_cut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the local clipboard service, uses a private board"]
+    fn private_pasteboard_roundtrips_multiple_files_and_consumes_only_its_cut() {
+        Board::with_private(|board| {
+            let mut clipboard = FileClipboard::default();
+            let paths = [
+                PathBuf::from("/tmp/Тестовый файл #1.txt"),
+                PathBuf::from("/tmp/Folder & 100%"),
+            ];
+            let ids = SourceIds::new(std::collections::HashMap::from([
+                (paths[0].clone(), (1, 25)),
+                (paths[1].clone(), (1, 42)),
+            ]));
+            clipboard
+                .write_to(board, &paths, Some(ids.clone()))
+                .unwrap();
+            let paste = clipboard.read_from(board).unwrap();
+            assert_eq!(paste.paths, paths);
+            assert_eq!(paste.cut.as_ref(), Some(&ids));
+            assert!(paths.iter().all(|path| clipboard.is_cut(path)));
+            let invalid = PathBuf::from("../invalid");
+            assert!(clipboard.write_to(board, &[invalid], None).is_err());
+            assert_eq!(clipboard.read_from(board).unwrap().cut.as_ref(), Some(&ids));
+            // A second app can copy the same names without inheriting cut intent.
+            let mut other = FileClipboard::default();
+            other.write_to(board, &paths, None).unwrap();
+            let external = clipboard.read_from(board).unwrap();
+            assert_ne!(external.generation, paste.generation);
+            assert!(external.cut.is_none());
+            assert_eq!(external.paths, paths);
+            clipboard.write_to(board, &paths, Some(ids)).unwrap();
+            clipboard.finish_cut(paste.generation);
+            let current = clipboard.read_from(board).unwrap();
+            assert!(current.cut.is_some());
+            clipboard.finish_cut(current.generation);
+            assert!(clipboard.read_from(board).is_err());
+            assert_eq!(other.read_from(board).unwrap().paths, paths);
+        });
+    }
+
+    #[test]
+    fn move_intent_requires_the_same_paths_and_an_unchanged_generation() {
+        let file = PathBuf::from("/data/original");
+        let ids = SourceIds::new(std::collections::HashMap::from([(file.clone(), (1, 25))]));
+        for (paths, current) in [
+            (vec![file.clone()], 11),
+            (vec!["/data/replacement".into()], 10),
+            (vec![], 10),
+        ] {
+            let mut clipboard = FileClipboard {
+                cut: Some(Cut {
+                    generation: 10,
+                    paths: ids.clone(),
+                }),
+                ..Default::default()
+            };
+            assert!(clipboard.validate_paste(paths, 10, current).is_err());
+            assert!(!clipboard.is_cut(&file));
+        }
+    }
+
+    #[test]
+    fn late_completion_cannot_consume_a_new_cut_or_reactivate_an_old_one() {
+        let file = Path::new("/tmp/alpha");
+        let mut clipboard = FileClipboard {
+            cut: Some(Cut {
+                generation: 7,
+                paths: SourceIds::new(std::collections::HashMap::from([(file.to_owned(), (1, 2))])),
+            }),
+            ..Default::default()
+        };
+        clipboard.finish_cut(6);
+        assert!(clipboard.is_cut(file));
+        assert!(!clipboard.invalidate_if_changed(7));
+        clipboard.finish_cut(7);
+        assert_eq!(clipboard.consumed, Some(7));
+        assert!(!clipboard.is_cut(file));
+        clipboard.invalidate_if_changed(8);
+        assert!(clipboard.consumed.is_none());
+        clipboard.cut = Some(Cut {
+            generation: 9,
+            paths: SourceIds::new(std::collections::HashMap::from([(file.to_owned(), (1, 2))])),
+        });
+        assert!(clipboard.invalidate_if_changed(10));
+        assert!(!clipboard.is_cut(file));
+    }
+}

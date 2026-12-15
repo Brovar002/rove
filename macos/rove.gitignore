@@ -1,0 +1,6 @@
+# Private recovery directories should never be swept up by Rove's Git actions.
+.rove-ai-recovery-*/
+.rove-sync-backup-*/
+.rove-operation-*/
+.rove-sftp-*/
+.rove-rename-*/

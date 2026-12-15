@@ -1,0 +1,100 @@
+<p align="center">
+  <img src="docs/images/icon.png" width="112" height="112" alt="">
+</p>
+<h1 align="center">Rove</h1>
+<p align="center">
+  <strong>A keyboard-driven, two-pane file manager for macOS</strong><br>
+  Rust · GPUI · English and Russian · 0.1.0-alpha
+</p>
+<p align="center">
+  <a href="#try-rove">Get started</a> ·
+  <a href="docs/guide.md#keyboard-reference">Shortcuts</a> ·
+  <a href="docs/guide.md#sftp">SFTP</a> ·
+  <a href="docs/agents.md">Agents</a> ·
+  <a href="CHANGELOG.md">Release notes</a>
+</p>
+
+![Rove in the Arch theme. Two marked project files on the left, a destination folder on the right and the current Git branch in the command line.](docs/images/panes.png)
+
+Rove borrows the two-pane layout and function keys of Far Manager. Keep your project on the left and a local folder or SFTP server on the right. Mark files with **Space**, press **F5** to copy them, or open a terminal in the active directory. Each pane remembers its own tabs, sort order and path history.
+
+**First alpha.** Try file operations on copies before using Rove with important data. Rove is [source-available](LICENSE). You can use it at home and at work. The Commons Clause restricts selling Rove.
+
+## Try Rove
+
+### From a disk image
+
+Download the Apple Silicon DMG from the matching GitHub Release. Open **Rove Installer** and drag **Rove** to **Applications**. The app is signed ad hoc and has not been notarized by Apple. macOS may block a downloaded copy. You can also build locally.
+
+### From source
+
+Use a Mac with a recent stable Rust toolchain, Cargo, Python 3.9 or later and the macOS developer tools. The first build downloads missing dependencies from the locked dependency graph.
+
+```sh
+./scripts/build-macos.sh
+open dist/Rove.app
+```
+
+To start with specific folders during development, run `cargo run --release --locked -- "$HOME" "$HOME/Downloads"`. If a pane stays on **Reading folder**, check for a macOS permission prompt or use `⌘L` to choose another folder.
+
+## Start with the keyboard
+
+| Keys | Action |
+| --- | --- |
+| `Tab` · `Enter` · `⌫` | Switch panes, open the selected item, go to the parent folder |
+| `Space` · `F5` · `F6` | Mark items, copy or move to the opposite pane |
+| `Ctrl Q` · `F3` · `F4` | Preview in the other pane, view or edit |
+| `⌘P` · `⌘K` | Find a file or search for a command in either language |
+| `⌘⇧S` · `⌘I` | Open SFTP connections or change permissions on a remote item |
+| `⌘G` · `⌘⇧T` | Review local Git changes or open the terminal |
+| `⌘,` | Choose Arch, Dusk or Pine, change the language or remap function keys |
+
+Some Mac keyboards require `Fn` for function keys. You can also click the function bar or right-click a row. [All shortcuts →](docs/guide.md#keyboard-reference)
+
+| Quick view · Pine | Git diff · Arch | Command palette · Dusk |
+| :---: | :---: | :---: |
+| [![Reading a config file without leaving the file list](docs/images/quick-view.png)](docs/images/quick-view.png) | [![Reviewing changes to config.toml before staging](docs/images/git.png)](docs/images/git.png) | [![Searching for commands and shortcuts](docs/images/commands.png)](docs/images/commands.png) |
+
+## Work in context
+
+- **Compare two trees.** Inspect content differences with `⌘⇧D`, then review a [one-way sync plan](docs/guide.md#compare-and-sync). Browse and extract [ZIP and TAR archives](docs/guide.md#archives) from the same panes.
+- **Edit on a server.** Save an [SFTP profile](docs/guide.md#sftp), open a UTF-8 file with `F4` and save with `⌘S`. Rove keeps the previous version on the server. After a disconnect, review the destination before retrying.
+- **Stay in the repository.** Review [Git changes](docs/guide.md#local-git) by hunk, inspect history and resolve conflicts. Record [panel macros](docs/guide.md#custom-commands-and-macros) or run a command in the [active folder](docs/guide.md#command-line-and-terminal).
+- **Review an agent's work.** Select local files and press `⌘⇧A`. Give Codex or Claude Code a working copy, compare its edits and choose which hunks to apply. A [workflow](docs/agents.md#choose-a-workflow) can have one agent implement a change and the other review it.
+
+## Privacy and recovery
+
+Local file management needs no account. SFTP requires an already trusted OpenSSH host. Saved profiles hold connection details and a login method. Passwords and private key contents stay out of profiles.
+
+Agents are optional and use installed, signed-in CLIs. **Running a task can share file contents and instructions with a provider and use your quota.** Check the selection and [what gets shared](docs/agents.md#data-and-permissions) before submitting.
+
+Rove stores its session and local task history under `~/Library/Application Support/Rove`. Task copies and logs can contain private data. Use `ROVE_STATE_DIR` and `ROVE_TASKS_DIR` to redirect these stores. Read about [undo and interrupted transfers](docs/guide.md#undo-and-recovery) before removing recovery folders.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo test --locked
+cargo clippy --locked --release --all-targets --no-deps -- -D warnings
+```
+
+- [Performance and reliability](docs/performance.md) covers opt-in tests, directory benchmarks and memory measurements.
+- [Translating Rove](docs/localization.md) explains the English and Russian catalogs and compile-time checks.
+- [Rust lint](.github/workflows/rust-lint.yml) runs rustfmt and Clippy. You can also run it independently from the Actions tab.
+- [Packaging for macOS](docs/releasing.md) covers the app, disk image, checksums and tag-triggered GitHub Releases.
+- [Native services](docs/platform.md) maps application features to the platform code and explains the filesystem guarantees.
+- [Linux portability](docs/linux.md) tracks the remaining work. This preview runs on macOS only.
+
+## License
+
+Rove's original code, documentation and assets are available under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0), subject to the [Commons Clause, Version 1.0](https://github.com/fossas/commons-clause). Both apply together. Read the [full terms](LICENSE) before redistributing Rove.
+
+You can use Rove on company equipment, work on client projects, modify the code and share free forks. When distributing copies, include the complete license with the Commons Clause, retain applicable notices and mark modified files.
+
+The Commons Clause restricts offering a product or service for payment or other consideration when its value comes entirely or substantially from Rove's functionality. Selling a renamed build or charging for hosted access to essentially the same file manager are examples. Using Rove to do paid work for a client is fine.
+
+## Third-party code
+
+The single-line input in [src/input.rs](src/input.rs) is adapted from the GPUI 0.2.2 input example by Zed Industries and contributors. The source records the changes and attribution. The [Apache 2.0 license for that code](macos/LICENSE-GPUI-APACHE) remains in effect. Dependencies retain their own licenses. The macOS bundle includes Rove's license and [third-party notices](macos/THIRD_PARTY_NOTICES.txt) in `Contents/Resources`.
+
+When changing dependencies, regenerate the notices with `python3 scripts/update-notices.py` and review the diff. The script reads both macOS targets from the local Cargo cache. Use `--check` to verify the committed copy.

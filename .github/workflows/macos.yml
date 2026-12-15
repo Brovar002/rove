@@ -1,0 +1,171 @@
+name: macOS
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  lint:
+    uses: ./.github/workflows/rust-lint.yml
+
+  verify:
+    needs: lint
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.packages.outputs.artifact-id }}
+      commit: ${{ steps.version.outputs.commit }}
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_NET_OFFLINE: 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Check release tag
+        id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected v$version, got $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Test release logic offline
+        run: python3 scripts/test_publish.py
+
+      - name: Install packaging tools and fetch locked dependencies
+        env:
+          CARGO_NET_OFFLINE: 'false'
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-dmg.txt
+          rustup toolchain install stable --profile minimal
+          rustc --version
+          cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+
+      - name: Verify dependency notices and run Rust tests
+        run: |
+          export project_dir="$PWD"
+          . ./scripts/release-env.sh
+          python3 scripts/update-notices.py --check
+          cargo test --locked --release
+
+      - name: Package and verify the app, disk image and source archive
+        run: |
+          python3 scripts/release.py
+          cd dist
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Save verified packages
+        id: packages
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Rove-macOS-${{ runner.arch }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          path: |
+            dist/Rove-*-macos-*.dmg
+            dist/Rove-*-source.zip
+            dist/SHA256SUMS
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # No checkout or execution of downloaded project code in this job.
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact }}
+          merge-multiple: true
+          path: packages
+
+      - name: Validate release files and extract notes
+        id: assets
+        working-directory: packages
+        run: |
+          python3 -I - <<'PY'
+          import hashlib
+          import os
+          import re
+          import zipfile
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?", tag):
+              raise SystemExit("Invalid version tag")
+          stem = "Rove-" + tag[1:]
+          source = stem + "-source.zip"
+          files = {f.name for f in Path.cwd().iterdir()}
+          if not any(files == {source, stem + "-macos-" + arch + ".dmg", "SHA256SUMS"}
+                     for arch in ("arm64", "x86_64")):
+              raise SystemExit("Unexpected release files")
+          if any(f.is_symlink() or not f.is_file() for f in Path.cwd().iterdir()):
+              raise SystemExit("Expected regular files")
+          checksums = []
+          for name in sorted(files - {"SHA256SUMS"}):
+              with open(name, "rb") as file:
+                  checksums.append(hashlib.file_digest(file, "sha256").hexdigest() + "  " + name)
+          if sorted(Path("SHA256SUMS").read_text().splitlines()) != sorted(checksums):
+              raise SystemExit("Release checksum mismatch")
+          with zipfile.ZipFile(source) as archive:
+              changelog = archive.read(stem + "/CHANGELOG.md").decode()
+          sections = re.split(r"^## ", changelog, flags=re.MULTILINE)
+          notes = [part.partition("\n")[2].strip() for part in sections if part.startswith(tag[1:] + " · ")]
+          if len(notes) != 1 or not notes[0]:
+              raise SystemExit("Missing or duplicate version in CHANGELOG.md")
+          base = os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"] + "/blob/" + tag
+          body = notes[0].replace("](docs/", "](" + base + "/docs/")
+          (Path(os.environ["RUNNER_TEMP"]) / "notes.md").write_text(body + "\n")
+          PY
+
+      - name: Publish GitHub Release
+        id: publish
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          repo="$GITHUB_REPOSITORY"
+          current=$(gh api "repos/$repo/commits/$tag" --jq .sha)
+          if [[ "$current" != "$BUILT_COMMIT" || -z "$current" ]]; then
+            echo "The tag no longer points to the tested commit." >&2
+            exit 1
+          fi
+          if draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" == true ]]; then
+              echo "An existing draft requires manual review." >&2
+              exit 1
+            fi
+            echo "Release $tag is already published. Leaving its assets untouched."
+            exit 0
+          fi
+          flags=()
+          if [[ "$tag" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$tag" --repo "$repo" --verify-tag --title "Rove ${tag#v}" \
+            --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}" \
+            Rove-*-macos-*.dmg Rove-*-source.zip SHA256SUMS

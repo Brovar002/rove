@@ -1,0 +1,877 @@
+use crate::app::{Rove, Sort, Tab};
+use crate::archive::Format;
+use crate::everyday::QueuedOperation;
+use crate::operations::{ConflictChoice, OperationJob, OperationKind, OperationRequest, SourceIds};
+use crate::session::{PaneState, SavedSort, SessionState, TabState, WindowState};
+use crate::terminal::{TerminalEvent, TerminalLaunch, TerminalView};
+use crate::viewer::{FileViewer, ViewerEvent};
+use gpui::{AppContext as _, Context, Entity, Subscription, Timer, Window, WindowBounds};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub(crate) struct OperationDraft {
+    pub kind: OperationKind,
+    pub sources: Vec<PathBuf>,
+    pub source_ids: Option<SourceIds>,
+    pub initial_destination: Option<PathBuf>,
+    pub base: PathBuf,
+    pub archive: Option<crate::archive::Archive>,
+    pub parent: Option<PathBuf>,
+    pub scroll: gpui::UniformListScrollHandle,
+}
+
+impl OperationDraft {
+    pub fn parent_for(sources: &[PathBuf]) -> Option<PathBuf> {
+        if sources.len() < 2 {
+            return None;
+        }
+        let first = sources[0].parent()?;
+        sources
+            .iter()
+            .all(|p| p.parent() == Some(first))
+            .then(|| first.to_owned())
+    }
+}
+
+/// Use the identities from the rows the user actually saw. Do not stat
+/// sources on the UI thread, especially on slow or unmounted volumes.
+pub(crate) fn selected_ids(tab: &Tab, paths: &[PathBuf]) -> Result<SourceIds, &'static str> {
+    let bad = crate::tr::clipboard::VERIFICATION_FAILED.get();
+    let mut ids = std::collections::HashMap::with_capacity(paths.len());
+    if paths.len() <= 16 || paths.len() < tab.entries.len() / 64 {
+        for path in paths {
+            let item = tab.listed_entry(path).and_then(|e| e.identity).ok_or(bad)?;
+            ids.insert(path.clone(), item);
+        }
+    } else {
+        // Avoid repeated case folding and binary searches for large batches.
+        let selected: std::collections::HashSet<_> = paths.iter().collect();
+        for entry in &tab.entries {
+            if selected.contains(&entry.path) {
+                ids.insert(entry.path.clone(), entry.identity.ok_or(bad)?);
+            }
+        }
+        if ids.len() != selected.len() {
+            return Err(bad);
+        }
+    }
+    Ok(Arc::new(ids))
+}
+
+fn destination_label(path: &Path, home: &Path) -> String {
+    if path
+        .to_str()
+        .is_some_and(|s| !s.chars().any(char::is_control))
+    {
+        crate::files::compact_path(path, Some(home))
+    } else {
+        // Show escaped control and non-UTF-8 bytes instead of silently turning
+        // a tab into a space or displaying the name of a different directory.
+        format!("{path:?}")
+    }
+}
+
+fn resolve_destination(input: &str, initial: Option<&Path>, base: &Path, home: &Path) -> PathBuf {
+    if let Some(path) = initial
+        && input == destination_label(path, home)
+    {
+        return path.to_owned();
+    }
+    if input == "~" {
+        return home.to_owned();
+    }
+    if let Some(path) = input.strip_prefix("~/") {
+        return home.join(path);
+    }
+    base.join(input)
+}
+
+pub(crate) struct TerminalTab {
+    pub view: Entity<TerminalView>,
+    pub directory: PathBuf,
+    pub label: String,
+    pub _subscription: Subscription,
+}
+
+impl Rove {
+    pub fn overlay_open(&self) -> bool {
+        self.quitting
+            || self.file_menu.is_some()
+            || self.automation.dialog.is_some()
+            || self.recovery.is_open()
+            || self.preferences.is_some()
+            || self.launcher.is_some()
+            || self.git_screen.is_some()
+            || self.undo.busy()
+            || self.remote.is_open()
+            || self.operation_draft.is_some()
+            || self.viewer.is_some()
+            || self.rename.is_some()
+            || self.editor.is_some()
+            || self.search.is_some()
+            || self.tools.busy()
+            || self.tools.bulk.is_some()
+            || self.tools.compare.is_some()
+            || self.has_conflict()
+    }
+
+    pub fn has_conflict(&self) -> bool {
+        self.operation_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.conflict.is_some())
+    }
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        let tab = self.panes[self.active].tab();
+        if tab.selection.is_empty() {
+            tab.current_entry()
+                .map(|entry| vec![entry.path.clone()])
+                .unwrap_or_default()
+        } else {
+            let mut paths: Vec<_> = tab.selection.iter().cloned().collect();
+            paths.sort();
+            paths
+        }
+    }
+
+    pub fn begin_operation(
+        &mut self,
+        kind: OperationKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .operation_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.conflict.is_some())
+        {
+            return;
+        }
+        let sources = if matches!(kind, OperationKind::CreateDirectory) {
+            Vec::new()
+        } else {
+            self.selected_paths()
+        };
+        if !matches!(kind, OperationKind::CreateDirectory) && sources.is_empty() {
+            self.status = Some(crate::tr::workflow::SELECTION_REQUIRED.get().into());
+            cx.notify();
+            return;
+        }
+        self.commands_open = false;
+        self.operation_error = None;
+        let base = self.panes[self.active].tab().path.clone();
+        let archive = self.panes[self.active]
+            .tab()
+            .archive
+            .as_ref()
+            .map(|view| view.index.clone());
+        if archive.is_some() && kind != OperationKind::Copy {
+            return;
+        }
+        let source_ids = if matches!(kind, OperationKind::Move | OperationKind::Trash) {
+            match selected_ids(self.panes[self.active].tab(), &sources) {
+                Ok(ids) => Some(ids),
+                Err(message) => {
+                    self.status = Some(message.into());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let initial_destination = matches!(kind, OperationKind::Copy | OperationKind::Move)
+            .then(|| self.panes[1 - self.active].tab().path.clone());
+        let destination = if let OperationKind::PackArchive(format) = kind {
+            let stem = if sources.len() == 1 {
+                sources[0]
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                crate::tr::common::ARCHIVE.get().to_owned()
+            };
+            format!("{stem}{}", format.suffix())
+        } else if let Some(target) = &initial_destination {
+            destination_label(target, &self.home)
+        } else {
+            String::new()
+        };
+        self.operation_input.update(cx, |input, cx| {
+            input.set_text(&destination, cx);
+            if let OperationKind::PackArchive(format) = kind {
+                input.select_name(destination.len() - format.suffix().len(), cx);
+            }
+        });
+        self.operation_draft = Some(OperationDraft {
+            parent: OperationDraft::parent_for(&sources),
+            scroll: Default::default(),
+            kind,
+            sources,
+            source_ids,
+            initial_destination,
+            archive,
+            base,
+        });
+        if matches!(kind, OperationKind::Trash) {
+            self.dialog_focus.focus(window);
+        } else {
+            self.operation_input.read(cx).focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn expected_destination(
+        &self,
+        kind: OperationKind,
+        destination: &Path,
+        cx: &Context<Self>,
+    ) -> Option<crate::operations::volume::Expected> {
+        use crate::operations::volume::{self, Expected};
+        let path = volume::folder(kind, destination)?;
+        for tab in self.panes.iter().map(|pane| pane.tab()) {
+            if tab.archive.is_none()
+                && tab.remote.is_none()
+                && tab.path == path
+                && let Some(id) = tab.directory_id
+            {
+                return Some(Expected::Listed(id));
+            }
+        }
+        // A non-panel destination can be chosen by typing a path. Capture it
+        // in the background when the actual transfer has to wait in the queue.
+        self.operation_job.as_ref()?;
+        let path = path.to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = sender.send(volume::identity(&path));
+            })
+            .detach();
+        Some(Expected::Pending(receiver))
+    }
+
+    pub(crate) fn set_archive_format(
+        &mut self,
+        format: Format,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_conflict() {
+            return;
+        }
+        let Some(OperationDraft {
+            kind: OperationKind::PackArchive(selected),
+            ..
+        }) = &mut self.operation_draft
+        else {
+            return;
+        };
+        *selected = format;
+        self.operation_error = None;
+        self.operation_input.update(cx, |input, cx| {
+            let name = format.replace_suffix(&input.text());
+            input.set_text(&name, cx);
+            input.select_name(name.len() - format.suffix().len(), cx);
+            input.focus_handle.focus(window);
+        });
+        cx.notify();
+    }
+
+    pub fn confirm_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .operation_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.conflict.is_some())
+        {
+            self.resolve_conflict(self.conflict_choice, window, cx);
+            return;
+        }
+        let Some(draft) = &self.operation_draft else {
+            return;
+        };
+        let input = self.operation_input.read(cx).text();
+        if !matches!(draft.kind, OperationKind::Trash) && input.trim().is_empty() {
+            self.operation_error = Some(
+                match draft.kind {
+                    OperationKind::CreateDirectory => {
+                        crate::tr::workflow::FOLDER_NAME_REQUIRED.get()
+                    }
+                    OperationKind::PackArchive(_) => {
+                        crate::tr::workflow::ARCHIVE_NAME_REQUIRED.get()
+                    }
+                    _ => crate::tr::workflow::DESTINATION_REQUIRED.get(),
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let destination = if let OperationKind::PackArchive(format) = draft.kind {
+            let Some(name) = format.output_name(&input) else {
+                self.operation_error = Some(crate::tr::workflow::INVALID_ARCHIVE_NAME.get().into());
+                cx.notify();
+                return;
+            };
+            draft.base.join(name)
+        } else if matches!(draft.kind, OperationKind::Trash) {
+            PathBuf::new()
+        } else {
+            resolve_destination(
+                &input,
+                draft.initial_destination.as_deref(),
+                &draft.base,
+                &self.home,
+            )
+        };
+        self.operation_queue.push_back(QueuedOperation {
+            expected: self.expected_destination(draft.kind, &destination, cx),
+            request: OperationRequest {
+                kind: draft.kind,
+                archive: draft.archive.clone(),
+                sources: draft.sources.clone(),
+                source_ids: draft.source_ids.clone(),
+                destination,
+            },
+            cut: None,
+        });
+        self.operation_draft = None;
+        self.operation_error = None;
+        self.focus.focus(window);
+        self.start_next_operation(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn start_next_operation(&mut self, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        if self.operation_job.is_some() {
+            return;
+        }
+        let Some(QueuedOperation {
+            request,
+            cut,
+            expected,
+        }) = self.operation_queue.pop_front()
+        else {
+            return;
+        };
+        match OperationJob::start(request, expected) {
+            Ok(job) => {
+                self.cut_in_progress = cut;
+                let job = Arc::new(job);
+                self.operation_snapshot = Some(job.snapshot());
+                self.conflict_choice = ConflictChoice::KeepBoth;
+                self.status = None;
+                self.operation_job = Some(job.clone());
+                cx.spawn(async move |entity, cx| {
+                    loop {
+                        Timer::after(Duration::from_millis(80)).await;
+                        let snapshot = job.snapshot();
+                        let finished = snapshot.finished;
+                        if entity
+                            .update(cx, |this, cx| {
+                                let changed = this.operation_snapshot.as_ref() != Some(&snapshot);
+                                if finished {
+                                    this.undo.push(job.take_undo());
+                                    if let Some(generation) = this.cut_in_progress.take()
+                                        && snapshot.moved_items > 0
+                                    {
+                                        this.file_clipboard.finish_cut(generation);
+                                    }
+                                    for error in &snapshot.errors {
+                                        if this.operation_errors.len() < 256 {
+                                            this.operation_errors.push(error.clone());
+                                        }
+                                    }
+                                    // Progress, failures and Undo have a single home in the activity strip.
+                                    this.operation_job = None;
+                                    if this.operation_queue.is_empty()
+                                        && !this.operation_errors.is_empty()
+                                    {
+                                        this.scan_recovery(cx);
+                                    }
+                                    this.reload(0, cx);
+                                    this.reload(1, cx);
+                                }
+                                this.operation_snapshot = Some(snapshot);
+                                if finished {
+                                    this.start_next_operation(cx);
+                                }
+                                if changed || finished {
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            job.cancel();
+                            break;
+                        }
+                        if finished {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.operation_error = Some(error.to_string());
+                self.status = Some(crate::tr::workflow::start_failed(&error));
+                self.start_next_operation(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn resolve_conflict(
+        &mut self,
+        choice: ConflictChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(job) = &self.operation_job
+            && let Some(conflict) = self
+                .operation_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.conflict.as_ref())
+        {
+            job.resolve_conflict(conflict.id, choice);
+        }
+        if let Some(snapshot) = &mut self.operation_snapshot {
+            snapshot.conflict = None;
+        }
+        self.conflict_choice = ConflictChoice::KeepBoth;
+        // A conflict from a queued job can temporarily cover another draft.
+        if let Some(draft) = &self.operation_draft {
+            if draft.kind == OperationKind::Trash {
+                self.dialog_focus.focus(window)
+            } else {
+                self.operation_input.read(cx).focus_handle.focus(window);
+            }
+        } else {
+            self.restore_list_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.operation_job {
+            job.cancel();
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_conflict() {
+            self.resolve_conflict(ConflictChoice::Cancel, window, cx);
+            return;
+        }
+        self.operation_draft = None;
+        self.operation_error = None;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    pub fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.panes[self.active]
+            .tab()
+            .current_entry()
+            .map(|entry| entry.path.clone())
+        else {
+            return;
+        };
+        self.preview_path(path, None, window, cx);
+    }
+
+    pub fn preview_path(
+        &mut self,
+        path: PathBuf,
+        offset: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| match offset {
+            Some(offset) => FileViewer::open_at(path, offset, cx),
+            None => FileViewer::open(path, cx),
+        });
+        self.viewer_subscription =
+            Some(
+                cx.subscribe_in(&view, window, |this, _, event, window, cx| {
+                    if matches!(event, ViewerEvent::Close) {
+                        this.viewer = None;
+                        this.viewer_subscription = None;
+                        this.tools.preview = None;
+                        this.restore_list_focus(window, cx);
+                        cx.notify();
+                    }
+                }),
+            );
+        view.read(cx).focus_handle.focus(window);
+        self.viewer = Some(view);
+        cx.notify();
+    }
+
+    pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
+        if self.terminal_visible {
+            self.terminal_visible = false;
+            self.terminal_expanded = false;
+            self.terminal_resize = None;
+            self.focus.focus(window);
+        } else if let Some(tab) = self.terminals.get(self.active_terminal) {
+            self.ai_visible = false;
+            self.terminal_visible = true;
+            self.shell_visible = false;
+            self.terminal_scroll.scroll_to_item(self.active_terminal);
+            tab.view.read(cx).focus_handle.focus(window);
+        } else {
+            self.open_terminal(TerminalLaunch::Shell, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_terminal(
+        &mut self,
+        launch: TerminalLaunch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panes[self.active].tab().remote.is_some() {
+            self.status = Some(
+                crate::tr::workflow::TERMINAL_REQUIRES_LOCAL_FOLDER
+                    .get()
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.ai_visible = false;
+        self.commands_open = false;
+        let directory = self.panes[self.active].tab().path.clone();
+        let label = launch.label().to_owned();
+        match TerminalView::open(directory.clone(), launch, cx) {
+            Ok(view) => {
+                let subscription =
+                    cx.subscribe_in(&view, window, |this, emitter, event, window, cx| {
+                        match event {
+                            TerminalEvent::Error(error) => this.status = Some(error.clone()),
+                            TerminalEvent::Exited(code) if !this.terminal_visible => {
+                                this.status = Some(crate::tr::workflow::session_exit_code(
+                                    &(code.map_or(
+                                        crate::tr::workflow::SIGNAL.get().into(),
+                                        |code| code.to_string(),
+                                    )),
+                                ))
+                            }
+                            TerminalEvent::Exited(_) => {}
+                            TerminalEvent::TitleChanged(title) => {
+                                if let Some(tab) = this
+                                    .terminals
+                                    .iter_mut()
+                                    .find(|tab| tab.view.entity_id() == emitter.entity_id())
+                                {
+                                    tab.label = title
+                                        .chars()
+                                        .filter(|ch| !ch.is_control())
+                                        .take(80)
+                                        .collect();
+                                }
+                            }
+                            TerminalEvent::CloseRequested => {
+                                if let Some(index) = this
+                                    .terminals
+                                    .iter()
+                                    .position(|tab| tab.view.entity_id() == emitter.entity_id())
+                                {
+                                    this.close_terminal(index, window, cx);
+                                }
+                            }
+                            TerminalEvent::NewRequested => {
+                                this.open_terminal(TerminalLaunch::Shell, window, cx)
+                            }
+                            TerminalEvent::CycleRequested(direction) => {
+                                if !this.terminals.is_empty() {
+                                    let next = (this.active_terminal as isize + direction)
+                                        .rem_euclid(this.terminals.len() as isize)
+                                        as usize;
+                                    this.select_terminal(next, window, cx);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                view.read(cx).focus_handle.focus(window);
+                self.terminals.push(TerminalTab {
+                    view,
+                    directory,
+                    label,
+                    _subscription: subscription,
+                });
+                self.active_terminal = self.terminals.len() - 1;
+                self.terminal_scroll.scroll_to_item(self.active_terminal);
+                self.terminal_visible = true;
+                self.shell_visible = false;
+                let active = self.active_terminal;
+                cx.on_next_frame(window, move |this, window, cx| {
+                    if this.terminal_visible
+                        && this.active_terminal == active
+                        && !this.overlay_open()
+                        && let Some(tab) = this.terminals.get(active)
+                    {
+                        this.terminal_scroll.scroll_to_item(active);
+                        tab.view.read(cx).focus_handle.focus(window);
+                        cx.notify();
+                    }
+                });
+            }
+            Err(error) => {
+                self.status = Some(error.clone());
+                self.shell_label = label;
+                self.shell_output = error;
+                self.shell_visible = true;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn select_terminal(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.terminals.get(index) {
+            self.active_terminal = index;
+            self.terminal_scroll.scroll_to_item(index);
+            self.terminal_visible = true;
+            tab.view.read(cx).focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
+    pub fn terminal_has_focus(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.terminal_visible
+            && self
+                .terminals
+                .get(self.active_terminal)
+                .is_some_and(|tab| tab.view.read(cx).focus_handle.is_focused(window))
+    }
+
+    pub fn run_in_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() || self.panes[self.active].tab().remote.is_some() {
+            return;
+        }
+        let command = self.shell_input.read(cx).text();
+        if command.trim().is_empty() {
+            self.open_terminal(TerminalLaunch::Shell, window, cx);
+            return;
+        }
+        let previous_count = self.terminals.len();
+        self.open_terminal(TerminalLaunch::Shell, window, cx);
+        if self.terminals.len() > previous_count {
+            self.terminals[self.active_terminal]
+                .view
+                .update(cx, |view, cx| view.send_line(&command, cx));
+            self.shell_input
+                .update(cx, |input, cx| input.set_text("", cx));
+        }
+    }
+
+    pub fn close_terminal(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.terminals.len() {
+            return;
+        }
+        let tab = self.terminals.remove(index);
+        tab.view.update(cx, |view, cx| view.stop(cx));
+        self.active_terminal = self
+            .active_terminal
+            .saturating_sub(usize::from(index < self.active_terminal))
+            .min(self.terminals.len().saturating_sub(1));
+        if self.terminals.is_empty() {
+            self.terminal_visible = false;
+            self.terminal_expanded = false;
+            self.terminal_resize = None;
+            self.focus.focus(window);
+        } else {
+            self.select_terminal(self.active_terminal, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn remember_session(&mut self, window: &Window) {
+        if let WindowBounds::Windowed(bounds) = window.window_bounds() {
+            self.window_state = WindowState {
+                x: Some(f32::from(bounds.origin.x)),
+                y: Some(f32::from(bounds.origin.y)),
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+            };
+        }
+        let panes = std::array::from_fn(|index| PaneState {
+            tabs: self.panes[index]
+                .tabs
+                .iter()
+                .map(|tab| TabState {
+                    path: tab.path.clone(),
+                    sort: match tab.sort {
+                        Sort::Name => SavedSort::Name,
+                        Sort::Extension => SavedSort::Extension,
+                        Sort::Size => SavedSort::Size,
+                        Sort::Modified => SavedSort::Modified,
+                    },
+                    descending: tab.descending,
+                })
+                .collect(),
+            active_tab: self.panes[index].active_tab,
+        });
+        // Saved workspaces may contain hundreds of paths. Avoid cloning them
+        // for cursor motion, terminal frames and background progress updates.
+        let unchanged = self.last_session.as_ref().is_some_and(|s| {
+            s.panes == panes
+                && s.active_pane == self.active
+                && s.show_hidden == self.show_hidden
+                && s.window == self.window_state
+                && s.terminal_height == Some(self.terminal_height)
+                && s.places == self.places
+        });
+        if !unchanged {
+            let state = SessionState {
+                version: 1,
+                places: self.places.clone(),
+                panes,
+                active_pane: self.active,
+                show_hidden: self.show_hidden,
+                window: self.window_state.clone(),
+                terminal_height: Some(self.terminal_height),
+            };
+            self.last_session = Some(state.clone());
+            if let Err(error) = self.session_writer.store(state) {
+                self.status = Some(crate::tr::workflow::session_save_failed(&error));
+            }
+        }
+        if let Some(error) = self.session_writer.last_error() {
+            self.status = Some(crate::tr::workflow::session_save_failed(&error));
+        }
+    }
+
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |editor, cx| editor.request_close(true, cx));
+            return;
+        }
+        self.quitting = true;
+        self.live.stop();
+        self.undo.cancel();
+        self.stop_remote();
+        if let Some(compare) = &self.tools.compare {
+            compare.read(cx).cancel_sync();
+        }
+        self.tools.cancel();
+        let ai_clients = self.ai.stop_for_quit();
+        self.operation_queue.clear();
+        self.remember_session(window);
+        for tab in &self.terminals {
+            tab.view.update(cx, |view, cx| view.stop(cx));
+        }
+        self.cancel_shell(cx);
+        let job = self.operation_job.clone();
+        if let Some(job) = &job {
+            job.cancel();
+        }
+        self.status = Some(crate::tr::workflow::SHUTTING_DOWN.get().into());
+        cx.notify();
+        cx.spawn(async move |entity, cx| {
+            for client in ai_clients {
+                cx.background_executor()
+                    .spawn(async move {
+                        client.stop();
+                    })
+                    .await;
+            }
+            while entity
+                .update(cx, |this, cx| {
+                    this.tools.busy()
+                        || this.recovery.restoring()
+                        || this.undo.busy()
+                        || this
+                            .git_screen
+                            .as_ref()
+                            .is_some_and(|screen| screen.read(cx).writing())
+                        || this.remote.busy()
+                        || this
+                            .tools
+                            .compare
+                            .as_ref()
+                            .is_some_and(|view| view.read(cx).is_applying())
+                        || this
+                            .tools
+                            .bulk
+                            .as_ref()
+                            .is_some_and(|bulk| bulk.read(cx).is_applying())
+                        || this.ai.applying()
+                        || this.rename.as_ref().is_some_and(|draft| draft.saving)
+                })
+                .unwrap_or(false)
+            {
+                Timer::after(Duration::from_millis(20)).await;
+            }
+            if let Some(job) = job {
+                while !job.snapshot().finished {
+                    Timer::after(Duration::from_millis(20)).await;
+                }
+            }
+            let _ = entity.update(cx, |this, cx| {
+                this.ai.flush();
+                if let Err(error) = this.session_writer.flush() {
+                    eprintln!("Rove session: {error}");
+                }
+                cx.quit();
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn transfer_defaults_keep_native_names_and_edited_paths_still_resolve() {
+        let home = Path::new("/home/test");
+        let base = home.join("source");
+        for destination in [
+            home.join("a\tb"),
+            home.join("a\nb"),
+            home.join(OsString::from_vec(b"a\xffb".to_vec())),
+            home.join("a b"),
+            home.join("отчёты"),
+            home.to_owned(),
+        ] {
+            let label = destination_label(&destination, home);
+            assert!(!label.contains(['\n', '\t', '\r']));
+            assert_eq!(
+                resolve_destination(&label, Some(&destination), &base, home),
+                destination
+            );
+            for (edit, expected) in [
+                ("~/a b", home.join("a b")),
+                ("another", base.join("another")),
+                ("/other", PathBuf::from("/other")),
+            ] {
+                assert_eq!(
+                    resolve_destination(edit, Some(&destination), &base, home),
+                    expected
+                );
+            }
+        }
+        assert_ne!(
+            destination_label(&home.join("a\tb"), home),
+            destination_label(&home.join("a b"), home)
+        );
+    }
+}

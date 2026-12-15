@@ -1,0 +1,501 @@
+//! File-panel commands. Each overlay owns its own focus and returns to the list
+//! that opened it, including previews and edits nested inside a search.
+use crate::app::Rove;
+use crate::editor::{EditorEvent, FileEditor};
+use crate::operations::{self, OperationKind, OperationRequest};
+use crate::search::{FileSearch, SearchEvent};
+use gpui::{AppContext as _, Context, Window};
+use std::path::{Path, PathBuf};
+
+pub(crate) struct QueuedOperation {
+    pub expected: Option<operations::volume::Expected>,
+    pub request: OperationRequest,
+    pub cut: Option<isize>,
+}
+
+pub(crate) struct RenameDraft {
+    pub source: PathBuf,
+    pub identity: (u64, u64),
+    pub pane: usize,
+    pub error: Option<String>,
+    pub saving: bool,
+}
+
+impl Rove {
+    pub fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        let source_ids = if cut {
+            match crate::workflow::selected_ids(self.panes[self.active].tab(), &paths) {
+                Ok(ids) => Some(ids),
+                Err(message) => {
+                    self.status = Some(message.into());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.status = Some(match self.file_clipboard.write(&paths, source_ids) {
+            Ok(()) if cut => crate::tr::clipboard::cut_hint(&paths.len()),
+            Ok(()) => crate::tr::clipboard::copied_hint(&paths.len()),
+            Err(message) => message,
+        });
+        cx.notify();
+    }
+
+    pub fn paste_selection(&mut self, cx: &mut Context<Self>) {
+        let paste = match self.file_clipboard.read() {
+            Ok(paste) => paste,
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let destination = self.panes[self.active].tab().path.clone();
+        let mut sources = paste.paths;
+        if self.cut_in_progress == Some(paste.generation)
+            || self
+                .operation_queue
+                .iter()
+                .any(|op| op.cut == Some(paste.generation))
+        {
+            self.status = Some(crate::tr::clipboard::MOVE_ALREADY_QUEUED.get().into());
+            return;
+        }
+        let cut = paste.cut.is_some();
+        if cut {
+            sources.retain(|source| source.parent() != Some(&destination));
+            if sources.is_empty() {
+                self.status = Some(crate::tr::clipboard::SAME_FOLDER.get().into());
+                return;
+            }
+        }
+        let kind = if cut {
+            OperationKind::Move
+        } else {
+            OperationKind::PasteCopy
+        };
+        self.operation_queue.push_back(QueuedOperation {
+            expected: self.expected_destination(kind, &destination, cx),
+            request: OperationRequest {
+                kind,
+                archive: None,
+                source_ids: paste.cut,
+                sources,
+                destination,
+            },
+            cut: cut.then_some(paste.generation),
+        });
+        self.start_next_operation(cx);
+    }
+
+    pub fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.panes[self.active].tab().current_entry() else {
+            self.status = Some(crate::tr::clipboard::SELECTION_REQUIRED.get().into());
+            return;
+        };
+        let Some(identity) = entry.identity else {
+            self.status = Some(crate::tr::clipboard::VERIFICATION_FAILED.get().into());
+            return;
+        };
+        let source = entry.path.clone();
+        let Some(name) = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.contains(['\n', '\r', '\t']))
+        else {
+            self.status = Some(crate::tr::clipboard::MULTILINE_NAME.get().into());
+            return;
+        };
+        let stem = if entry.is_dir {
+            name.len()
+        } else {
+            source.file_stem().map_or(name.len(), |stem| stem.len())
+        };
+        self.rename_input.update(cx, |field, cx| {
+            field.set_text(name, cx);
+            field.select_name(stem, cx);
+        });
+        self.status = None;
+        self.rename = Some(RenameDraft {
+            source,
+            identity,
+            pane: self.active,
+            error: None,
+            saving: false,
+        });
+        self.rename_input.read(cx).focus_handle.focus(window);
+        cx.notify();
+    }
+
+    pub fn dismiss_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.as_ref().is_some_and(|r| r.saving) {
+            return;
+        }
+        self.rename = None;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    pub fn rename_selected(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.rename.as_mut().filter(|draft| !draft.saving) else {
+            return;
+        };
+        let source = draft.source.clone();
+        let identity = draft.identity;
+        draft.saving = true;
+        draft.error = None;
+        let work = cx.background_executor().spawn(async move {
+            operations::rename_in_place(&source, &name, identity).map(|target| {
+                let journal = operations::journal::Batch::renamed(&source, &target, identity);
+                (target, journal)
+            })
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                let Some(mut draft) = this.rename.take() else {
+                    return;
+                };
+                match result {
+                    Ok((target, journal)) => {
+                        if target != draft.source
+                            && let Some(previous) = &mut this.operation_snapshot
+                        {
+                            previous.can_undo = false;
+                        }
+                        this.undo.push(journal);
+                        this.after_rename(&draft.source, &target, cx);
+                        if !this.has_conflict() {
+                            this.focus.focus(window);
+                        }
+                    }
+                    Err(error) => {
+                        draft.saving = false;
+                        draft.error = Some(error.to_string());
+                        if !this.has_conflict()
+                            && this.panes[draft.pane].tab().path
+                                == draft.source.parent().unwrap_or(Path::new(""))
+                        {
+                            this.rename = Some(draft);
+                            this.rename_input.read(cx).focus_handle.focus(window);
+                        } else {
+                            this.status = draft.error;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn after_rename(&mut self, source: &Path, target: &Path, cx: &mut Context<Self>) {
+        if source == target {
+            return;
+        }
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        self.reflect_renames(&[(source.to_owned(), target.to_owned())], cx);
+        let filter = &self.panes[self.active].tab().filter;
+        self.status = Some(
+            if (!self.show_hidden && name.starts_with('.'))
+                || !name.to_lowercase().contains(&filter.to_lowercase())
+            {
+                crate::tr::clipboard::filtered_item(&name)
+            } else {
+                crate::tr::clipboard::new_name(&name)
+            },
+        );
+    }
+
+    /// Resolve from original names exactly once. Swaps and cycles never cascade.
+    pub fn reflect_renames(&mut self, changes: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+        let Some(parent) = changes.first().and_then(|(old, _)| old.parent()) else {
+            return;
+        };
+        let changes: std::collections::HashMap<_, _> = changes
+            .iter()
+            .map(|(old, new)| (old.as_path(), new.as_path()))
+            .collect();
+        let remap = |path: &mut PathBuf| {
+            let Ok(relative) = path.strip_prefix(parent) else {
+                return;
+            };
+            let mut components = relative.components();
+            let Some(name) = components.next() else {
+                return;
+            };
+            if let Some(target) = changes.get(parent.join(name.as_os_str()).as_path()) {
+                let rest = components.as_path();
+                *path = if rest.as_os_str().is_empty() {
+                    target.to_path_buf()
+                } else {
+                    target.join(rest)
+                };
+            }
+        };
+        let mut reveal = [None, None];
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            for (j, tab) in pane.tabs.iter_mut().enumerate() {
+                let previous = tab.path.clone();
+                remap(&mut tab.path);
+                tab.remap_history(remap);
+                if tab.remote.is_some() {
+                    continue;
+                }
+                if let Some(view) = &tab.archive {
+                    let old = view.index.path();
+                    let mut new = old.to_owned();
+                    remap(&mut new);
+                    if old == new {
+                        continue;
+                    }
+                    tab.archive = None;
+                    tab.entries.clear();
+                    tab.counts = Default::default();
+                    tab.visible.clear();
+                    tab.cursor = None;
+                    tab.clear_selection();
+                    tab.filter.clear();
+                    if j == pane.active_tab {
+                        reveal[i] = Some(new);
+                    }
+                    continue;
+                }
+                if previous != tab.path {
+                    tab.revision += 1;
+                }
+                if j == pane.active_tab
+                    && let Some(entry) = tab.current_entry()
+                    && let Some(target) = changes.get(entry.path.as_path())
+                {
+                    reveal[i] = Some(target.to_path_buf());
+                }
+                tab.selection = tab
+                    .selection
+                    .drain()
+                    .map(|mut path| {
+                        remap(&mut path);
+                        path
+                    })
+                    .collect();
+                for entry in &mut tab.entries {
+                    if let Some(target) = changes.get(entry.path.as_path()) {
+                        entry.name = target
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    remap(&mut entry.path);
+                }
+            }
+        }
+        if changes.keys().any(|old| self.file_clipboard.is_cut(old)) {
+            self.file_clipboard.cancel_cut();
+        }
+        for (pane, target) in reveal.into_iter().enumerate() {
+            self.reload_at(pane, target, cx);
+        }
+    }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.panes[self.active].tab().path.clone();
+        let search = cx.new(|cx| FileSearch::new(root, self.show_hidden, cx));
+        self.search_subscription =
+            Some(
+                cx.subscribe_in(&search, window, |this, _, event, window, cx| {
+                    if this.has_conflict() || this.editor.is_some() || this.viewer.is_some() {
+                        return;
+                    }
+                    match event {
+                        SearchEvent::Close => this.close_foreground(window, cx),
+                        SearchEvent::Preview(path, offset) => {
+                            this.preview_path(path.clone(), *offset, window, cx)
+                        }
+                        SearchEvent::Edit(path, line) => {
+                            this.edit_path(path.clone(), *line, window, cx)
+                        }
+                        SearchEvent::Reveal(path) => {
+                            if let Some(parent) = path.parent() {
+                                this.close_foreground(window, cx);
+                                if !this.show_hidden
+                                    && path.file_name().is_some_and(|name| {
+                                        name.as_encoded_bytes().starts_with(b".")
+                                    })
+                                {
+                                    this.show_hidden = true;
+                                    this.reload(1 - this.active, cx);
+                                }
+                                this.navigate_at(
+                                    this.active,
+                                    parent.to_owned(),
+                                    true,
+                                    Some(path.clone()),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                }),
+            );
+        search.read(cx).focus_prompt(window, cx);
+        self.search = Some(search);
+        cx.notify();
+    }
+
+    pub fn edit_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.panes[self.active]
+            .tab()
+            .current_entry()
+            .filter(|entry| !entry.is_dir)
+        {
+            self.edit_path(entry.path.clone(), 1, window, cx);
+        } else {
+            self.status = Some(crate::tr::clipboard::TEXT_FILE_REQUIRED.get().into());
+        }
+    }
+
+    fn edit_path(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = cx.new(|cx| {
+            if line <= 1 {
+                FileEditor::new(path, cx)
+            } else {
+                FileEditor::at(path, line, cx)
+            }
+        });
+        self.show_editor(editor, window, cx);
+    }
+
+    pub(crate) fn show_editor(
+        &mut self,
+        editor: gpui::Entity<FileEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut saved = false;
+        self.editor_subscription =
+            Some(
+                cx.subscribe_in(&editor, window, move |this, editor, event, window, cx| {
+                    match event {
+                        EditorEvent::Saved => {
+                            saved = true;
+                            this.reload(0, cx);
+                            this.reload(1, cx);
+                            this.status =
+                                Some(editor.read(cx).backup_notice().unwrap_or_else(|| {
+                                    crate::tr::clipboard::FILE_SAVED.get().into()
+                                }));
+                        }
+                        EditorEvent::Close | EditorEvent::Quit => {
+                            if saved
+                                && let Some(search) = &this.search
+                                && matches!(event, EditorEvent::Close)
+                                && let Some((path, text, bom)) = editor.read(cx).saved_document()
+                            {
+                                search.update(cx, |search, cx| {
+                                    search.refresh_edited(&path, &text, bom, cx)
+                                });
+                            }
+                            this.editor = None;
+                            this.editor_subscription = None;
+                            if matches!(event, EditorEvent::Quit) {
+                                this.request_quit(window, cx);
+                            } else {
+                                this.restore_list_focus(window, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                }),
+            );
+        editor.read(cx).focus_handle.focus(window);
+        self.editor = Some(editor);
+        cx.notify();
+    }
+
+    pub fn restore_list_focus(&self, window: &mut Window, cx: &Context<Self>) {
+        if let Some(settings) = &self.preferences {
+            settings.focus.focus(window);
+        } else if let Some(git) = &self.git_screen {
+            git.read(cx).focus_handle.focus(window);
+        } else if let Some(editor) = &self.editor {
+            editor.read(cx).focus_handle.focus(window);
+        } else if let Some(viewer) = &self.viewer {
+            viewer.read(cx).focus_handle.focus(window);
+        } else if let Some(compare) = &self.tools.compare {
+            compare.read(cx).focus_handle.focus(window);
+        } else if let Some(bulk) = &self.tools.bulk {
+            bulk.read(cx).focus_prompt(window, cx);
+        } else if let Some(search) = &self.search {
+            search.read(cx).focus_handle.focus(window);
+        } else if self.terminal_visible
+            && self.terminal_expanded
+            && let Some(tab) = self.terminals.get(self.active_terminal)
+        {
+            tab.view.read(cx).focus_handle.focus(window);
+        } else {
+            self.focus.focus(window);
+        }
+    }
+
+    pub fn close_foreground(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preferences.is_some() {
+            self.close_preferences(window, cx);
+            return;
+        }
+        if self.git_screen.is_some() {
+            self.close_git(window, cx);
+            return;
+        }
+        if self.remote.is_open() {
+            self.dismiss_remote(window, cx);
+            return;
+        }
+        if self
+            .tools
+            .compare
+            .as_ref()
+            .is_some_and(|view| view.read(cx).is_applying())
+        {
+            return;
+        }
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |editor, cx| editor.request_close(false, cx));
+            return;
+        }
+        if self.viewer.take().is_some() {
+            self.viewer_subscription = None;
+            self.tools.preview = None;
+        } else if self.tools.busy() {
+            self.tools.cancel();
+            return;
+        } else if self.tools.compare.is_some() || self.tools.bulk.is_some() {
+            if self
+                .tools
+                .bulk
+                .as_ref()
+                .is_some_and(|bulk| bulk.read(cx).is_applying())
+            {
+                return;
+            }
+            self.tools.clear();
+        } else if self.search.take().is_some() {
+            self.search_subscription = None;
+        } else if self.rename.is_some() {
+            self.dismiss_rename(window, cx);
+            return;
+        }
+        self.restore_list_focus(window, cx);
+        cx.notify();
+    }
+}

@@ -1,0 +1,337 @@
+# File manager guide
+
+[Rove](../README.md) · [Keyboard reference](#keyboard-reference) · [Agents and workflows](agents.md)
+
+Use one pane to choose files and the other to set their destination. Most actions work on the marked items. With nothing marked, they use the item under the cursor.
+
+## Panes and tabs
+
+Press `Tab` to switch panes. Use `Enter` to open a folder or launch a file in its default macOS app. The command palette (`⌘K`) can also reveal files in Finder or copy their paths. Type part of a command name in English or Russian, use the arrows to select it and press `Enter`. Results use the active language. You can also search by the shortcut displayed in the palette, such as `F5` or `cmd+shift+f`. Words can appear in any order. Press `Esc` to return to the field or pane you were using.
+
+- **Paths.** Click an ancestor in the path to jump there. Click the current folder name or press `⌘L` to select the whole path for replacement. Going up selects the folder you left. Back and Forward remember the cursor in each local folder for that visit. Each tab keeps its own history.
+- **Tabs.** `⌘T` opens a tab and `⌘W` closes it. Each pane numbers its own tabs. Use `⌘1`–`⌘9` for the first nine or `Ctrl Tab` and `Ctrl Shift Tab` to cycle through all of them.
+- **Filter.** Press `⌘F` or click the filter icon next to the path. Clear the query and press `Esc` to hide the field. Moving focus leaves the field in place.
+- **Sort.** Click a column heading to sort. Click again to reverse the order. The available keys are name, extension, size and modification date.
+- **Status.** The bottom of each pane shows folder and file counts and total file size. Marking items switches the total to the marked files. If you only mark folders, the size disappears because Rove does not count their contents recursively.
+- **Permissions.** The status line shows the current name and, when space allows, Unix permissions. Hover for an explanation of owner, group and other permissions. Symlinks show the link's own mode. This indicator is hidden in archives and SFTP panes.
+
+Rove reads directories in the background and draws visible rows on demand. It groups macOS FSEvents notifications for visible local folders and refreshes the lists. After an unambiguous rename, the cursor and mark follow the file. `⌘R` refreshes manually. If opening a directory takes unusually long, check for a macOS access prompt or use `⌘L` to go elsewhere.
+
+If a folder stops responding or access is revoked, a failed refresh clears its stale rows and marks. Check the folder's permissions or reconnect the volume, then choose **Retry**. The tab keeps its path and filter.
+
+### File actions
+
+Right-click or Control-click a row to see its actions. You can also press `Shift F10` in a file pane. Use the arrows, `Home`, `End` or `Tab` to choose an action, then press `Enter`. Press `Esc` to dismiss the menu. The shortcut column follows your function-key assignments.
+
+- Right-click a marked row to work on the group. Right-click a different row to act on that item alone. Dismissing the menu leaves your marks intact. Starting a single-item transfer from an unmarked row clears the other marks.
+- `Shift F10` uses the marked items even if `Space` moved the cursor to the next row. With no marks, it uses the cursor.
+- A local folder can open in a new tab or in the opposite local pane. The latter keeps the original pane active.
+- Right-click empty space for actions on the current folder. Archives expose read-only actions and extraction. SFTP actions depend on the selected item and the other pane.
+
+`Page Up` and `Page Down` use the number of rows that fit in the pane. Hold `Shift` and use `↑` or `↓` to extend a selection. Reverse direction to shrink it without removing earlier marks. `⌘⌥A` clears the active pane's marks.
+
+### Settings and saved layouts
+
+Open the sliders icon in the upper right or press `⌘,`. `Tab` switches sections, `↑` and `↓` select an option, and `←` and `→` change its value. Changes take effect immediately and save automatically. `Esc` closes Settings.
+
+**Appearance** offers English and Russian, the Arch, Dusk and Pine themes, and three row heights. File icons and the function key bar can be hidden separately. A new session starts in English with Arch and Classic row height. Upgrading preserves the previously selected language.
+
+**Keyboard** lets you assign actions to `F2`–`F10` in the file panes. The function bar and command palette reflect the new assignments. Press `⌘⌫` in this section to restore the defaults. The viewer, editor and search window keep their own bindings.
+
+Press `⌘D` to bookmark the current local folder or remove its bookmark. The star next to the path and `⌘B` open a filterable list of favorites and workspaces. Press `⌘⇧B` to name and save the current layout. A workspace records both panes' local tabs, sort orders, active pane and hidden-file setting. Select it and press `Enter` to restore it. `⌘⌫` or the × button removes the list entry and leaves the files alone. You can save up to 128 bookmarks and 32 workspaces.
+
+The session also remembers paths, tabs, window bounds and terminal height. The default file is `~/Library/Application Support/Rove/session.json`. Set `ROVE_STATE_DIR` to use another directory. Rove restores up to 32 tabs per pane and limits the session file to 1 MiB. [Agent tasks](agents.md#data-and-permissions) have their own storage location.
+
+If a session is corrupt, oversized, unreadable or written by a newer version, Rove starts with defaults and leaves the original in place. Quit Rove and back up the file before repairing it or moving it aside. A missing file is recreated on the next save.
+
+## Find, preview and edit
+
+### Quick open
+
+In a local folder, press `⌘P` and type letters from a name or path in order. For example, `wnlst` matches `WindowList.rs`. Select a match with the arrows. `Enter` enters a folder or selects a file, and `⌘Enter` reveals the item in its parent folder.
+
+Quick open searches in the background, respects the current hidden-file setting and skips symlink traversal. It scans up to 500,000 entries and 128 levels, displays the best 150 matches and releases the list when closed.
+
+### Search by name and content
+
+Press the Search button, `⌘⇧F` or `⌥F7` to search the active folder and its descendants. Enter part of a file name or a pattern such as `*.rs` or `report-??.txt`. Patterns match the entire name. Press `Tab` to enter text to find inside files. You can leave either field empty.
+
+- `Enter` in a field starts a search. `⌘Enter` also starts it. `⌘I` toggles case sensitivity and `⌥H` toggles hidden entries.
+- In the results, `Enter` reveals the item in a pane. `F3` opens the viewer and `F4` opens the editor. Both jump to the first content match when searching inside files.
+- `Esc` interrupts a scan or closes the search window.
+
+Each field accepts up to 4,096 bytes. Search returns up to 10,000 results and descends up to 128 levels. It skips symbolic links and special files. During a content search, a zero byte in a block read from a file marks it as binary.
+
+### Preview and viewer
+
+`Ctrl Q` temporarily replaces the opposite pane with a preview. Move the cursor to inspect text, images, binary data or the first 128 entries in a folder. `Esc` or `Ctrl Q` restores the pane. `F3` opens the full viewer.
+
+The viewer reads text and hex in 64 KiB pages. `Page Up` and `Page Down` change pages. `⌘⇧H` toggles hex. `⌘F` searches the current page, `⌘G` finds the next match and `⌘⇧G` finds the previous one. `Esc` returns to the files. Images are limited to 32 MiB and 16 megapixels. Animated files show their first frame.
+
+### Editor
+
+`F4` opens regular UTF-8 files up to 4 MiB with lines up to 64 KiB. The editor supports selection, multiline paste, undo (`⌘Z`), redo (`⌘⇧Z` or `⌘Y`) and search (`⌘F`, `⌘G`, `⌘⇧G`).
+
+Use `⌘S` or `F2` to save. Closing with `Esc`, `⌘W` or `⌘Q` prompts you about unsaved edits. Rove preserves the byte order mark, original line endings and standard file permissions. If the file changed on disk, the editor keeps your edits in memory and stops the save. It refuses to open symbolic links and hard-linked files for writing.
+
+## File operations and undo
+
+### Copy, move, create and delete
+
+`F5` copies to the opposite pane, `F6` moves, `F7` creates a folder and `F8` moves items to the Trash. Before confirming a copy, move or deletion, scroll through the full list with the mouse or `Page Up` and `Page Down`. Items from a single folder share a path heading. In the destination field, `~` means your home folder.
+
+The untouched destination of a copy or move retains its original file-system path, including unusual bytes and line breaks. Rove escapes these characters in the input. Editing that input supplies a new path.
+
+Operations run in a background queue with progress and cancellation. Rove checks the device and inode of selected sources before a move or deletion. If an item was replaced while waiting, refresh the pane and select it again. Changes to the contents of the same file can keep its identity. **Cancellation stops the remaining work.** Already completed operations can remain on disk.
+
+If names collide, compare the two versions side by side. Regular files show size and modification time. The **Newer** indicator uses modification time. During extraction Rove hides the timestamp of the temporary copy. Use `←`, `→` or `Tab` to choose **Keep both** (the default), **Replace** or **Skip**. Press `Enter` to confirm or `Esc` to stop the operation. Replace is unavailable when both paths refer to the same object.
+
+**Replacing a folder replaces it as a whole.** Rove stages a copy before putting it in the destination. It preserves permissions, dates, extended attributes and symbolic links. Replaced items go to the macOS Trash through `NSFileManager`. When moving between volumes, Rove moves the source to the Trash after verifying it and publishing the copy.
+
+### Undo and recovery
+
+**After an unexpected exit.** Rove looks for records of interrupted local file operations at startup. A **File recovery** strip appears below the panes if there is something to inspect. Choose **Review** or press `⌘K` and search for **Recover interrupted operations**. Recovery never restarts a transfer or automatically replaces a file.
+
+| In File recovery | Action |
+| --- | --- |
+| `←` / `→` | Select a retained item |
+| `Enter` | Show the retained or restored item in a pane |
+| `⌘Enter` | Confirm a restore when the original has been verified |
+| `⌘R` | Check again after reconnecting a volume or resolving a conflict |
+| `Esc` / `H` | Close the review / hide the strip for this session |
+
+If the original name is free, restore puts the retained version back there. If the name is taken, **Restore alongside** chooses a free name such as `report (2).txt`. A changed item or a different volume blocks automatic placement. Reconnect the original disk, then refresh. A remounted disk may have a different device identity. If verification keeps failing, inspect the displayed location manually.
+
+An **Incomplete copy** can be inspected with `Enter`. Compare it with the source and retry the copy if needed. Rove never promotes partial bytes to the destination or automatically deletes them during recovery. Remove an incomplete copy manually only after checking that you have everything you need. A replacement interrupted between renames can leave both a previous version and a partial copy.
+
+**Storage and scope.** Recovery records sit in a private `recovery` directory beside `session.json`. They include native paths and file identities. Retained data stays inside a hidden `.rove-operation-*` directory in the destination folder. Keep both until recovery is complete. Rove writes a record before moving a previous version aside, staging a case-only rename or temporarily holding an item during undo. A live worker locks its record so other Rove windows skip it. The startup check also recognizes interrupted staged copies and archive creation.
+
+Recovery covers retained files, not a replay of every user action. A completed same-volume rename, something already sent to Trash, or a queued job that never started may have no staged copy. The `⌘Z` history lasts for the current session only. These safeguards cannot repair damaged media.
+
+**Disk errors.** When a transfer runs out of space, hits a disk quota or loses its destination, Rove stops that batch. Check which items already completed before retrying. Cross-volume moves compare ordinary file bytes and symlink targets before recycling the source. This extra read can take time. If verification fails, Rove keeps the source.
+
+
+The result and any available `⌘Z` action appear below the panes. The session keeps up to 32 operations. Undo covers local copy, paste, move, single rename, folder creation, archive creation and archive extraction. Undoing a copy moves the copy to the Trash.
+
+Rove can restore deleted or replaced items when macOS returns an accessible Trash path. If an item has changed or its name is occupied, undo can stop. You can also restore items from the Trash in Finder, dragging them back if needed.
+
+A cancelled batch can still have undoable changes. If a batch replaces the same destination twice, Rove cannot reliably undo both versions. It clears undo history so that pressing `⌘Z` cannot reverse an unrelated earlier command. Use **Keep both** to preserve both versions.
+
+Batch rename, SFTP, folder sync and agent edits have separate behavior and do not enter this undo history. See [sync backups](#compare-and-sync) and [agent recovery](agents.md#review-and-apply-changes).
+
+### Clipboard and drag and drop
+
+Mark items with `Space` or position the cursor on a single item. Copy with `⌘C` or cut with `⌘X`, then switch to the destination and press `⌘V`. An arrow marks cut items. `Esc` in a pane cancels the cut. Pasting a copy into its original folder picks a free name such as `report (2).txt`.
+
+The clipboard works with Finder. Cut-and-paste moves files only within the current Rove session. Other apps receive regular file references.
+
+Drag a row or marked group to a local pane, folder or `..` row. Check the destination before confirming. The default is copy. Hold `Shift` when dropping inside Rove to move. A drop from Finder proposes a copy. To copy into Finder, drag beyond the Rove window edge. Archives and SFTP do not support drag and drop.
+
+### Rename
+
+`F2` or `Shift F6` edits a single name. For files, the initial selection leaves the last extension untouched. `⌘A` selects the extension too. `Enter` accepts and `Esc` cancels. If a name is taken, choose another. Use `F6` to move an item to another folder.
+
+Mark several items and press `F2` to batch rename. `⌘⇧R` or `Ctrl M` opens the pattern editor directly. `{name}` means the name without its final extension, `{ext}` includes the leading dot, and `{n}` numbers items in pane order. For example, `Photo-{n:03}{ext}` produces `Photo-001.jpg`, `Photo-002.jpg` and so on.
+
+Set a replacement string, starting number and digit width. `⌘I` cycles case modes, `⌘R` resets the fields and `Tab` moves between them. Check the preview and press `⌘Enter` to apply. Conflicts block the operation. On failure Rove attempts to restore the original names without overwriting other files.
+
+## Archives
+
+Open a ZIP, TAR, TAR.GZ, TAR.BZ2 or TAR.XZ file with `Enter`, a double-click or `Ctrl Page Down`. The archive opens read-only in the current tab. Navigate with `Enter` and `Backspace`. From the archive root, `Backspace` returns to the containing folder with the archive selected. Press `⌘R` to rebuild the index if the archive changes on disk.
+
+- **Preview and extract.** `F3` previews a file. Mark files or folders with `Space` and press `F5` to extract them. The destination defaults to the other pane. For duplicate names you can replace, keep both or skip. Rove removes temporary files when you close the preview or finish extraction.
+- **Create an archive.** Select items from one local folder and press `⌥F5`. Choose ZIP, TAR, TAR.GZ, TAR.BZ2 or TAR.XZ using the buttons, `Tab` or `Shift Tab`. Typing a recognized suffix such as `.tgz` also selects the format. Confirm with `Enter`. Rove uses `/usr/bin/tar` for creation, verifies the result with libarchive and publishes it next to the sources under a free name. New archives omit resource forks, ACLs and extended attributes. Compressed TAR files are read sequentially.
+
+Archives must use UTF-8 paths. Limits include 50,000 entries, 64 levels, 512 MiB per file, 2 GiB for the archive and 2 GiB for the expanded contents. A path can use up to 768 bytes, with up to 255 bytes per component and 16 MiB of indexed paths in total. Rove rejects expansion above 512 times the compressed size when the result exceeds 16 MiB.
+
+Encrypted, split and ZIP64 archives are unsupported, as are links, special files, unsafe paths and conflicting paths.
+
+## Compare and sync
+
+### Compare two trees
+
+Open a folder in each pane. Click the opposing arrows or press `⌘⇧D`. Rove compares relative paths, types and file contents. For symlinks it compares the stored targets. It ignores dates and permissions. Comparison is read-only.
+
+| Key | Action |
+| --- | --- |
+| `0` / `1` | All entries / differences |
+| `2` / `3` | Only on the left / only on the right |
+| `4` / `5` | Changed files / conflicting types |
+| `6` / `7` | Errors / identical entries |
+| `Space` | Show the line-by-line diff |
+| `Tab`, then `F3` | Choose a side and open its file |
+| `Enter` | Move the pane cursors to the selected items |
+| `⌥H` / `⌘R` | Toggle hidden entries / refresh the comparison |
+| `Ctrl C` | Stop the scan |
+
+Comparison handles up to 100,000 paths and 128 levels. Text diffs are limited to 128 KiB per side and 4,000 output lines.
+
+### Sync in one direction
+
+1. Open two different local folders and press `⌘⇧Y`, or choose **Sync** from a comparison. The initial direction is left to right. `Tab` reverses it. `←` and `→` point toward the destination.
+2. **Check the full plan.** It covers the whole compared tree, regardless of the current results filter. To include hidden entries, show them before comparing or toggle `⌥H` in the comparison.
+3. Review the **New folder**, **Copy** and **Replace** rows. `Space` toggles a row. `⌘A` selects or clears all rows. Each direction keeps its own selection.
+4. Press `⌘Enter` to apply or `Esc` to go back to comparison. During a write, `Esc` requests cancellation and rollback.
+
+Items found only at the destination stay in place. Rove skips links and type conflicts. It blocks writes if the roots are identical or nested, the comparison is incomplete or a selected item has changed. Use `⌘R` to refresh and review the plan again.
+
+Previous versions of replaced files go into a hidden `.rove-sync-backup-*` folder under the destination, using their original relative paths. Press `⌘⇧.` to show hidden files and copy back the version you need. Rove attempts rollback on failure or cancellation. A concurrent change can prevent full rollback.
+
+## SFTP
+
+Open **SFTP connections** with the server icon or `⌘⇧S`. You can also paste an `sftp://` URL into the path field with `⌘L`. Connections use the active tab. Disconnecting returns to its local folder.
+
+### Save a connection
+
+1. Enter a host or OpenSSH alias. You can paste `user@host:2222/folder` into the server field instead of filling separate fields. For IPv6 with a port use brackets, as in `user@[::1]:2222`.
+2. Leave the user and port blank to use OpenSSH defaults. The start folder can be an absolute path like `/srv/site`. Leave it blank to open the server's default folder.
+3. Enter a profile name, or leave it blank to use the server address. Choose the authentication method and press `⌘S` to save without connecting.
+4. Choose a saved entry with the mouse or `↑` and `↓`. Use `Tab` and `Shift Tab` to switch fields, then press `Enter` to connect. Editing an entry and pressing `⌘S` updates it. Use `⌘N` for a new entry or `⌘⌫` and confirmation to forget the selected profile.
+
+The profile list is stored locally in the session file and holds up to 64 entries. It can contain server names, usernames, ports, starting paths, the login method and a key file path. Rove remembers no password or private key contents. Profiles stay disconnected at launch. In a connected pane, `⌘D` opens the current server and folder in the connection manager for saving. Reconnect also opens the manager for review.
+
+### Authentication
+
+Rove uses `/usr/bin/ssh` and requires an already trusted server key. Verify a new host independently and configure it in OpenSSH first. A changed host key blocks the connection.
+
+- **SSH key** (`⌘1`). Use the configured identity or SSH agent, or enter an absolute identity file path or a path beginning with `~/`. For an encrypted key, unlock it in your SSH agent before connecting.
+- **Password** (`⌘2`). OpenSSH asks for the password in a separate secure macOS field at connection time. The prompt passes the answer directly to OpenSSH. Never put a password into an address, profile name or custom command. This mode handles SSH password authentication. Keyboard-interactive challenges and multi-factor prompts are unsupported.
+
+### Work with remote files
+
+The pane supports history, filtering, rename (`F2`), folder creation (`F7`) and preview of regular files up to 32 MiB (`F3`). It refreshes roughly every 10 seconds when visible and active. Use `⌘R` for a manual refresh.
+
+Before a rename, Rove checks the parent folder and compares the item's mode, size and modification time with the listing. If a check fails, refresh and select the item again. SFTP v3 cannot guarantee that the server will leave the item unchanged between the check and the rename.
+
+- **Transfer** — Mark files or folders in the source pane and press `F5`. Start on the local side to upload, or on the server side to download. Check the destination and press `Enter`. Rove checks for existing names and calculates the size before copying. The progress bar shows the byte count, percentage, average speed and estimated time left. Finalizing can take longer than the estimate.
+- **Hidden files** — Folder transfers in either direction skip nested Rove recovery, staging and trash directories identified by their generated names. Rove reports how many it skipped. To copy a recovery folder, show hidden items with `⌘⇧.` and select that folder directly. Other hidden files, including `.env`, still travel with the folder.
+- **Limits and cancellation** — A transfer supports up to 100,000 entries, 64 levels and 32 MiB of nested names. A symbolic link stops the scan. Use `Esc` to cancel. Completed top-level items stay in place. If cleanup fails, check the reported `.rove-sftp-*` location before trying again.
+- **Reconnect** — After a drop, choose **Reconnect** in the message or pane, or press `⌘R` in the disconnected pane. Review the prefilled details and press `Enter`. Returning to the same folder with the same server and login settings preserves history, filter and cursor where possible. Rove clears marks and refreshes the listing. Check the destination before retrying an interrupted operation. Rove never replays it automatically.
+- **Permissions** — Select one readable file or folder and press `⌘I`, or choose **Permissions…** in the file menu. Toggle the owner, group and other permissions or type three octal digits such as `640`. Confirm with `⌘Enter` or **Apply**. Only this item changes. Removing owner access can require another tool to restore it. Rove rejects symlinks, special bits and private SFTP directories. The server must support changing permissions through a file handle. SFTP v3 cannot distinguish replacements with identical attributes.
+- **Edit.** Use `F4` on a writable regular UTF-8 file up to 4 MiB. Press `⌘S` to upload the edits. Rove checks the server content and attributes against the version opened, verifies the staged upload and retains the original in `.rove-sftp-edit-*/original` on the server. Each successful save keeps a backup. If the file changed or the operation fails, the editor keeps your unsaved text. Copy it somewhere safe before closing.
+- **Recover an interrupted save.** SFTP v3 uses two separate renames. A disconnect can leave the destination temporarily absent. Reconnect, show hidden files with `⌘⇧.` and inspect the reported folder for `original` and `new`. Back up both before resolving the conflict manually. The server must report compatible ownership and permissions. Rove cannot preserve hard-link relationships, ACLs or extended attributes through this protocol.
+- **Server trash.** `F8` shows the selected group and its recovery location. Confirm with `⌘Enter` or the button. Rove moves the items to a private `.rove-sftp-trash-*` folder on the same server. Symlinks move as links. In a remote pane, `⌘Z` offers to restore the most recent group on that connection if the original names are free. The undo record lives in memory until you quit or replace it with a later group. The server folders remain on disk. Keep the location if you may need it later. If interrupted, inspect both folders before retrying.
+
+## Local Git
+
+Rove runs Git locally in the background. File badges show `M` for modified, `A` for added, `?` for untracked, `!` for a conflict and `D` for deleted content. Folders summarize changes below them. Badges may be missing if a command times out, returns too much output or encounters external filters or configuration includes.
+
+The command line shows the current branch next to the path, or `HEAD` when detached. Click the branch there, choose **Git** in the toolbar or press `⌘G`. For a changed file, Rove opens its diff. For a clean file, it opens its history. Inside Git, clicking the branch name lists local branches. `Esc` returns to the file panes.
+
+| View | Controls |
+| --- | --- |
+| `1` Changes | `↑` and `↓` select a file. `←` and `→` switch between the entire file and its hunks. `Space` stages the selection. |
+| `2` Staged | Inspect the index. `Space` unstages the file or hunk while preserving working files. |
+| `3` History | Browse up to 250 local commits for the selected file, following renames. Use the arrows to switch revisions. |
+| `4` Branches | Select a local branch and confirm the switch. The working tree must be clean. |
+| `5` Stash | Preview a saved change. `Enter` offers to restore it with the index and keeps the stash entry. The working tree must be clean. |
+
+Use `Page Up` and `Page Down` to scroll the diff. `⌘R` refreshes repository state. Rove checks the state again before writing. If the repository changed, refresh and check the selection again.
+
+**Commit.** `⌘Enter` opens the local commit form. Review the staged files, enter a message and press `Enter`. The commit includes the **entire index**. Commits from this view are unsigned and bypass user hooks. Use your normal terminal workflow when hooks or signing are required.
+
+**Stash.** `⌘S` saves changes including untracked files. Rove supplies Git with ignore rules for untracked `.rove-operation-*`, `.rove-ai-recovery-*`, `.rove-sync-backup-*`, `.rove-sftp-*` and `.rove-rename-*` directories. It leaves the project's `.gitignore` unchanged. The application bundle includes these rules. For development, run through Cargo or use the standard project target directory.
+
+**Conflicts.** Compare both text versions side by side and choose **Ours**, **Theirs** or a manually resolved **Worktree**. `Enter` asks for confirmation. The decision applies to the whole file. When replacing it, Rove saves the previous working version under `.git/rove-recovery/`. Resolution supports two existing text versions of up to 2 MiB each.
+
+This view makes no network requests. External filters, configuration includes and external drivers can block it. Limits include 50,000 changes, 300 stash entries and 8 MiB of output per command. Hunk staging works for modified text files with unchanged permissions and up to 1,000 hunks.
+
+## Custom commands and macros
+
+Open the manager with `⌘⇧U` in a local file pane. These settings are saved with your session.
+
+**Panel macro.** Press `Ctrl Shift R` to start recording. Move the cursor, mark items, change the sort order or switch panes with the keyboard. Press the same shortcut again to save, then `Ctrl Shift P` to replay once. Try recording two presses of `Space` followed by `Tab`. One sequence of up to 128 steps is kept. `Esc` cancels recording or playback. The recorder accepts panel navigation, sorting and selection steps. It cannot replay shell commands, network actions, file mutations or arbitrary text.
+
+**Custom commands.** Press `⌘N` to add a template, `⌘E` to edit or `⌘⌫` to remove one. `Tab` switches fields. Use `⌘S` to save. Keep credentials out of templates, which are stored as plain text. You can save up to 24 commands.
+
+| Placeholder | Value |
+| --- | --- |
+| `{cwd}` | Active folder |
+| `{item}` | Path under the cursor |
+| `{selected}` | Marked paths, or the cursor item if there are no marks |
+| `{other}` | Local folder in the opposite pane |
+
+For example, save `ls -lh {selected}`. Use placeholders as standalone, unquoted arguments. Rove quotes each path individually and rejects ambiguous substitutions. Pressing `Enter` on a saved command places the expanded text in the command line for review. Only a separate `Enter` runs it.
+
+## Command line and terminal
+
+**One command.** Press `Ctrl O` to focus the command line. Rove runs commands through `zsh -f -c` in the active folder. The built-in `cd` command updates the pane and accepts quoted paths. The view keeps the last 512 KiB of output. `Ctrl C` stops the command and its child processes. Background processes started by the command end when it exits. Use `⌥Enter` to run the line in a new interactive session instead.
+
+**Interactive terminal.** Click **Terminal** or use `⌘⇧T`. The terminal runs a PTY with ANSI emulation, scrollback, text selection and Unicode input. Drag its top edge to resize. The built-in zsh prompt shows the current directory and a nonzero exit status from the previous command. When a shell exits, its tab shows the exit code. Rove leaves shell configuration files unchanged.
+
+| Terminal keys | Action |
+| --- | --- |
+| `⌘T` or `+` | Start a new session |
+| `Ctrl Tab` | Switch sessions |
+| `⌘C` / `⌘V` | Copy selected text / paste |
+| `Ctrl C` | Send the interrupt keystroke to the running program |
+| `Shift Page Up` / `Shift Page Down` | Scroll through output |
+| `⌘⌥Enter` | Expand the terminal to the window or restore the panes |
+| `⌘⇧T` | Hide or show the terminal, keeping processes alive |
+| `⌘W` | Close the current session and end its processes |
+
+Quitting Rove ends its terminal processes. The **View** menu and command palette can start Codex CLI or Claude Code in a terminal. The CLIs handle sign-in. Direct terminal sessions run in the current directory. Use [Agents](agents.md) for a separate working copy and a review step.
+
+## Keyboard reference
+
+These are the default file pane bindings. `⌘` means Command, `⌥` means Option (Alt), `⇧` means Shift and `⌫` means Backspace. Hold `Fn` if macOS uses the top row for media controls. `⌘,` opens Settings, where you can reassign `F2`–`F10`. Context-specific shortcuts are listed in the sections above and in the [Agents reference](agents.md#keyboard-reference).
+
+| Navigation | Action |
+| --- | --- |
+| `Tab` / `Shift Tab` | Switch panes |
+| `↑` / `↓`, `Home` / `End` | Move the cursor |
+| `Page Up` / `Page Down` | Move by a page of visible rows |
+| `Enter` / `⌘↓` | Open a file or folder |
+| `Backspace` / `⌘↑` | Go to the parent folder |
+| `⌘[` / `⌘]` | Go back / forward |
+| `⌘L` / `⌘⇧G` | Enter a path |
+| `⌘P` | Quick open by name or path |
+| `⌘F` | Filter the current folder |
+| `⌘⇧F` / `⌥F7` | Search by name and content recursively |
+| `⌘⇧.` | Toggle hidden files |
+| `⌘T` / `⌘W` | Open / close a tab |
+| `⌘1`–`⌘9` | Select a numbered tab in the active pane |
+| `Ctrl Tab` / `Ctrl Shift Tab` | Next / previous tab |
+| `⌘D` / `⌘B` | Toggle the current folder's bookmark / open favorites and workspaces |
+| `⌘⇧B` | Save a workspace |
+| `⌘R` | Refresh the pane |
+| `Ctrl F3` / `Ctrl F4` / `Ctrl F5` / `Ctrl F6` | Sort by name / extension / modified date / size |
+
+| Files | Action |
+| --- | --- |
+| `Space` / `Insert` | Toggle a mark and move down |
+| `Shift ↑` / `Shift ↓` | Extend or shrink a range of marks |
+| `⌘A` / `⌘⌥A` | Mark all visible items / clear all marks |
+| `Shift F10` | Open file actions |
+| `⌘C` / `⌘X` / `⌘V` | Copy / cut / paste files |
+| `⌘⇧C` | Copy a path |
+| `F2` / `Shift F6` | Rename an item or a marked group |
+| `⌘⇧R` / `Ctrl M` | Open batch rename |
+| `Ctrl Q` | Preview in the opposite pane |
+| `F3` / `F4` | Open the viewer / editor |
+| `F5` | Copy to the other pane, transfer over SFTP or extract from an archive |
+| `F6` / `F7` | Move to the other pane / create a folder |
+| `F8` / `⌘⌫` | Move to the Trash |
+| `⌘Z` | Undo a local file operation |
+| `⌥F5` | Create a ZIP or TAR archive from selected items |
+| `Enter` / `Ctrl Page Down` on an archive | Browse the archive in the current pane |
+| `⌘⇧D` / `⌘⇧Y` | Compare folders / open a one-way sync plan |
+| `⌘⇧S` | Manage saved SFTP connections |
+| `⌘R` in a disconnected SFTP pane | Review settings and reconnect |
+| `⌘I` / `⌘Enter` in SFTP | Review / apply permissions for one item |
+| `F4` / `⌘S` in SFTP | Open a remote file / save it back |
+| `F8` / `⌘Z` in SFTP | Move to server trash / restore the last group |
+
+| Tools | Action |
+| --- | --- |
+| `⌘,` | Open appearance, language and keyboard settings |
+| `⌘K` / `⌘⇧P` / `F9` | Open the command palette |
+| `⌘G` | Open local Git for the current selection |
+| `⌘⇧A` | Open Agents and its task queue |
+| `⌘⇧U` | Manage custom commands and the saved macro |
+| `Ctrl Shift R` / `Ctrl Shift P` | Start or stop recording / play a panel macro |
+| `Ctrl O` / `Ctrl C` | Focus the command line / stop a one-off command |
+| `⌥Enter` | Run the command line in a new terminal session |
+| `⌘⇧T` / `Ctrl` + backtick | Show or hide the terminal |
+| `Esc` | Dismiss the palette or return to the file list |
+| `⌘Q` / `F10` | Quit Rove |
