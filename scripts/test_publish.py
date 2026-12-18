@@ -83,10 +83,19 @@ class SigningPolicyTests(unittest.TestCase):
 STUBS = """
 git() { echo tested; }
 gh() {
+  echo "diagnostic fixture-only-token" >&2
+  if [[ -n "$GH_DEBUG" || "$1" == "$FAIL_COMMAND" ]]; then
+    echo "error fixture-only-token"
+    return 1
+  fi
   case "$1 $2" in
     "api "*) echo "$HEAD_COMMIT" ;;
     "release view") [[ "$STATE" != missing ]] && echo "$STATE" ;;
-    "release create") printf '%s\\n' "$@" ;;
+    "release create")
+      printf '%s\\n' "$@" > "$RUNNER_TEMP/arguments"
+      echo "response fixture-only-token"
+      if [[ "$FAIL_COMMAND" == create ]]; then return 1; fi
+      ;;
     *) exit 99 ;;
   esac
 }
@@ -122,15 +131,24 @@ class ReleaseTests(unittest.TestCase):
             "GITHUB_OUTPUT": str(self.root / "outputs"),
             "GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": self.tag,
             "GITHUB_REPOSITORY": "example/rove", "GITHUB_SERVER_URL": "https://example.invalid",
-            "BUILT_COMMIT": "tested", "HEAD_COMMIT": "tested", "STATE": "missing", **extra,
+            "BUILT_COMMIT": "tested", "HEAD_COMMIT": "tested", "STATE": "missing",
+            "GH_DEBUG": "api", "GH_TOKEN": "fixture-only-token", **extra,
         }
+        arguments = self.root / "arguments"
+        arguments.unlink(missing_ok=True)
         run = subprocess.run(
             ["/bin/bash", "-e", "-c", STUBS + step(name)],
             cwd=self.root if name == "version" else self.packages,
             env=env, text=True, capture_output=True, check=False,
         )
+        self.assertNotIn(env["GH_TOKEN"], run.stdout + run.stderr)
         self.assertEqual(run.returncode == 0, ok, run.stderr)
-        return run.stdout.splitlines()
+        return arguments.read_text().splitlines() if arguments.exists() else []
+
+    def test_publish_suppresses_cli_responses_and_propagates_errors(self):
+        self.fixture("0.1.1-alpha")
+        self.assertEqual(self.execute("publish", ok=False, FAIL_COMMAND="api"), [])
+        self.assertIn("create", self.execute("publish", ok=False, FAIL_COMMAND="create"))
 
     def test_alpha_and_stable(self):
         for version in ("0.1.0-alpha", "0.1.0"):

@@ -1,11 +1,13 @@
 """Offline release checks. No real signing identities or Apple requests."""
 
 import hashlib
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -162,19 +164,74 @@ class SigningTests(unittest.TestCase):
         self.assertNotIn("private", str(failure.exception))
         self.assertNotIn("APPLE_APP_PASSWORD", self.process.call_args.kwargs["env"])
 
-    def test_notary_failure_logs_only_a_valid_submission_id(self):
+    def test_signing_does_not_log_credentials_or_certificate_details(self):
+        for failure in ("import", "--force", None):
+            def tool(args, failure=failure, **kwargs):
+                self.assertTrue(kwargs["capture_output"])
+                self.assertNotIn("MACOS_CERTIFICATE_P12", kwargs["env"])
+                self.assertNotIn("MACOS_CERTIFICATE_PASSWORD", kwargs["env"])
+                # Model a very noisy CLI that even repeats its own arguments.
+                diagnostic = (IDENTITY + " " + " ".join(map(str, args))).encode()
+                output = diagnostic
+                if args[1] == "list-keychains":
+                    output = b'"/example/login keychain"'
+                if args[1] == "find-identity":
+                    output = IDENTITY.encode()
+                if args[1] == "--display":
+                    diagnostic += b" Timestamp=fixture flags=0x10000(runtime)"
+                return subprocess.CompletedProcess(args, int(args[1] == failure), output, diagnostic)
+
+            os.environ.update(MACOS_CERTIFICATE_P12="ZmFrZQ==", MACOS_CERTIFICATE_PASSWORD="dummy-pass")
+            self.process.side_effect = tool
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                if failure:
+                    with self.assertRaises(SystemExit) as result:
+                        signing.sign(signing.APP, TEAM)
+                    operation = "Keychain import" if failure == "import" else "Sign Rove.app"
+                    self.assertEqual(str(result.exception), f"{operation} failed (exit 1)")
+                else:
+                    signing.sign(signing.APP, TEAM)
+            self.assertEqual(output.getvalue(), "")
+
+    def test_launch_errors_cannot_print_arguments_or_output(self):
+        for error in (OSError("private"), ValueError("private"),
+                      subprocess.CalledProcessError(1, ["tool", "private"])):
+            self.process.side_effect = error
+            with self.assertRaises(SystemExit) as failure:
+                signing.private_command("tool", "private", operation="Fixture")
+            self.assertEqual(str(failure.exception), "Fixture could not run")
+            self.assertTrue(failure.exception.__suppress_context__)
+
+    def test_apple_responses_and_transformed_secrets_stay_private(self):
+        self.enterContext(patch.object(signing, "verify_signature"))
         self.process.side_effect = None
-        with patch("builtins.print") as write:
-            for submission in (SUBMISSION, "unsafe-output"):
-                data = json.dumps({"id": submission, "status": "Invalid", "message": "sensitive"})
-                self.process.return_value = subprocess.CompletedProcess([], 1, data.encode(), b"sensitive")
-                with self.assertRaises(SystemExit) as failure:
-                    signing.private_command(signing.XCRUN, "notarytool", "submit", operation="Fixture")
-                self.assertNotIn("sensitive", str(failure.exception))
-            write.assert_called_once_with(f"Apple submission ID: {SUBMISSION}", flush=True)
+        for code, status in ((0, "Accepted"), (0, "Invalid"), (1, "Rejected"), (1, "Accepted")):
+            with self.subTest(code=code, status=status):
+                os.environ.update(APPLE_ID="test@example.invalid", APPLE_APP_PASSWORD="dummy-pass",
+                                  MACOS_CERTIFICATE_P12="ZmFrZQ==", MACOS_CERTIFICATE_PASSWORD="dummy",
+                                  APPLE_TEAM_ID=TEAM, GITHUB_TOKEN="dummy-token")
+                body = json.dumps({"id": SUBMISSION, "status": status, "message": "test%40example.invalid"})
+                self.process.return_value = subprocess.CompletedProcess(
+                    [], code, body.encode(), b"private tool output: dummy-pass")
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    if code or status != "Accepted":
+                        with self.assertRaises(SystemExit) as failure:
+                            signing.notarize(self.work / "file.dmg", TEAM)
+                        error = str(failure.exception)
+                        self.assertTrue(error.startswith(("Apple notarization.", "Apple did not accept")))
+                        for sensitive in (SUBMISSION, TEAM, "example.invalid", "dummy", "private"):
+                            self.assertNotIn(sensitive, error)
+                    else:
+                        signing.notarize(self.work / "file.dmg", TEAM)
+                self.assertEqual(output.getvalue(), "")
+                kwargs = self.process.call_args.kwargs
+                self.assertTrue(kwargs["capture_output"])
+                self.assertFalse(kwargs["check"])
+                self.assertLessEqual(set(kwargs["env"]), {"HOME", "TMPDIR", "DEVELOPER_DIR", "PATH", "LC_ALL"})
 
     def test_notary_must_explicitly_accept_the_signed_image(self):
-        self.enterContext(patch("builtins.print"))
         image = self.work / "file.dmg"
         verify = self.enterContext(patch.object(signing, "verify_signature"))
         for status in ("Invalid", "In Progress", "Rejected", None, "Accepted"):
@@ -208,7 +265,7 @@ class SigningTests(unittest.TestCase):
             inspect_app(folder / "Rove.app")
 
         for failed in ("staple", "validate", "open", "execute", None):
-            def command(*args, failed=failed):
+            def command(*args, operation, failed=failed):
                 if failed in args:
                     raise SystemExit("failed")
                 if "staple" in args:
@@ -216,7 +273,7 @@ class SigningTests(unittest.TestCase):
 
             image.write_bytes(b"before")
             checksums = self.work / "SHA256SUMS"
-            with patch.object(signing, "run", side_effect=command), \
+            with patch.object(signing, "private_command", side_effect=command), \
                     patch.object(release, "verify_image", side_effect=inspect), \
                     patch.object(release, "source_archive", side_effect=source):
                 if failed:

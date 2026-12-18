@@ -8,7 +8,6 @@ import os
 import re
 import secrets
 import shlex
-import subprocess
 import sys
 import tempfile
 import tomllib
@@ -17,7 +16,7 @@ from pathlib import Path
 # Secret-bearing steps use python -I -S, so only load the adjacent release helper.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release
-from release import APP, DIST, ROOT, require, run
+from release import APP, DIST, ROOT, private_command, require
 
 SECURITY = "/usr/bin/security"
 CODESIGN = "/usr/bin/codesign"
@@ -49,23 +48,6 @@ def team_id():
     team = secret("APPLE_TEAM_ID")
     require(re.fullmatch("[A-Z0-9]{10}", team), "Invalid APPLE_TEAM_ID")
     return team
-
-
-def private_command(*args, operation, diagnostics=False):
-    # security and notarytool accept passwords as arguments. A CalledProcessError
-    # or unfiltered diagnostics could expose them in a public job log.
-    env = {k: os.environ[k] for k in ("HOME", "TMPDIR", "DEVELOPER_DIR") if k in os.environ}
-    env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL="C")
-    result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=False)
-    if result.returncode and args[:3] == (XCRUN, "notarytool", "submit"):
-        # A rejected submission may still have an ID for fetching its private log.
-        try:
-            print_submission_id(json.loads(result.stdout))
-        except (ValueError, SystemExit):
-            pass
-    require(result.returncode == 0, f"{operation} failed (exit {result.returncode})")
-    data = result.stderr if diagnostics else result.stdout
-    return data.decode("utf-8", errors="replace")
 
 
 def check_input(version):
@@ -158,13 +140,14 @@ def sign(path, team):
     verify_signature(path, team)
 
 
-def print_submission_id(response):
+def validate_submission(response):
     require(isinstance(response, dict), "Invalid notarization response")
     submission = response.get("id")
     require(isinstance(submission, str) and re.fullmatch(
         r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", submission, re.IGNORECASE),
         "Missing Apple submission ID")
-    print(f"Apple submission ID: {submission}", flush=True)
+    require(response.get("status") == "Accepted",
+            "Apple did not accept the disk image. Check notarytool history locally.")
 
 
 def notarize(image, team):
@@ -181,21 +164,21 @@ def notarize(image, team):
         response = json.loads(result)
     except ValueError:
         raise SystemExit("Unreadable notarization response") from None
-    print_submission_id(response)
-    require(response.get("status") == "Accepted",
-            "Apple did not accept the disk image. Check the submission log in notarytool.")
+    validate_submission(response)
 
 
 def assess_app(installed):
     verify_signature(installed)
-    run(SPCTL, "--assess", "--type", "execute", installed)
+    private_command(SPCTL, "--assess", "--type", "execute", installed,
+                    operation="Gatekeeper application assessment")
 
 
 def finalize(image, version, arch):
-    run(XCRUN, "stapler", "staple", image)
-    run(XCRUN, "stapler", "validate", image)
+    private_command(XCRUN, "stapler", "staple", image, operation="Attach notarization ticket")
+    private_command(XCRUN, "stapler", "validate", image, operation="Validate notarization ticket")
     verify_signature(image)
-    run(SPCTL, "--assess", "--type", "open", "--context", "context:primary-signature", image)
+    private_command(SPCTL, "--assess", "--type", "open", "--context", "context:primary-signature",
+                    image, operation="Gatekeeper disk image assessment")
     with tempfile.TemporaryDirectory(dir=DIST) as folder:
         work = Path(folder)
         release.verify_image(work, image, version, arch, inspect_app=assess_app)

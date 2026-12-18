@@ -31,6 +31,22 @@ def run(*args):
     subprocess.run(args, cwd=ROOT, check=True)
 
 
+def private_command(*args, operation, diagnostics=False):
+    """Keep signing credentials and tool diagnostics out of the public job log."""
+    env = {k: os.environ[k] for k in ("HOME", "TMPDIR", "DEVELOPER_DIR") if k in os.environ}
+    env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL="C")
+    try:
+        # Never render an exception with its argv. Apple tools take passwords
+        # on the command line and can include account details on either stream.
+        result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit(f"{operation} could not run") from None
+    require(result.returncode == 0, f"{operation} failed (exit {result.returncode})")
+    data = result.stderr if diagnostics else result.stdout
+    return data.decode("utf-8", errors="replace")
+
+
 def bundle_resources():
     paths = [ROOT / "LICENSE", ROOT / "macos/Rove.icns", ROOT / "macos/rove.gitignore",
              ROOT / "macos/THIRD_PARTY_NOTICES.txt", *(ROOT / "macos").glob("LICENSE-*")]
@@ -64,9 +80,10 @@ def check_app(app, version):
     require(version.encode() in binary, "Wrong executable version")
     for marker in (b"/Users/", b"/private/var/folders/", b"/private/tmp/", os.fsencode(ROOT)):
         require(marker not in binary, "A machine-specific build path remains in the binary")
-    run("/usr/bin/codesign", "--verify", "--strict", app)
-    arch = subprocess.check_output(["/usr/bin/lipo", "-archs", exe], text=True).strip()
-    require(arch in ("arm64", "x86_64"), f"Unexpected architecture: {arch}")
+    private_command("/usr/bin/codesign", "--verify", "--strict", app,
+                    operation="Verify application signature")
+    arch = private_command("/usr/bin/lipo", "-archs", exe, operation="Read architecture").strip()
+    require(arch in ("arm64", "x86_64"), "Unexpected application architecture")
     return arch
 
 
@@ -148,11 +165,11 @@ def disk_image(work, version, arch):
 
 
 def verify_image(work, dest, version, arch, inspect_app=None):
-    run(DISK, "verify", "-quiet", dest)
+    private_command(DISK, "verify", "-quiet", dest, operation="Verify disk image")
     mount = work / "verify"
     mount.mkdir()
-    run(DISK, "attach", "-quiet", "-readonly", "-nobrowse", "-noautoopen",
-        "-mountpoint", mount, dest)
+    private_command(DISK, "attach", "-quiet", "-readonly", "-nobrowse", "-noautoopen",
+                    "-mountpoint", mount, dest, operation="Mount disk image")
     try:
         require(os.readlink(mount / "Applications") == "/Applications", "Bad Applications link")
         check_layout(mount)
@@ -164,7 +181,7 @@ def verify_image(work, dest, version, arch, inspect_app=None):
         if inspect_app:
             inspect_app(installed)
     finally:
-        run(DISK, "detach", "-quiet", mount)
+        private_command(DISK, "detach", "-quiet", mount, operation="Unmount disk image")
 
 
 def source_archive(work, version):

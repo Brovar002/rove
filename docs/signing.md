@@ -59,7 +59,9 @@ A missing secret, a mismatched identity or a failed check stops publication. The
 
 ## Diagnose a failed release
 
+The public workflow reports the failing operation and, when available, an exit code. The signing tools keep certificate details, Apple submission IDs and raw responses out of the log. The publisher identity and Team ID remain visible in the distributed signature. Do not enable shell tracing or dump the environment when troubleshooting a release.
+
 - **No valid identity** — check the certificate type, expiration, private key, Team ID and export password. Export just one identity.
-- **Notarization rejected or timed out** — check the submission ID in the step log. Look up the result using `xcrun notarytool info` or `xcrun notarytool log` with your own credentials. Keep detailed logs private. Apple can continue processing after the client timeout. Rerunning the signing job signs a new disk image and starts a new submission.
+- **Notarization rejected or timed out** — run `xcrun notarytool history` on your Mac with your own credentials. Match the DMG name and submission time, then use its ID with `xcrun notarytool info` or `xcrun notarytool log`. Keep detailed logs private. Apple can continue processing after the client timeout. Rerunning the signing job signs a new disk image and starts a new submission.
 - **Retry** — after fixing credentials, rerun failed jobs while the input artifact is available. If it has expired, rerun all jobs. For code changes, issue a new version tag.
 - **First distribution check** — download the published DMG on a clean Mac using a browser, drag Rove into Applications and open it. macOS can still show the normal first-launch confirmation.

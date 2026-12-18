@@ -253,9 +253,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILT_COMMIT: ${{ needs.verify.outputs.commit }}
         run: |
+          set +x
+          unset GH_DEBUG
           tag="$GITHUB_REF_NAME"
           repo="$GITHUB_REPOSITORY"
-          current=$(gh api "repos/$repo/commits/$tag" --jq .sha)
+          if ! current=$(gh api "repos/$repo/commits/$tag" --jq .sha 2>/dev/null); then
+            echo "GitHub could not verify the release tag." >&2
+            exit 1
+          fi
           if [[ "$current" != "$BUILT_COMMIT" || -z "$current" ]]; then
             echo "The tag no longer points to the tested commit." >&2
             exit 1
@@ -270,6 +275,10 @@ jobs:
           fi
           flags=()
           if [[ "$tag" == *-* ]]; then flags+=(--prerelease --latest=false); fi
-          gh release create "$tag" --repo "$repo" --verify-tag --title "Rove ${tag#v}" \
+          if ! gh release create "$tag" --repo "$repo" --verify-tag --title "Rove ${tag#v}" \
             --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}" \
-            Rove-*-macos-*.dmg Rove-*-source.zip SHA256SUMS
+            Rove-*-macos-*.dmg Rove-*-source.zip SHA256SUMS >/dev/null 2>&1; then
+            echo "GitHub release creation failed. Check the release and repository permissions." >&2
+            exit 1
+          fi
+          echo "Published release $tag."
