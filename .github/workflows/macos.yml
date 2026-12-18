@@ -23,7 +23,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     outputs:
-      artifact: ${{ steps.packages.outputs.artifact-id }}
+      application: ${{ steps.application.outputs.artifact-id }}
+      digest: ${{ steps.bundle.outputs.digest }}
       commit: ${{ steps.version.outputs.commit }}
     env:
       CARGO_TERM_COLOR: always
@@ -49,8 +50,8 @@ jobs:
           commit=$(git rev-parse HEAD)
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
-      - name: Test release logic offline
-        run: python3 scripts/test_publish.py
+      - name: Test release and signing logic offline
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
       - name: Install packaging tools and fetch locked dependencies
         env:
@@ -68,15 +69,113 @@ jobs:
           python3 scripts/update-notices.py --check
           cargo test --locked --release
 
-      - name: Package and verify the app, disk image and source archive
+      - name: Build the tested application for signing
+        id: bundle
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+        run: |
+          ./scripts/build-macos.sh
+          digest=$(shasum -a 256 dist/Rove.app/Contents/MacOS/rove | cut -d ' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Transfer the application to the signing runner
+        id: application
+        if: steps.bundle.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Rove-signing-input-${{ github.run_attempt }}
+          path: dist/Rove.app/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Test local packaging without signing credentials
+        if: steps.bundle.outcome == 'skipped'
         run: |
           python3 scripts/release.py
           cd dist
           shasum -a 256 -c SHA256SUMS
 
-      - name: Save verified packages
+      - name: Save preview packages
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Rove-preview-${{ runner.arch }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          path: |
+            dist/Rove-*-macos-*.dmg
+            dist/Rove-*-source.zip
+            dist/SHA256SUMS
+
+  sign:
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    environment: macos-release
+    runs-on: macos-15
+    timeout-minutes: 110
+    outputs:
+      artifact: ${{ steps.packages.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Match the tag checkout and the verified application
+        env:
+          APP_ARTIFACT: ${{ needs.verify.outputs.application }}
+          BUILD_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          [[ "$APP_ARTIFACT" =~ ^[0-9]+$ ]]
+          [[ "$(git rev-parse HEAD)" == "$BUILD_COMMIT" ]]
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.verify.outputs.application }}
+          merge-multiple: true
+          path: dist/Rove.app
+
+      - name: Install pinned disk image tools
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-dmg.txt
+
+      # Secret-bearing steps use isolated Python without site packages.
+      - name: Verify the build and sign Rove with Developer ID
+        env:
+          ROVE_EXECUTABLE_SHA256: ${{ needs.verify.outputs.digest }}
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python3 -I -S scripts/sign_macos.py sign-app
+
+      - name: Build the disk image with the signed application
+        run: python3 scripts/sign_macos.py build-image
+
+      - name: Sign the disk image
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python3 -I -S scripts/sign_macos.py sign-image
+
+      - name: Submit the signed DMG to Apple and wait for acceptance
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python3 -I -S scripts/sign_macos.py notarize
+
+      - name: Staple the ticket, check Gatekeeper and checksum final assets
+        run: |
+          python3 scripts/sign_macos.py finalize
+          cd dist
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Save notarized release packages
         id: packages
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         uses: actions/upload-artifact@v7
         with:
           name: Rove-macOS-${{ runner.arch }}-${{ github.run_attempt }}
@@ -89,7 +188,7 @@ jobs:
             dist/SHA256SUMS
 
   publish:
-    needs: verify
+    needs: [verify, sign]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -97,9 +196,14 @@ jobs:
       contents: write
     steps:
       # No checkout or execution of downloaded project code in this job.
+      - name: Require the notarized artifact
+        env:
+          RELEASE_ARTIFACT: ${{ needs.sign.outputs.artifact }}
+        run: '[[ "$RELEASE_ARTIFACT" =~ ^[0-9]+$ ]]'
+
       - uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.verify.outputs.artifact }}
+          artifact-ids: ${{ needs.sign.outputs.artifact }}
           merge-multiple: true
           path: packages
 

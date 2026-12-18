@@ -1,6 +1,6 @@
 [package]
 name = "rove"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 edition = "2024"
 description = "A keyboard-friendly native file manager for macOS"
 license-file = "LICENSE"

@@ -9,6 +9,18 @@
 .env.*
 !.env.example
 *.log
+__pycache__/
+
+# Keep signing identities and local credential files out of commits.
+*.p12
+*.pfx
+*.p8
+*.key
+*.pem
+*.cer
+*.certSigningRequest
+*.keychain
+*.keychain-db
 
 # Private recovery directories should never be swept up by Rove's Git actions.
 .rove-ai-recovery-*/

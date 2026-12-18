@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.1-alpha · 2026-12-18
+
+This release focuses on installing Rove on Apple Silicon Macs. It keeps the file manager features and settings from 0.1.0-alpha.
+
+### Installation
+
+Download **Rove-0.1.1-alpha-macos-arm64.dmg**, open **Rove Installer** and drag **Rove** into **Applications**. If you already use Rove, quit it before replacing the old copy. macOS may ask you to confirm the first launch.
+
+### Signing and verification
+
+- The release workflow signs the app with Developer ID and enables the Hardened Runtime. It signs the disk image and submits it to Apple for notarization.
+- Publication requires an accepted submission, a valid notarization ticket attached to the DMG and successful Gatekeeper checks for the image and the app inside it.
+- The release includes the source ZIP and SHA-256 checksums for both downloads. See the [signing guide](docs/signing.md) for details.
+
+Rove is still in alpha. Try file operations on copies and keep separate backups of important files.
+
 ## 0.1.0-alpha · 2026-12-15
 
 First macOS preview. Try it on copies of your files and keep separate backups.

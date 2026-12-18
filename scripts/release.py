@@ -1,16 +1,15 @@
-#!/usr/bin/env python3
-"""Build a local macOS alpha, verify the mounted image and write release files."""
+"""Build a local preview and share packaging and verification with signed releases."""
 
 import ctypes
 import hashlib
 import os
-from pathlib import Path
 import plistlib
 import re
 import subprocess
 import sys
 import tempfile
 import zipfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
@@ -32,6 +31,21 @@ def run(*args):
     subprocess.run(args, cwd=ROOT, check=True)
 
 
+def bundle_resources():
+    paths = [ROOT / "LICENSE", ROOT / "macos/Rove.icns", ROOT / "macos/rove.gitignore",
+             ROOT / "macos/THIRD_PARTY_NOTICES.txt", *(ROOT / "macos").glob("LICENSE-*")]
+    for path in paths:
+        check_public_file(path)
+    return paths
+
+
+def check_public_file(path):
+    private = {".p12", ".pfx", ".p8", ".cer", ".pem", ".key", ".keychain", ".keychain-db",
+               ".certsigningrequest"}
+    require(path.is_file() and path.resolve() == path and path.suffix.lower() not in private,
+            f"Unexpected release file: {path.name}")
+
+
 def check_app(app, version):
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     require(re.fullmatch(r"\d+\.\d+\.\d+(-[a-z0-9.-]+)?", version), "Invalid version")
@@ -43,8 +57,7 @@ def check_app(app, version):
             and info["CFBundleIconFile"] == "Rove.icns", "Incorrect bundle metadata")
     exe = app / "Contents/MacOS/rove"
     resources = app / "Contents/Resources"
-    for src in [ROOT / "LICENSE", ROOT / "macos/Rove.icns", ROOT / "macos/rove.gitignore",
-                ROOT / "macos/THIRD_PARTY_NOTICES.txt", *(ROOT / "macos").glob("LICENSE-*")]:
+    for src in bundle_resources():
         require((resources / src.name).read_bytes() == src.read_bytes(),
                 f"Missing or modified resource: {src.name}")
     binary = exe.read_bytes()
@@ -105,7 +118,10 @@ def disk_image(work, version, arch):
 
     # Keep both resolutions beside each other so dmgbuild can assemble a
     # single multi-resolution TIFF. Finder draws the real draggable icons.
-    run("/usr/bin/swift", "-module-cache-path", ROOT / "target/dmg-swift-cache",
+    # The dedicated signing runner has no Cargo build directory.
+    cache = ROOT / "target/dmg-swift-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    run("/usr/bin/swift", "-module-cache-path", cache,
         ROOT / "scripts/dmg-background.swift", work, version, arch)
     dest = work / f"Rove-{version}-macos-{arch}.dmg"
     dmgbuild.build_dmg(str(dest), "Rove Installer", settings={
@@ -127,6 +143,11 @@ def disk_image(work, version, arch):
         "show_status_bar": False,
         "show_pathbar": False,
     })
+    verify_image(work, dest, version, arch)
+    return dest
+
+
+def verify_image(work, dest, version, arch, inspect_app=None):
     run(DISK, "verify", "-quiet", dest)
     mount = work / "verify"
     mount.mkdir()
@@ -135,10 +156,15 @@ def disk_image(work, version, arch):
     try:
         require(os.readlink(mount / "Applications") == "/Applications", "Bad Applications link")
         check_layout(mount)
-        require(check_app(mount / APP.name, version) == arch, "Wrong app in disk image")
+        installed = mount / APP.name
+        require(check_app(installed, version) == arch, "Wrong app in disk image")
+        executable = "Contents/MacOS/rove"
+        require((installed / executable).read_bytes() == (APP / executable).read_bytes(),
+                "The installer contains a different executable")
+        if inspect_app:
+            inspect_app(installed)
     finally:
         run(DISK, "detach", "-quiet", mount)
-    return dest
 
 
 def source_archive(work, version):
@@ -148,7 +174,8 @@ def source_archive(work, version):
         "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md", "build.rs",
         ".gitignore", ".github/workflows/*.yml", "src/**/*.rs", "tests/**/*.rs",
         "locales/*.json", "docs/*.md", "docs/images/*.png", "macos/Info.plist",
-        "macos/Rove.icns", "macos/rove.gitignore", "macos/LICENSE-*", "macos/notices/*",
+        "macos/Rove.icns", "macos/rove.gitignore", "macos/LICENSE-*", "macos/notices/LICENSE-*",
+        "macos/notices/README.md",
         "macos/THIRD_PARTY_NOTICES.txt", "scripts/*.py", "scripts/*.sh", "scripts/*.swift",
         "scripts/requirements-dmg.txt",
     )
@@ -161,7 +188,7 @@ def source_archive(work, version):
     with zipfile.ZipFile(dest, "x", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(paths):
             rel = path.relative_to(ROOT)
-            require(path.is_file() and path.resolve() == path, f"Unexpected file: {rel}")
+            check_public_file(path)
             require(not any(p.startswith(".") and p not in (".github", ".gitignore")
                             for p in rel.parts), f"Private path in source tree: {rel}")
             archive.write(path, f"Rove-{version}/{rel}")
@@ -183,14 +210,20 @@ def release():
     arch = check_app(APP, version)
     with tempfile.TemporaryDirectory(dir=DIST) as directory:
         work = Path(directory)
-        items = [source_archive(work, version), disk_image(work, version, arch)]
-        checksums = work / "SHA256SUMS"
-        checksums.write_text("".join(
-            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in items
-        ), encoding="utf-8")
-        for path in [*items, checksums]:
+        save_packages(work, version, disk_image(work, version, arch))
+
+
+def save_packages(work, version, image):
+    # A stapled DMG has different bytes. Always digest the final deliverables.
+    items = [source_archive(work, version), image]
+    checksums = work / "SHA256SUMS"
+    checksums.write_text("".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in items
+    ), encoding="utf-8")
+    for path in [*items, checksums]:
+        if path.parent != DIST:
             path.replace(DIST / path.name)
-            print(f"Verified {DIST / path.name}")
+        print(f"Verified {DIST / path.name}")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 <h1 align="center">Rove</h1>
 <p align="center">
   <strong>A keyboard-driven, two-pane file manager for macOS</strong><br>
-  Rust · GPUI · English and Russian · 0.1.0-alpha
+  Rust · GPUI · English and Russian · 0.1.1-alpha
 </p>
 <p align="center">
   <a href="#try-rove">Get started</a> ·
@@ -24,7 +24,9 @@ Rove borrows the two-pane layout and function keys of Far Manager. Keep your pro
 
 ### From a disk image
 
-Download the Apple Silicon DMG from the matching GitHub Release. Open **Rove Installer** and drag **Rove** to **Applications**. The app is signed ad hoc and has not been notarized by Apple. macOS may block a downloaded copy. You can also build locally.
+Download **Rove-0.1.1-alpha-macos-arm64.dmg** from [GitHub Releases](https://github.com/Brovar002/rove/releases). Open **Rove Installer** and drag **Rove** to **Applications**. To upgrade, quit Rove first and replace the old app. macOS may ask you to confirm the first launch.
+
+Starting with 0.1.1-alpha, the [release workflow](docs/signing.md) requires Developer ID signatures and Apple notarization before publishing. The original 0.1.0-alpha download and local previews use ad hoc signatures.
 
 ### From source
 

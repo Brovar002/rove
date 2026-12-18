@@ -1,6 +1,7 @@
 """Exercise the release workflow offline with fake assets and a local gh stub."""
 
 import hashlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,61 @@ def step(name):
             break
         lines.append(line)
     return textwrap.dedent("\n".join(lines))
+
+
+def job(name):
+    """Keep policy checks scoped to one job and its steps."""
+    body = WORKFLOW.split(f"\n  {name}:\n", 1)[1]
+    return re.split(r"^  \S", body, maxsplit=1, flags=re.MULTILINE)[0]
+
+
+class SigningPolicyTests(unittest.TestCase):
+    def test_only_live_version_tag_pushes_can_sign_or_publish(self):
+        bundle = next(block for block in job("verify").split("\n      - ") if "id: bundle" in block)
+        for name, body in [("bundle", bundle), ("sign", job("sign")), ("publish", job("publish"))]:
+            with self.subTest(section=name):
+                guard = re.search(r"^ +if: (.+)$", body, re.MULTILINE)
+                self.assertIsNotNone(guard)
+                self.assertCountEqual([part.strip() for part in guard[1].split("&&")], [
+                    "github.event_name == 'push'", "startsWith(github.ref, 'refs/tags/v')",
+                    "!github.event.deleted",
+                ])
+
+    def test_credentials_are_scoped_to_their_steps(self):
+        signing = job("sign")
+        self.assertIn("environment: macos-release", signing)
+        self.assertNotIn("secrets.", WORKFLOW.replace(signing, ""))
+        certificate = {"MACOS_CERTIFICATE_P12", "MACOS_CERTIFICATE_PASSWORD"}
+        notary = {"APPLE_ID", "APPLE_APP_PASSWORD"}
+        phases = []
+        for block in re.split(r"^      - ", signing, flags=re.MULTILINE):
+            command = re.search(r"sign_macos\.py\s+([\w-]+)", block)
+            phase = command[1] if command else None
+            if phase:
+                phases.append(phase)
+            if "actions/upload-artifact@" in block:
+                phases.append("upload")
+            secrets = set(re.findall(r"\bsecrets\.(\w+)", block))
+            if phase in ("sign-app", "sign-image"):
+                self.assertEqual(secrets, certificate | {"APPLE_TEAM_ID"})
+            elif phase == "notarize":
+                self.assertEqual(secrets, notary | {"APPLE_TEAM_ID"})
+            else:
+                self.assertEqual(secrets, set(), phase)
+        self.assertEqual(phases, [
+            "sign-app", "build-image", "sign-image", "notarize", "finalize", "upload",
+        ])
+
+    def test_only_finalized_packages_can_reach_publication(self):
+        signing, publish = job("sign"), job("publish")
+        self.assertIn("needs.verify.outputs.digest", signing)
+        self.assertNotIn("continue-on-error: true", signing)
+        self.assertIn("steps.packages.outputs.artifact-id", signing)
+        self.assertIn("needs.verify.outputs.commit", publish)
+        for job_body, source in [(signing, "verify.outputs.application"),
+                                 (publish, "sign.outputs.artifact")]:
+            downloads = re.findall(r"artifact-ids:\s*\$\{\{\s*needs\.([\w.]+)\s*\}\}", job_body)
+            self.assertEqual(downloads, [source])
 
 
 STUBS = """
@@ -98,6 +154,12 @@ class ReleaseTests(unittest.TestCase):
         self.execute("version", ok=False, GITHUB_REF_NAME="v0.1.0")
         self.execute("assets", ok=False, GITHUB_REF_NAME="v0.1.0")
         self.dmg.write_bytes(b"modified")
+        self.execute("assets", ok=False)
+
+    def test_unexpected_files_and_non_version_tags_are_rejected(self):
+        self.fixture("0.1.0-alpha")
+        self.execute("assets", ok=False, GITHUB_REF_NAME="vlatest")
+        (self.packages / "unexpected.txt").write_text("extra")
         self.execute("assets", ok=False)
 
     def test_moved_tags_drafts_and_reruns(self):

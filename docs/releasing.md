@@ -16,7 +16,7 @@ cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
 cargo fmt --all -- --check
 cargo clippy --locked --release --all-targets --no-deps -- -D warnings
 cargo test --locked --release
-python3 scripts/test_publish.py
+python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/update-notices.py --check
 CARGO_NET_OFFLINE=true python3 scripts/release.py
 (cd dist && shasum -a 256 -c SHA256SUMS)
@@ -31,7 +31,7 @@ The two macOS targets populate the cache used by the notices check. After a depe
 - `dist/Rove-<version>-source.zip` contains the source tree, build scripts, workflow, documentation, icon and license files. The packager uses an allowlist and checks the archive. Add new source types to the list when needed. Review the contents before sharing, since matching files can include uncommitted changes.
 - `dist/SHA256SUMS` covers the disk image and source archive. Checksums let readers compare their downloads with the release files.
 
-The app uses a local ad hoc signature. Local packaging does not request an Apple signing identity, notarize the app or publish a release. macOS can block downloaded builds. For a local build, follow the [source instructions](../README.md#from-source).
+Local builds and manual previews use an ad hoc signature and keep all files local to the build machine or Actions run. macOS can block downloaded previews. The [signed release path](signing.md) uses Apple Developer ID and notarizes the DMG before publication. For a local build, follow the [source instructions](../README.md#from-source).
 
 ## Icon
 
@@ -41,17 +41,17 @@ The checked-in [ICNS](../macos/Rove.icns) is used for every build. Run `swift sc
 
 The [Rust lint workflow](../.github/workflows/rust-lint.yml) runs rustfmt and Clippy on macOS. Run it independently with **Actions → Rust lint → Run workflow** to check Rust code without packaging or publishing.
 
-The [macOS workflow](../.github/workflows/macos.yml) calls Rust lint once per run. It waits for both checks to pass before running the [offline release tests](../scripts/test_publish.py), checking dependency notices, testing the Rust code and building the packages.
+The [macOS workflow](../.github/workflows/macos.yml) calls Rust lint once per run. It waits for both checks to pass before running the [offline release tests](../scripts/test_publish.py), checking dependency notices, testing the Rust code and building the application. The [signing tests](../scripts/test_sign_macos.py) use simulated Apple responses and temporary files.
 
 | Trigger | Result |
 | --- | --- |
 | Pull request or push to `main` or `master` | Lint, test, build and verify |
 | Manual Rust lint run | Check Rust formatting and run Clippy |
-| Manual macOS run | Verify and retain a downloadable artifact for 14 days |
-| Push a matching version tag such as `v0.1.0-alpha` | Verify, retain the artifact and publish a GitHub prerelease |
-| Push a matching stable tag such as `v0.1.0` | Verify, retain the artifact and publish a stable GitHub Release |
+| Manual macOS run | Verify and retain an ad hoc preview for 14 days |
+| Push a matching prerelease tag such as `v0.1.1-alpha` | Verify, sign and notarize the DMG, then publish a GitHub prerelease |
+| Push a matching stable tag such as `v0.1.1` | Verify, sign and notarize the DMG, then publish a stable GitHub Release |
 
-**Pushing a version tag publishes the release.** Use a manual run to preview the files first. The tag must be `v` followed by the exact Cargo version. Tags with a prerelease suffix do not replace the latest stable release.
+**Configure the [macos-release environment](signing.md) before pushing a version tag.** Only a tag push triggers signing and publication. Use a manual run to preview the layout first. The tag must be `v` followed by the exact Cargo version. Tags with a prerelease suffix do not replace the latest stable release.
 
 Only the publish job receives repository write permission. It downloads the verified artifact by ID without checking out the repository. It validates the filenames, both SHA-256 digests and the changelog section, then confirms the tag still refers to the tested commit. [GitHub CLI](https://cli.github.com/manual/gh_release_create) publishes the DMG, ZIP and `SHA256SUMS`. A rerun leaves a published release untouched. An existing draft stops publication for manual review.
 
