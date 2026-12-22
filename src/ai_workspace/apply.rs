@@ -783,7 +783,7 @@ fn rename_exclusive(from: &Dir, from_name: &OsStr, to: &Dir, to_name: &OsStr) ->
 
 fn identity_at(parent: &Dir, name: &OsStr) -> io::Result<Option<Identity>> {
     Ok(stat_at(parent, name)?.map(|stat| Identity {
-        device: stat.st_dev as u64,
+        device: platform_fs::device_number(stat.st_dev),
         inode: stat.st_ino,
     }))
 }

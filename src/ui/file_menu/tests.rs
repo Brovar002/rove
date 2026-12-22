@@ -138,11 +138,10 @@ fn single_group_and_remote_capabilities_are_kept_separate() {
     assert!(has(remote, Command::Permissions));
     remote.scope = Scope::Marked;
     assert!(!has(remote, Command::Permissions));
-    assert!(
-        menu(Remote, Local)
-            .rows()
-            .iter()
-            .any(|row| row.choice == Choice::Run(Command::Permissions)
-                && row.matches(&Keystroke::parse("cmd-i").unwrap(), &Shortcuts::default()))
-    );
+    assert!(menu(Remote, Local).rows().iter().any(|row| row.choice
+        == Choice::Run(Command::Permissions)
+        && row.matches(
+            &Keystroke::parse("secondary-i").unwrap(),
+            &Shortcuts::default()
+        )));
 }

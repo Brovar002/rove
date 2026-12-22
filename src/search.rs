@@ -51,13 +51,13 @@ pub fn init(cx: &mut App) {
     let results = Some("RoveSearch && !RoveTextInput");
     cx.bind_keys([
         KeyBinding::new("escape", CloseSearch, search),
-        KeyBinding::new("cmd-w", CloseSearch, search),
+        KeyBinding::new("secondary-w", CloseSearch, search),
         KeyBinding::new("tab", NextField, search),
         KeyBinding::new("shift-tab", PreviousField, search),
-        KeyBinding::new("cmd-enter", StartSearch, search),
-        KeyBinding::new("cmd-i", ToggleCase, search),
+        KeyBinding::new("secondary-enter", StartSearch, search),
+        KeyBinding::new("secondary-i", ToggleCase, search),
         KeyBinding::new("alt-h", ToggleHidden, search),
-        KeyBinding::new("cmd-f", FocusSearch, search),
+        KeyBinding::new("secondary-f", FocusSearch, search),
         KeyBinding::new("enter", RevealResult, results),
         KeyBinding::new("f3", PreviewResult, search),
         KeyBinding::new("f4", EditResult, search),

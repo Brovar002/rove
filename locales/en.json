@@ -195,7 +195,7 @@
     "invalid_zip_directory": "Invalid ZIP directory or unsupported ZIP64 format",
     "missing_entry_name": "Missing archive entry name",
     "missing_path": "Path missing from archive",
-    "name_collision": "Archive names collide on macOS “%{path}”",
+    "name_collision": "Conflicting archive names “%{path}”",
     "open_failed": "Could not open archive",
     "overlapping_selection": "Selection contains nested or duplicate items",
     "read_failed": "Could not read archive · %{message}",
@@ -371,7 +371,6 @@
     "same_folder": "Files are already in this folder",
     "selection_required": "Select a file or folder",
     "text_file_required": "Select a text file to edit",
-    "unavailable": "macOS clipboard unavailable",
     "verification_failed": "Could not verify the file. Refresh the panel."
   },
   "codex": {
@@ -819,7 +818,6 @@
     "archive_is_read_only": "Archive is read-only",
     "archive_overwrite_risk": "Extraction would overwrite the archive. Choose a different folder.",
     "check_destination": "The destination changed or became unavailable. Check the folder before retrying.",
-    "copy_init_failed": "Could not initialize file copy",
     "copy_source_changed": "Source file changed while copying",
     "copy_unverified": "The copied item could not be verified.",
     "copying": "Copying",
@@ -879,7 +877,6 @@
     "archive_keys": "Space  Select   ↵  Open",
     "archive_parent_row": "..  Leave archive",
     "archive_path_copied": "Archive path copied",
-    "awaiting_folder_access": "Waiting for macOS. Check for a folder access prompt.",
     "back": "Back · ⌘[",
     "batch_rename": "Batch rename…",
     "batch_rename_hint": "Mark files with Space to rename them",
@@ -922,7 +919,6 @@
     "filter_command": "Find in this folder",
     "filter_files": "Filter files",
     "filter_hint": "Filter by name · ⌘F",
-    "folder_access_hint": "Check folder permissions and macOS Privacy & Security settings.",
     "folder_gone": "Folder not found. Check the path or reconnect the volume, then retry.",
     "folders": "Folders",
     "forward": "Forward",
@@ -987,7 +983,6 @@
     "settings": "Settings…",
     "settings_command": "Settings · Appearance and keys",
     "settings_hint": "Settings · ⌘,",
-    "show_in_finder": "Show in Finder",
     "size": "Size",
     "size_total_hint": "File size total, excluding subfolder contents",
     "sort_by_date": "Sort by date",
@@ -1348,7 +1343,6 @@
     "folder_required": "Choose a folder for a new task",
     "follow_up": "Follow-up",
     "interrupted": "Task interrupted",
-    "invalid_check_path": "Invalid check path",
     "invalid_saved_workflow": "Invalid saved workflow",
     "local_check_failed": "Local check failed",
     "local_folder_required": "Open a local folder for a new task",
@@ -1401,7 +1395,6 @@
     "undone": "Undone · %{count}"
   },
   "viewer": {
-    "access_denied": "Access denied. Check file permissions and Rove’s access to this folder in macOS settings.",
     "current_line": "Line %{line} of %{total}",
     "empty_file": "Empty file",
     "external_preview_required": "In-app preview requires an image under 32 MiB. Open it in an external app.",
@@ -1421,10 +1414,6 @@
     "unsupported_file_type": "Only regular files can be previewed. Folders, devices and pipes are unsupported."
   },
   "watcher": {
-    "path_setup_failed": "Could not prepare FSEvents path",
-    "queue_creation_failed": "Could not create FSEvents queue",
-    "service_unavailable": "FSEvents service unavailable",
-    "stream_creation_failed": "Could not create FSEvents stream",
     "watch_failed": "Rove could not watch the panels (%{error})"
   },
   "workflow": {
@@ -1478,7 +1467,7 @@
     "started_in": "Started in",
     "switch": "Switch",
     "terminal_requires_local_folder": "Open a local folder to use the terminal",
-    "trash_confirmation": "The selected items will move to the macOS Trash.",
+    "trash_confirmation": "The selected items will move to the Trash.",
     "undo": "Undo"
   },
   "workflows": {

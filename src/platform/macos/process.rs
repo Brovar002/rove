@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) const SSH: &str = "/usr/bin/ssh";
-pub(crate) const SHELL_NAME: &str = "zsh";
+pub(crate) fn shell_name() -> &'static str {
+    "zsh"
+}
 const SHELL: &str = "/bin/zsh";
 const SYSTEM_BINS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 

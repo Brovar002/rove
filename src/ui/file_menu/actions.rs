@@ -33,7 +33,7 @@ impl Options {
             if self.scope == Scope::Parent
                 && let Some(label) = self.parent
             {
-                rows.add(0, Parent, Icon::Parent, label, "⌘↑");
+                rows.add(0, Parent, Icon::Parent, label, hotkey!(primary, "↑"));
             }
             if self.available && self.here != Archive {
                 rows.add(
@@ -44,7 +44,13 @@ impl Options {
                     "F7",
                 );
                 if local {
-                    rows.add(1, Paste, Icon::Copy, words::PASTE.get(), "⌘V");
+                    rows.add(
+                        1,
+                        Paste,
+                        Icon::Copy,
+                        words::PASTE.get(),
+                        hotkey!(primary, "V"),
+                    );
                 }
             }
             if local {
@@ -78,7 +84,7 @@ impl Options {
                     Choice::ClearMarks,
                     Icon::Check,
                     words::CLEAR_MARKS.get(),
-                    "⌘⌥A",
+                    hotkey!(alt, "A"),
                 );
             }
             rows.add(
@@ -90,9 +96,15 @@ impl Options {
                 } else {
                     words::SHOW_HIDDEN.get()
                 },
-                "⌘⇧.",
+                hotkey!(shift, "."),
             );
-            rows.add(3, Refresh, Icon::Refresh, common::REFRESH.get(), "⌘R");
+            rows.add(
+                3,
+                Refresh,
+                Icon::Refresh,
+                common::REFRESH.get(),
+                hotkey!(primary, "R"),
+            );
             if self.here == Remote {
                 rows.add(
                     4,
@@ -196,7 +208,11 @@ impl Options {
                 } else {
                     panels::BATCH_RENAME.get()
                 },
-                if single { "⇧F6" } else { "⌘⇧R" },
+                if single {
+                    hotkey!("⇧", "Shift+", "F6")
+                } else {
+                    hotkey!(shift, "R")
+                },
             );
         }
         if single && self.here == Remote && !self.symlink {
@@ -205,7 +221,7 @@ impl Options {
                 Permissions,
                 Icon::Settings,
                 crate::tr::remote_permissions::MENU.get(),
-                "⌘I",
+                hotkey!(primary, "I"),
             );
         }
         if local && !self.symlink {
@@ -214,12 +230,24 @@ impl Options {
                 Pack,
                 Icon::Package,
                 crate::tr::archive_actions::MENU.get(),
-                "⌥F5",
+                hotkey!(option, "F5"),
             );
         }
         if local {
-            rows.add(2, CopySelection, Icon::Copy, common::COPY.get(), "⌘C");
-            rows.add(2, CutSelection, Icon::Move, words::CUT.get(), "⌘X");
+            rows.add(
+                2,
+                CopySelection,
+                Icon::Copy,
+                common::COPY.get(),
+                hotkey!(primary, "C"),
+            );
+            rows.add(
+                2,
+                CutSelection,
+                Icon::Move,
+                words::CUT.get(),
+                hotkey!(primary, "X"),
+            );
         }
         if single {
             rows.add(
@@ -231,7 +259,7 @@ impl Options {
                 } else {
                     panels::COPY_PATH.get()
                 },
-                "⌘⇧C",
+                hotkey!(shift, "C"),
             );
             if local {
                 rows.add(2, Reveal, Icon::Folder, panels::SHOW_IN_FINDER.get(), "");
@@ -243,7 +271,7 @@ impl Options {
                 Choice::ClearMarks,
                 Icon::Check,
                 words::CLEAR_MARKS.get(),
-                "⌘⌥A",
+                hotkey!(alt, "A"),
             );
         }
         if local || self.here == Remote {
@@ -252,7 +280,7 @@ impl Options {
             } else {
                 crate::tr::remote_trash::TRASH.get()
             };
-            rows.add(4, Trash, Icon::Trash, label, "⌘⌫");
+            rows.add(4, Trash, Icon::Trash, label, hotkey!(primary, "⌫"));
         }
         rows.0
     }
@@ -264,9 +292,11 @@ impl Row {
         if !q.control && !q.platform && !q.alt && !q.shift {
             return key.key.starts_with('f') && self.key(keys).eq_ignore_ascii_case(&key.key);
         }
-        // Independent macOS bindings remain available even if a function key
-        // now appears beside this item. Dispatch only actions in this menu.
-        let action = match (q.platform, q.alt, q.control, q.shift, key.key.as_str()) {
+        // Keep Ctrl+Q and the terminal toggle independent of the primary modifier.
+        let control =
+            q.control && (!cfg!(target_os = "linux") || matches!(key.key.as_str(), "q" | "`"));
+        let primary = crate::keymap::primary(q) && !control;
+        let action = match (primary, q.alt, control, q.shift, key.key.as_str()) {
             (true, false, false, false, "c") => Choice::Run(Command::CopySelection),
             (true, false, false, false, "x") => Choice::Run(Command::CutSelection),
             (true, false, false, false, "v") => Choice::Run(Command::Paste),

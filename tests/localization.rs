@@ -49,3 +49,18 @@ fn language_switch_updates_existing_labels_and_formats_named_fields() {
         );
     }
 }
+
+#[test]
+fn desktop_shortcuts_follow_the_target_in_both_languages() {
+    for hint in tr::panels::QUICK_OPEN_HINT.variants() {
+        let shortcut = if cfg!(target_os = "linux") {
+            "Ctrl+P"
+        } else {
+            "⌘P"
+        };
+        assert!(hint.contains(shortcut));
+    }
+    for label in tr::panels::SHOW_IN_FINDER.variants() {
+        assert_eq!(label.contains("Finder"), cfg!(target_os = "macos"));
+    }
+}

@@ -1,4 +1,4 @@
-//! Narrow bindings to libarchive shipped with macOS. No extraction callbacks
+//! Narrow bindings to the system libarchive. No extraction callbacks
 //! and no external programs. Only the selected container and built-in filter
 //! are registered for each reader.
 use super::{

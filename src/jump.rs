@@ -18,9 +18,9 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", Prev, Some("RoveJump")),
         KeyBinding::new("down", Next, Some("RoveJump")),
-        KeyBinding::new("cmd-backspace", Remove, Some("RoveJump")),
-        KeyBinding::new("cmd-w", Close, Some("RoveJump")),
-        KeyBinding::new("cmd-enter", Accept, Some("RoveJump")),
+        KeyBinding::new(crate::keymap::REMOVE, Remove, Some("RoveJump")),
+        KeyBinding::new("secondary-w", Close, Some("RoveJump")),
+        KeyBinding::new("secondary-enter", Accept, Some("RoveJump")),
     ]);
 }
 
@@ -261,13 +261,13 @@ impl Rove {
                             tr::navigation::BOOKMARK_FOLDER.get()
                         }
                         .into(),
-                        detail: "⌘D".into(),
+                        detail: hotkey!(primary, "D").into(),
                         tag: if starred { "−" } else { "+" },
                     });
                     rows.push(Row {
                         target: Target::Save,
                         name: tr::common::SAVE_WORKSPACE.get().into(),
-                        detail: "⌘⇧B".into(),
+                        detail: hotkey!(shift, "B").into(),
                         tag: "+",
                     });
                 }

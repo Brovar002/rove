@@ -31,7 +31,7 @@ The two macOS targets populate the cache used by the notices check. After a depe
 - `dist/Rove-<version>-source.zip` contains the source tree, build scripts, workflow, documentation, icon and license files. The packager uses an allowlist and checks the archive. Add new source types to the list when needed. Review the contents before sharing, since matching files can include uncommitted changes.
 - `dist/SHA256SUMS` covers the disk image and source archive. Checksums let readers compare their downloads with the release files.
 
-Local builds and manual previews use an ad hoc signature and keep all files local to the build machine or Actions run. macOS can block downloaded previews. The [signed release path](signing.md) uses Apple Developer ID and notarizes the DMG before publication. For a local build, follow the [source instructions](../README.md#from-source).
+Local builds and manual previews use an ad hoc signature and keep all files local to the build machine or Actions run. macOS can block downloaded previews. The [signed release path](signing.md) uses Apple Developer ID and notarizes the DMG before publication. For a local build, follow the [source instructions](../README.md#build-on-macos).
 
 ## Icon
 

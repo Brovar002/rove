@@ -139,7 +139,7 @@ impl Rove {
                             .w_full()
                             .child(glyph(Icon::Plus, LINK))
                             .child(text::NEW.get())
-                            .child(key("⌘N"))
+                            .child(key(hotkey!(primary, "N")))
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.fill_site(None, "", w, cx)),
                             ),
@@ -174,7 +174,11 @@ impl Rove {
             .flex_1()
             .when(active, |b| b.child(glyph(Icon::Check, LINK)))
             .child(title)
-            .child(key(if password { "⌘2" } else { "⌘1" }))
+            .child(key(if password {
+                hotkey!(primary, "2")
+            } else {
+                hotkey!(primary, "1")
+            }))
             .on_click(cx.listener(move |this, _, w, cx| this.set_login(password, w, cx)))
         };
         div()
@@ -276,7 +280,7 @@ impl Rove {
             .child(
                 button("sftp-save", Tone::Standard)
                     .child(text::KEEP.get())
-                    .child(key("⌘S"))
+                    .child(key(hotkey!(primary, "S")))
                     .on_click(cx.listener(|this, _, w, cx| this.save_site(w, cx))),
             )
             .child(

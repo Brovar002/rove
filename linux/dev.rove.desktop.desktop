@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Rove
+GenericName=File Manager
+GenericName[ru]=Файловый менеджер
+Comment=Browse and manage files in two panes
+Comment[ru]=Просмотр и управление файлами на двух панелях
+Exec=rove %f
+TryExec=rove
+Icon=dev.rove.desktop
+StartupWMClass=dev.rove.desktop
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Keywords=files;folders;terminal;SFTP;Git;
+Keywords[ru]=файлы;папки;терминал;SFTP;Git;

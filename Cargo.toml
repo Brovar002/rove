@@ -2,7 +2,7 @@
 name = "rove"
 version = "0.1.1-alpha"
 edition = "2024"
-description = "A keyboard-friendly native file manager for macOS"
+description = "A keyboard-friendly native file manager for macOS and Linux"
 license-file = "LICENSE"
 publish = false
 
@@ -11,7 +11,8 @@ gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
-libc = "0.2"
+# GPUI 0.2.2 pulls xattr 0.2.3, which needs the Linux ENOATTR alias removed in 0.2.190.
+libc = "=0.2.189"
 shlex = "2"
 alacritty_terminal = "0.25.1"
 portable-pty = "0.9"
@@ -28,6 +29,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSImage", "NSResponder", "NSView", "NSWindow", "NSGraphicsContext", "NSRunningApplication", "NSAlert", "NSButton", "NSControl", "NSTextField", "NSSecureTextField"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSFileManager"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+getrandom = "0.3"
 
 [profile.release]
 lto = "thin"

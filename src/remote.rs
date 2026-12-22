@@ -34,13 +34,13 @@ pub fn init(cx: &mut App) {
             RemoteAccept,
             Some("RoveRemote && !RoveTextInput && !RoveProtected"),
         ),
-        KeyBinding::new("cmd-enter", RemoteAccept, Some("RoveProtected")),
+        KeyBinding::new("secondary-enter", RemoteAccept, Some("RoveProtected")),
         KeyBinding::new(
             "escape",
             RemoteDismiss,
             Some("RoveRemote && !RoveTextInput"),
         ),
-        KeyBinding::new("cmd-w", RemoteDismiss, Some("RoveRemote")),
+        KeyBinding::new("secondary-w", RemoteDismiss, Some("RoveRemote")),
     ]);
 }
 

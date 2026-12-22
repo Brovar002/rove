@@ -22,9 +22,12 @@ pub struct FileClipboard {
     // The system clipboard belongs to the user. Never clear it on completion.
     // Ignore stale references even if another file later reuses a moved name.
     consumed: Option<isize>,
+    #[cfg(target_os = "linux")]
+    pending: std::collections::VecDeque<Request>,
 }
 
 impl FileClipboard {
+    #[cfg(target_os = "macos")]
     pub fn write(&mut self, paths: &[PathBuf], cut: Option<SourceIds>) -> Result<(), String> {
         let board = Board::system()?;
         self.write_to(&board, paths, cut)
@@ -52,6 +55,7 @@ impl FileClipboard {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     pub fn read(&mut self) -> Result<Paste, String> {
         let board = Board::system()?;
         self.read_from(&board)
@@ -79,7 +83,7 @@ impl FileClipboard {
             return Err(crate::tr::clipboard::PASTE_STALE.get().into());
         }
         if paths.is_empty() {
-            self.cancel_cut();
+            self.cut = None;
             return Err(crate::tr::clipboard::EMPTY.get().into());
         }
         // Some clipboard providers resolve their representations lazily.
@@ -87,7 +91,7 @@ impl FileClipboard {
         if self.cut.as_ref().is_some_and(|cut| {
             cut.paths.len() != paths.len() || !paths.iter().all(|p| cut.paths.contains_key(p))
         }) {
-            self.cancel_cut();
+            self.cut = None;
             return Err(crate::tr::clipboard::CUT_SELECTION_CHANGED.get().into());
         }
         Ok(Paste {
@@ -109,7 +113,13 @@ impl FileClipboard {
     }
 
     pub fn cancel_cut(&mut self) -> bool {
-        self.cut.take().is_some()
+        let cancelled = self.cut.take().is_some();
+        #[cfg(target_os = "linux")]
+        {
+            self.cancel_queued_cuts(cancelled)
+        }
+        #[cfg(target_os = "macos")]
+        cancelled
     }
 
     pub fn is_cut(&self, path: &Path) -> bool {
@@ -126,7 +136,7 @@ impl FileClipboard {
         }
         match Board::system() {
             Ok(board) => self.invalidate_if_changed(board.generation()),
-            Err(_) => self.cancel_cut(),
+            Err(_) => self.cut.take().is_some(),
         }
     }
 
@@ -134,12 +144,197 @@ impl FileClipboard {
         if self.consumed != Some(generation) {
             self.consumed = None;
         }
+        // A provider can lose ownership while the next publish is in flight.
+        // Invalidate only the old cut. A user cancellation also revokes queued cuts.
         self.cut
-            .as_ref()
-            .is_some_and(|cut| cut.generation != generation)
-            && self.cancel_cut()
+            .take_if(|cut| cut.generation != generation)
+            .is_some()
     }
 }
+
+// The front entry remains on the UI thread during I/O. Escape can revoke
+// unpublished cuts and dependent pastes before their results reach the UI.
+#[cfg(target_os = "linux")]
+mod queued {
+    use super::{Board, Cut, FileClipboard, Paste, PathBuf, SourceIds};
+    use crate::operations::volume::Id;
+    use crate::tr::clipboard as tr;
+
+    pub(crate) enum Request {
+        Write(Vec<PathBuf>, Option<SourceIds>),
+        Read(PathBuf, Id),
+        Cancelled,
+    }
+
+    pub(crate) enum Reply {
+        Written(usize, isize),
+        Read(Paste, Board),
+    }
+
+    pub(crate) enum Completion {
+        Notice(String),
+        Transfer(Paste, PathBuf, Id),
+        Ignored,
+    }
+
+    impl FileClipboard {
+        pub(crate) fn enqueue(&mut self, request: Request) -> bool {
+            self.pending.push_back(request);
+            self.pending.len() == 1
+        }
+
+        pub(crate) fn next_work(
+            &mut self,
+        ) -> Option<impl FnOnce() -> Result<Reply, String> + Send + 'static + use<>> {
+            while matches!(self.pending.front(), Some(Request::Cancelled)) {
+                self.pending.pop_front();
+            }
+            let paths = match self.pending.front_mut()? {
+                Request::Write(paths, _) => Some(std::mem::take(paths)),
+                Request::Read(..) => None,
+                Request::Cancelled => unreachable!(),
+            };
+            Some(move || {
+                // Touch only detached state on the background executor.
+                let mut local = FileClipboard::default();
+                let board = Board::system()?;
+                if let Some(paths) = paths {
+                    local.write_to(&board, &paths, None)?;
+                    Ok(Reply::Written(paths.len(), board.generation()))
+                } else {
+                    local
+                        .read_from(&board)
+                        .map(|paste| Reply::Read(paste, board))
+                }
+            })
+        }
+
+        pub(super) fn cancel_queued_cuts(&mut self, mut cancel: bool) -> bool {
+            let mut cancelled = cancel;
+            for request in &mut self.pending {
+                if let Request::Write(_, ids) = request {
+                    cancel = ids.is_some();
+                    cancelled |= cancel;
+                }
+                if cancel {
+                    *request = Request::Cancelled;
+                }
+            }
+            cancelled
+        }
+
+        pub(crate) fn complete(&mut self, result: Result<Reply, String>) -> Completion {
+            match (self.pending.pop_front(), result) {
+                (Some(Request::Write(_, ids)), Ok(Reply::Written(count, generation))) => {
+                    self.consumed = None;
+                    self.cut = ids.map(|paths| Cut { generation, paths });
+                    Completion::Notice(if self.cut.is_some() {
+                        tr::cut_hint(&count)
+                    } else {
+                        tr::copied_hint(&count)
+                    })
+                }
+                (Some(Request::Write(..)), Err(error)) => {
+                    // A queued Paste must not act on old files if Copy failed.
+                    self.cut = None;
+                    while matches!(self.pending.front(), Some(Request::Read(..))) {
+                        self.pending.pop_front();
+                    }
+                    Completion::Notice(error)
+                }
+                (Some(Request::Read(destination, expected)), Ok(Reply::Read(paste, board))) => {
+                    self.invalidate_if_changed(paste.generation);
+                    if self.consumed == Some(paste.generation) {
+                        return Completion::Notice(tr::FILES_ALREADY_MOVED.get().into());
+                    }
+                    match self.validate_paste(paste.paths, paste.generation, board.generation()) {
+                        Ok(verified) => Completion::Transfer(verified, destination, expected),
+                        Err(error) => Completion::Notice(error),
+                    }
+                }
+                (Some(Request::Read(..)), Err(error)) => Completion::Notice(error),
+                _ => Completion::Ignored,
+            }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn transaction(cut: bool) -> (Request, isize, Reply) {
+            let file = PathBuf::from("/from/item");
+            let ids = cut
+                .then(|| SourceIds::new(std::collections::HashMap::from([(file.clone(), (2, 3))])));
+            let board = Board::private();
+            let paths = vec![file];
+            let mut worker = FileClipboard::default();
+            worker.write_to(&board, &paths, None).unwrap();
+            let paste = worker.read_from(&board).unwrap();
+            (
+                Request::Write(paths, ids),
+                paste.generation,
+                Reply::Read(paste, board),
+            )
+        }
+
+        #[test]
+        fn fast_paste_follows_publish_and_keeps_the_original_destination() {
+            for cut in [false, true] {
+                let mut queue = FileClipboard::default();
+                let (write, generation, read) = transaction(cut);
+                assert!(queue.enqueue(write));
+                assert!(queue.next_work().is_some());
+                assert!(!queue.enqueue(Request::Read("/target".into(), (4, 5))));
+                queue.complete(Ok(Reply::Written(1, generation)));
+                assert!(queue.next_work().is_some());
+                let Completion::Transfer(paste, path, id) = queue.complete(Ok(read)) else {
+                    panic!("Expected a transfer");
+                };
+                assert_eq!(path, PathBuf::from("/target"));
+                assert_eq!(id, (4, 5));
+                assert_eq!(paste.cut.is_some(), cut);
+                assert!(queue.next_work().is_none());
+            }
+        }
+
+        #[test]
+        fn escape_during_publish_or_read_discards_a_delayed_move() {
+            for during_read in [false, true] {
+                let mut queue = FileClipboard::default();
+                let (write, generation, read) = transaction(true);
+                queue.enqueue(write);
+                assert!(queue.next_work().is_some());
+                queue.enqueue(Request::Read("/target".into(), (4, 5)));
+                let published = Ok(Reply::Written(1, generation));
+                let late = if during_read {
+                    queue.complete(published);
+                    assert!(queue.next_work().is_some());
+                    Ok(read)
+                } else {
+                    published
+                };
+                assert!(queue.cancel_cut());
+                assert!(matches!(queue.complete(late), Completion::Ignored));
+                assert!(queue.cut.is_none());
+                assert!(queue.next_work().is_none());
+            }
+        }
+
+        #[test]
+        fn failed_copy_never_pastes_an_old_offer() {
+            let mut queue = FileClipboard::default();
+            let (write, _, _) = transaction(false);
+            queue.enqueue(write);
+            assert!(queue.next_work().is_some());
+            queue.enqueue(Request::Read("/target".into(), (4, 5)));
+            queue.complete(Err("busy".to_owned()));
+            assert!(queue.next_work().is_none());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use queued::{Completion, Request};
 
 #[cfg(test)]
 mod tests {

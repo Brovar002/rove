@@ -192,6 +192,7 @@ def source_archive(work, version):
         ".gitignore", ".github/workflows/*.yml", "src/**/*.rs", "tests/**/*.rs",
         "locales/*.json", "docs/*.md", "docs/images/*.png", "macos/Info.plist",
         "macos/Rove.icns", "macos/rove.gitignore", "macos/LICENSE-*", "macos/notices/LICENSE-*",
+        "linux/dev.rove.desktop.desktop",
         "macos/notices/README.md",
         "macos/THIRD_PARTY_NOTICES.txt", "scripts/*.py", "scripts/*.sh", "scripts/*.swift",
         "scripts/requirements-dmg.txt",

@@ -133,40 +133,40 @@ pub fn init(cx: &mut App) {
         TAB_KEYS
             .iter()
             .enumerate()
-            .map(|(i, key)| KeyBinding::new(key, FileTabSlot(i), files)),
+            .map(|(i, key)| KeyBinding::new(&crate::keymap::binding(key), FileTabSlot(i), files)),
     );
     cx.bind_keys([
-        KeyBinding::new("cmd-shift-u", UserCommands, files),
-        KeyBinding::new("ctrl-shift-r", RecordMacro, files),
-        KeyBinding::new("ctrl-shift-p", PlayMacro, files),
+        KeyBinding::new("secondary-shift-u", UserCommands, files),
+        KeyBinding::new(crate::keymap::RECORD, RecordMacro, files),
+        KeyBinding::new(crate::keymap::PLAY, PlayMacro, files),
         KeyBinding::new("shift-f10", ShowFileMenu, files),
-        KeyBinding::new("cmd-g", OpenGit, files),
-        KeyBinding::new("cmd-shift-a", OpenCodex, manager),
-        KeyBinding::new("cmd-p", QuickJump, files),
+        KeyBinding::new("secondary-g", OpenGit, files),
+        KeyBinding::new("secondary-shift-a", OpenCodex, manager),
+        KeyBinding::new("secondary-p", QuickJump, files),
         KeyBinding::new("ctrl-q", SidePreview, files),
-        KeyBinding::new("cmd-z", UndoFiles, files),
-        KeyBinding::new("cmd-d", StarFolder, files),
-        KeyBinding::new("cmd-b", OpenPlaces, files),
-        KeyBinding::new("cmd-shift-b", StoreWorkspace, files),
-        KeyBinding::new("cmd-,", OpenSettings, files),
+        KeyBinding::new("secondary-z", UndoFiles, files),
+        KeyBinding::new("secondary-d", StarFolder, files),
+        KeyBinding::new("secondary-b", OpenPlaces, files),
+        KeyBinding::new("secondary-shift-b", StoreWorkspace, files),
+        KeyBinding::new("secondary-,", OpenSettings, files),
         KeyBinding::new("f2", FunctionKey(0), manager),
-        KeyBinding::new("cmd-shift-r", RenameMany, files),
+        KeyBinding::new("secondary-shift-r", RenameMany, files),
         KeyBinding::new("ctrl-m", RenameMany, files),
-        KeyBinding::new("cmd-shift-d", CompareFolders, files),
-        KeyBinding::new("cmd-shift-y", SyncFolders, files),
-        KeyBinding::new("cmd-shift-s", ConnectSftp, files),
-        KeyBinding::new("cmd-i", ServerPermissions, files),
+        KeyBinding::new("secondary-shift-d", CompareFolders, files),
+        KeyBinding::new("secondary-shift-y", SyncFolders, files),
+        KeyBinding::new("secondary-shift-s", ConnectSftp, files),
+        KeyBinding::new("secondary-i", ServerPermissions, files),
         KeyBinding::new("alt-f5", PackZip, files),
         KeyBinding::new("tab", NextArchiveFormat, Some("RovePack")),
         KeyBinding::new("shift-tab", PreviousArchiveFormat, Some("RovePack")),
         KeyBinding::new("ctrl-pagedown", OpenArchive, files),
         KeyBinding::new("shift-f6", RenameFile, files),
-        KeyBinding::new("cmd-shift-f", FindFiles, manager),
+        KeyBinding::new("secondary-shift-f", FindFiles, manager),
         KeyBinding::new("alt-f7", FindFiles, manager),
-        KeyBinding::new("cmd-c", CopyToClipboard, files),
-        KeyBinding::new("cmd-x", CutToClipboard, files),
-        KeyBinding::new("cmd-v", PasteFromClipboard, files),
-        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("secondary-c", CopyToClipboard, files),
+        KeyBinding::new("secondary-x", CutToClipboard, files),
+        KeyBinding::new("secondary-v", PasteFromClipboard, files),
+        KeyBinding::new(crate::keymap::QUIT, Quit, None),
         KeyBinding::new("ctrl-f3", SortName, files),
         KeyBinding::new("ctrl-f4", SortExtension, files),
         KeyBinding::new("ctrl-f6", SortSize, files),
@@ -176,7 +176,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f6", FunctionKey(4), manager),
         KeyBinding::new("f7", FunctionKey(5), manager),
         KeyBinding::new("f8", FunctionKey(6), manager),
-        KeyBinding::new("cmd-backspace", TrashFiles, files),
+        KeyBinding::new("secondary-backspace", TrashFiles, files),
         KeyBinding::new(
             "enter",
             ConfirmOperation,
@@ -189,50 +189,53 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("right", ConflictNext, Some("RoveConflict")),
         KeyBinding::new("shift-tab", ConflictPrev, Some("RoveConflict")),
         KeyBinding::new("tab", ConflictNext, Some("RoveConflict")),
-        KeyBinding::new("cmd-alt-enter", ExpandTerminal, Some("RoveTerminal")),
+        KeyBinding::new("secondary-alt-enter", ExpandTerminal, Some("RoveTerminal")),
         KeyBinding::new(
             "ctrl-`",
             OpenTerminal,
             Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveCompare && !RoveRemote && !RoveGit"),
         ),
         KeyBinding::new(
-            "cmd-shift-t",
+            "secondary-shift-t",
             OpenTerminal,
             Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveCompare && !RoveRemote && !RoveGit"),
         ),
-        KeyBinding::new("cmd-w", CloseTerminal, Some("RoveTerminal")),
+        KeyBinding::new(crate::keymap::TERMINAL_CLOSE, CloseTerminal, Some("RoveTerminal")),
         KeyBinding::new("ctrl-tab", NextTerminal, Some("RoveTerminal")),
         KeyBinding::new("f10", FunctionKey(8), manager),
         KeyBinding::new("f3", FunctionKey(1), manager),
         KeyBinding::new("f4", FunctionKey(2), manager),
         KeyBinding::new("f9", FunctionKey(7), manager),
         KeyBinding::new("ctrl-o", FocusShell, manager),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-c", CancelShell, manager),
+        #[cfg(target_os = "linux")]
+        KeyBinding::new("ctrl-c", CancelShell, Some("RoveShell")),
         KeyBinding::new("insert", SelectEntry, files),
-        KeyBinding::new("cmd-t", NewTab, manager),
-        KeyBinding::new("cmd-w", CloseTab, manager),
-        KeyBinding::new("cmd-l", FocusPath, manager),
-        KeyBinding::new("cmd-shift-g", FocusPath, manager),
-        KeyBinding::new("cmd-f", FocusFilter, manager),
-        KeyBinding::new("cmd-shift-.", ToggleHidden, manager),
-        KeyBinding::new("cmd-r", Refresh, manager),
-        KeyBinding::new("cmd-k", ShowCommands, manager),
-        KeyBinding::new("cmd-shift-p", ShowCommands, manager),
+        KeyBinding::new("secondary-t", NewTab, manager),
+        KeyBinding::new("secondary-w", CloseTab, manager),
+        KeyBinding::new("secondary-l", FocusPath, manager),
+        KeyBinding::new("secondary-shift-g", FocusPath, manager),
+        KeyBinding::new("secondary-f", FocusFilter, manager),
+        KeyBinding::new("secondary-shift-.", ToggleHidden, manager),
+        KeyBinding::new("secondary-r", Refresh, manager),
+        KeyBinding::new("secondary-k", ShowCommands, manager),
+        KeyBinding::new("secondary-shift-p", ShowCommands, manager),
         KeyBinding::new("down", NextCommand, Some("RoveCommandPalette")),
         KeyBinding::new("up", PreviousCommand, Some("RoveCommandPalette")),
         KeyBinding::new("pageup", PreviousCommandPage, Some("RoveCommandPalette")),
         KeyBinding::new("pagedown", NextCommandPage, Some("RoveCommandPalette")),
-        KeyBinding::new("cmd-k", ShowCommands, Some("RoveCommandPalette")),
-        KeyBinding::new("cmd-shift-p", ShowCommands, Some("RoveCommandPalette")),
-        KeyBinding::new("cmd-[", Back, manager),
-        KeyBinding::new("cmd-]", Forward, manager),
-        KeyBinding::new("cmd-up", Parent, manager),
+        KeyBinding::new("secondary-k", ShowCommands, Some("RoveCommandPalette")),
+        KeyBinding::new("secondary-shift-p", ShowCommands, Some("RoveCommandPalette")),
+        KeyBinding::new("secondary-[", Back, manager),
+        KeyBinding::new("secondary-]", Forward, manager),
+        KeyBinding::new("secondary-up", Parent, manager),
         KeyBinding::new("ctrl-tab", NextTab, manager),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, manager),
         KeyBinding::new("tab", NextPane, files),
         KeyBinding::new("shift-tab", NextPane, files),
         KeyBinding::new("enter", Open, files),
-        KeyBinding::new("cmd-down", Open, files),
+        KeyBinding::new("secondary-down", Open, files),
         KeyBinding::new("backspace", Parent, files),
         KeyBinding::new("escape", Escape, manager),
         KeyBinding::new("down", NextEntry, files),
@@ -243,10 +246,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("pagedown", FileNavigation::Page(1), files),
         KeyBinding::new("shift-up", FileNavigation::Extend(-1), files),
         KeyBinding::new("shift-down", FileNavigation::Extend(1), files),
-        KeyBinding::new("cmd-alt-a", FileNavigation::Deselect, files),
-        KeyBinding::new("cmd-a", SelectAll, files),
+        KeyBinding::new("secondary-alt-a", FileNavigation::Deselect, files),
+        KeyBinding::new("secondary-a", SelectAll, files),
         KeyBinding::new("space", SelectEntry, files),
-        KeyBinding::new("cmd-shift-c", CopyPath, manager),
+        KeyBinding::new("secondary-shift-c", CopyPath, manager),
     ]);
     crate::recovery_ui::init(cx);
     automation::init(cx);
@@ -413,6 +416,12 @@ mod tests {
         };
         assert_eq!(hits("f5", &keys), [Command::Copy]);
         assert_eq!(hits("cmd+shift+f", &keys), [Command::Search]);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(hits("ctrl+shift+f", &keys), [Command::Search]);
+            assert_eq!(hits("ctrl+shift+r", &keys), [Command::BulkRename]);
+            assert_eq!(hits("ctrl+alt+r", &keys), [Command::RecordMacro]);
+        }
         assert!(hits("  pane   copy ", &keys).contains(&Command::Copy));
         keys.set(3, Shortcut::Git);
         assert_eq!(hits("F5", &keys), [Command::Git]);
@@ -1071,10 +1080,15 @@ pub(crate) const COMMAND_HEIGHT: f32 = 32.;
 
 // Accept labels such as "⌘⇧F" and the plain-text spelling "cmd+shift+f".
 fn key_search(text: &str) -> String {
+    let primary = if cfg!(target_os = "linux") {
+        "⌃"
+    } else {
+        "⌘"
+    };
     text.to_lowercase()
         .replace(['+', ' '], "")
-        .replace("command", "⌘")
-        .replace("cmd", "⌘")
+        .replace("command", primary)
+        .replace("cmd", primary)
         .replace("option", "⌥")
         .replace("alt", "⌥")
         .replace("control", "⌃")
@@ -1090,60 +1104,116 @@ pub(crate) fn commands(
     let shortcut = key_search(&query);
     let keys = keys.clone();
     [
-        (Command::Jump, crate::tr::common::QUICK_OPEN, "⌘P"),
+        (
+            Command::Jump,
+            crate::tr::common::QUICK_OPEN,
+            hotkey!(primary, "P"),
+        ),
         (Command::SideView, crate::tr::panels::QUICK_VIEW, "Ctrl Q"),
-        (Command::Undo, crate::tr::panels::UNDO_FILE_OPERATION, "⌘Z"),
+        (
+            Command::Undo,
+            crate::tr::panels::UNDO_FILE_OPERATION,
+            hotkey!(primary, "Z"),
+        ),
         (Command::Recovery, crate::tr::recovery_ui::COMMAND, ""),
-        (Command::UserCommands, crate::tr::automation::TITLE, "⌘⇧U"),
+        (
+            Command::UserCommands,
+            crate::tr::automation::TITLE,
+            hotkey!(shift, "U"),
+        ),
         (
             Command::RecordMacro,
             crate::tr::automation::RECORD_MENU,
-            "⌃⇧R",
+            hotkey!(macro_key, "R"),
         ),
-        (Command::PlayMacro, crate::tr::automation::PLAY_MENU, "⌃⇧P"),
-        (Command::Star, crate::tr::panels::TOGGLE_BOOKMARK, "⌘D"),
+        (
+            Command::PlayMacro,
+            crate::tr::automation::PLAY_MENU,
+            hotkey!(macro_key, "P"),
+        ),
+        (
+            Command::Star,
+            crate::tr::panels::TOGGLE_BOOKMARK,
+            hotkey!(primary, "D"),
+        ),
         (
             Command::Places,
             crate::tr::panels::FAVORITES_AND_WORKSPACES,
-            "⌘B",
+            hotkey!(primary, "B"),
         ),
         (
             Command::SaveWorkspace,
             crate::tr::common::SAVE_WORKSPACE,
-            "⌘⇧B",
+            hotkey!(shift, "B"),
         ),
         (
             Command::Language,
             crate::tr::navigation::INTERFACE_LANGUAGE,
             "",
         ),
-        (Command::Settings, crate::tr::panels::SETTINGS_COMMAND, "⌘,"),
+        (
+            Command::Settings,
+            crate::tr::panels::SETTINGS_COMMAND,
+            hotkey!(primary, ","),
+        ),
         (Command::Rename, crate::tr::panels::RENAME, "F2"),
-        (Command::BulkRename, crate::tr::common::BATCH_RENAME, "⌘⇧R"),
-        (Command::Compare, crate::tr::panels::COMPARE_FOLDERS, "⌘⇧D"),
-        (Command::Sync, crate::tr::panels::SYNC_FOLDERS, "⌘⇧Y"),
-        (Command::Connect, crate::tr::panels::CONNECT_SFTP, "⌘⇧S"),
+        (
+            Command::BulkRename,
+            crate::tr::common::BATCH_RENAME,
+            hotkey!(shift, "R"),
+        ),
+        (
+            Command::Compare,
+            crate::tr::panels::COMPARE_FOLDERS,
+            hotkey!(shift, "D"),
+        ),
+        (
+            Command::Sync,
+            crate::tr::panels::SYNC_FOLDERS,
+            hotkey!(shift, "Y"),
+        ),
+        (
+            Command::Connect,
+            crate::tr::panels::CONNECT_SFTP,
+            hotkey!(shift, "S"),
+        ),
         (Command::Disconnect, crate::tr::panels::DISCONNECT_SFTP, ""),
         (
             Command::Permissions,
             crate::tr::remote_permissions::COMMAND,
-            "⌘I",
+            hotkey!(primary, "I"),
         ),
-        (Command::Pack, crate::tr::archive_actions::SELECTION, "⌥F5"),
+        (
+            Command::Pack,
+            crate::tr::archive_actions::SELECTION,
+            hotkey!(option, "F5"),
+        ),
         (
             Command::BrowseArchive,
             crate::tr::panels::BROWSE_ARCHIVE,
             "Ctrl PgDn",
         ),
         (Command::Edit, crate::tr::panels::EDIT_FILE, "F4"),
-        (Command::Search, crate::tr::panels::SEARCH_COMMAND, "⌘⇧F"),
+        (
+            Command::Search,
+            crate::tr::panels::SEARCH_COMMAND,
+            hotkey!(shift, "F"),
+        ),
         (
             Command::CopySelection,
             crate::tr::panels::COPY_TO_CLIPBOARD,
-            "⌘C",
+            hotkey!(primary, "C"),
         ),
-        (Command::CutSelection, crate::tr::panels::CUT_FILES, "⌘X"),
-        (Command::Paste, crate::tr::panels::PASTE_HERE, "⌘V"),
+        (
+            Command::CutSelection,
+            crate::tr::panels::CUT_FILES,
+            hotkey!(primary, "X"),
+        ),
+        (
+            Command::Paste,
+            crate::tr::panels::PASTE_HERE,
+            hotkey!(primary, "V"),
+        ),
         (Command::Copy, crate::tr::panels::COPY_TO_PANE, "F5"),
         (Command::Move, crate::tr::panels::MOVE_TO_PANE, "F6"),
         (
@@ -1157,8 +1227,16 @@ pub(crate) fn commands(
             crate::tr::panels::OPEN_TERMINAL,
             "Ctrl `",
         ),
-        (Command::Git, crate::tr::panels::GIT_COMMAND, "⌘G"),
-        (Command::Codex, crate::tr::panels::AGENTS_COMMAND, "⌘⇧A"),
+        (
+            Command::Git,
+            crate::tr::panels::GIT_COMMAND,
+            hotkey!(primary, "G"),
+        ),
+        (
+            Command::Codex,
+            crate::tr::panels::AGENTS_COMMAND,
+            hotkey!(shift, "A"),
+        ),
         (
             Command::CodexTerminal,
             crate::tr::panels::CODEX_TERMINAL,
@@ -1166,24 +1244,48 @@ pub(crate) fn commands(
         ),
         (Command::ClaudeTask, crate::tr::panels::NEW_CLAUDE_TASK, ""),
         (Command::Claude, crate::tr::panels::CLAUDE_TERMINAL, ""),
-        (Command::FocusPath, crate::tr::panels::GO_TO_FOLDER, "⌘L"),
+        (
+            Command::FocusPath,
+            crate::tr::panels::GO_TO_FOLDER,
+            hotkey!(primary, "L"),
+        ),
         (
             Command::FocusFilter,
             crate::tr::panels::FILTER_COMMAND,
-            "⌘F",
+            hotkey!(primary, "F"),
         ),
-        (Command::NewTab, crate::tr::panels::OPEN_NEW_TAB, "⌘T"),
-        (Command::CloseTab, crate::tr::common::CLOSE_TAB, "⌘W"),
+        (
+            Command::NewTab,
+            crate::tr::panels::OPEN_NEW_TAB,
+            hotkey!(primary, "T"),
+        ),
+        (
+            Command::CloseTab,
+            crate::tr::common::CLOSE_TAB,
+            hotkey!(primary, "W"),
+        ),
         (
             Command::ToggleHidden,
             crate::tr::panels::TOGGLE_HIDDEN_FILES,
-            "⌘⇧.",
+            hotkey!(shift, "."),
         ),
-        (Command::Parent, crate::tr::panels::PARENT_FOLDER, "⌘↑"),
-        (Command::Refresh, crate::tr::panels::REFRESH_FILE_LIST, "⌘R"),
+        (
+            Command::Parent,
+            crate::tr::panels::PARENT_FOLDER,
+            hotkey!(primary, "↑"),
+        ),
+        (
+            Command::Refresh,
+            crate::tr::panels::REFRESH_FILE_LIST,
+            hotkey!(primary, "R"),
+        ),
         (Command::SwapPanes, crate::tr::panels::SWAP_PANES, ""),
         (Command::Reveal, crate::tr::panels::SHOW_IN_FINDER, ""),
-        (Command::CopyPath, crate::tr::panels::COPY_PATH, "⌘⇧C"),
+        (
+            Command::CopyPath,
+            crate::tr::panels::COPY_PATH,
+            hotkey!(shift, "C"),
+        ),
         (Command::Preview, crate::tr::panels::VIEW_FILE, "F3"),
     ]
     .into_iter()
@@ -1772,7 +1874,7 @@ impl Rove {
             for i in anchor.min(row)..=anchor.max(row) {
                 tab.mark_row(i);
             }
-        } else if modifiers.platform {
+        } else if crate::keymap::primary(&modifiers) {
             if tab.selection.is_empty()
                 && let Some(anchor) = tab.cursor
             {

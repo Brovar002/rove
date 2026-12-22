@@ -1,10 +1,30 @@
 use super::*;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::sync::atomic::AtomicUsize;
 
 static GO: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+// OpenSSH installs its local protocol server under different libexec paths.
+// Use only the system locations, never an executable from a test directory.
+fn local_server() -> &'static Path {
+    #[cfg(target_os = "linux")]
+    const SERVERS: &[&str] = &[
+        "/usr/lib/openssh/sftp-server",     // Debian and Ubuntu
+        "/usr/lib/ssh/sftp-server",         // Arch
+        "/usr/libexec/openssh/sftp-server", // Fedora
+        "/usr/libexec/sftp-server",
+    ];
+    #[cfg(target_os = "macos")]
+    const SERVERS: &[&str] = &["/usr/libexec/sftp-server"];
+    let available = SERVERS.iter().map(Path::new).find(|path| {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    });
+    available
+        .expect("Install the local OpenSSH SFTP server for testing (openssh-sftp-server on Debian)")
+}
 
 pub(crate) struct Fixture(pub(crate) PathBuf);
 impl Fixture {
@@ -18,7 +38,7 @@ impl Fixture {
                 .as_nanos(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&path).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let path = path.canonicalize().unwrap();
         for dir in ["remote", "local", "dest"] {
             fs::create_dir(path.join(dir)).unwrap();
@@ -27,7 +47,7 @@ impl Fixture {
     }
     pub(crate) fn session(&self) -> Sftp {
         // Only the local SFTP protocol server. No SSH, credentials, or network.
-        let mut command = Command::new("/usr/libexec/sftp-server");
+        let mut command = Command::new(local_server());
         command
             .env_clear()
             .args(["-e", "-d"])

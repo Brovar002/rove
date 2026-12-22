@@ -163,9 +163,9 @@ impl GitScreen {
             ButtonTone::Quiet
         };
         let cap = match key {
-            "cmd-enter" => "⌘↵",
-            "cmd-r" => "⌘R",
-            "cmd-s" => "⌘S",
+            "cmd-enter" => hotkey!(primary, "↵"),
+            "cmd-r" => hotkey!(primary, "R"),
+            "cmd-s" => hotkey!(primary, "S"),
             "enter" => "↵",
             "space" => tr::git::SPACE.get(),
             _ => "",

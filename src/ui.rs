@@ -155,7 +155,7 @@ impl Rove {
                         };
                         let slot = index + 1;
                         let tip = if index < TAB_KEYS.len() {
-                            format!("{location}   ⌘{slot}")
+                            format!("{location}   {}{slot}", hotkey!(primary, ""))
                         } else {
                             location
                         };
@@ -1363,7 +1363,11 @@ impl Render for Rove {
                 this.execute(Command::Search, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CopyToClipboard, window, cx| {
-                this.execute(Command::CopySelection, window, cx)
+                if cfg!(target_os = "linux") && this.shell_running {
+                    this.cancel_shell(cx);
+                } else {
+                    this.execute(Command::CopySelection, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &CutToClipboard, window, cx| {
                 this.execute(Command::CutSelection, window, cx)
@@ -1517,7 +1521,13 @@ impl Render for Rove {
                 this.move_cursor(isize::MAX, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusShell, window, cx| this.focus_shell(window, cx)))
-            .on_action(cx.listener(|this, _: &CancelShell, _, cx| this.cancel_shell(cx)))
+            .on_action(cx.listener(|this, _: &CancelShell, window, cx| {
+                if cfg!(target_os = "macos")
+                    || this.shell_input.read(cx).focus_handle.is_focused(window)
+                {
+                    this.cancel_shell(cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &SelectEntry, window, cx| this.toggle_selected(window, cx)),
             )

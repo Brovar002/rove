@@ -649,6 +649,65 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pty_ctrl_u_clears_input_and_ctrl_c_interrupts_the_foreground_shell() {
+        use alacritty_terminal::term::TermMode;
+        use gpui::{Keystroke, Modifiers};
+        use std::path::Path;
+
+        let control = |key: &str| {
+            let press = Keystroke {
+                key: key.into(),
+                key_char: None,
+                modifiers: Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+            };
+            super::super::encode_key(&press, TermMode::NONE).unwrap()
+        };
+        let primary = if Path::new("/bin/bash").is_file() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
+        for program in [primary, "/bin/zsh"] {
+            let path = Path::new(program);
+            if program == "/bin/zsh" && !path.is_file() {
+                continue;
+            }
+            // Use the real terminal's clean startup flags without reading any shell profiles.
+            let mut command = process::terminal_shell_for(path);
+            command.env_clear();
+            command.env("HOME", "/");
+            command.env("HISTFILE", "/dev/null");
+            command.env("PATH", "/usr/bin:/bin");
+            command.env("TERM", "xterm-256color");
+            command.cwd(std::env::temp_dir());
+            command.args([
+                "-c",
+                r#"
+                printf READ_READY
+                IFS= read -r answer
+                test "$answer" = kept || exit 3
+                trap 'printf INT_OK; exit 0' INT
+                printf INT_READY
+                IFS= read -r rest
+                exit 4
+            "#,
+            ]);
+            let (session, _) = Session::spawn(command).expect("start shell PTY");
+            wait_until(|| text(&session).contains("READ_READY"));
+            session.write([b"discard".to_vec(), control("u"), b"kept\r".to_vec()].concat());
+            wait_until(|| text(&session).contains("INT_READY"));
+            session.write(control("c"));
+            wait_until(|| lock(&session.updates).exited.is_some());
+            assert_eq!(lock(&session.updates).exited, Some(Some(0)), "{program}");
+            wait_until(|| text(&session).contains("INT_OK"));
+        }
+    }
+
     #[test]
     fn real_pty_resize_reaches_child() {
         let session = fixture("printf READY; IFS= read -r answer; stty size; printf RESIZED");

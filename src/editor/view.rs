@@ -572,18 +572,26 @@ impl Render for FileEditor {
                         .border_b_1()
                         .border_color(rgb(LINE))
                         .child(div().w(px(360.)).child(self.find.clone()))
-                        .child(button("editor-prev", "↑  ⇧⌘G", false).on_click(cx.listener(
-                            |editor, _, _, cx| {
-                                editor.find_match(true, false);
-                                cx.notify();
-                            },
-                        )))
-                        .child(button("editor-next", "↓  ⌘G", false).on_click(cx.listener(
-                            |editor, _, _, cx| {
-                                editor.find_match(false, false);
-                                cx.notify();
-                            },
-                        )))
+                        .child(
+                            button(
+                                "editor-prev",
+                                hotkey!("↑  ⇧⌘", "↑  Ctrl+Shift+", "G"),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |editor, _, _, cx| {
+                                    editor.find_match(true, false);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            button("editor-next", hotkey!("↓  ⌘", "↓  Ctrl+", "G"), false)
+                                .on_click(cx.listener(|editor, _, _, cx| {
+                                    editor.find_match(false, false);
+                                    cx.notify();
+                                })),
+                        )
                         .when(!self.query.is_empty() && !self.found, |element| {
                             element.child(
                                 div()
@@ -658,7 +666,7 @@ impl Render for FileEditor {
                     .text_color(rgb(MUTED))
                     .child(div().text_color(rgb(ACCENT)).child("F2"))
                     .child(crate::tr::editor::SAVE.get())
-                    .child(div().text_color(rgb(ACCENT)).child("⌘Z"))
+                    .child(div().text_color(rgb(ACCENT)).child(hotkey!(primary, "Z")))
                     .child(crate::tr::common::CANCEL.get())
                     .child(div().text_color(rgb(ACCENT)).child("Esc"))
                     .child(crate::tr::common::CLOSE.get())

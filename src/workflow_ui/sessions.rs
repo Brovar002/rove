@@ -75,7 +75,7 @@ impl Rove {
                             tr::workflow::CLOSE_SESSION_HINT.get()
                         };
                         let title = if view.title.is_empty() {
-                            crate::platform::process::SHELL_NAME
+                            crate::platform::process::shell_name()
                         } else {
                             &tab.label
                         };
@@ -85,7 +85,7 @@ impl Rove {
                             .file_name()
                             .unwrap_or(tab.directory.as_os_str())
                             .to_string_lossy();
-                        let label = if title == crate::platform::process::SHELL_NAME {
+                        let label = if title == crate::platform::process::shell_name() {
                             format!("{}  {}", title, fit_name(&subtitle, 16))
                         } else {
                             fit_name(title, 25)
@@ -231,7 +231,7 @@ impl Rove {
                 s.child(
                     button("hide-terminal-panel", Tone::Quiet)
                         .child(tr::workflow::HIDE.get())
-                        .child(key("⌘⇧T"))
+                        .child(key(hotkey!(shift, "T")))
                         .tooltip(|_, cx| {
                             cx.new(|_| Tip(tr::workflow::HIDE_TERMINAL_HINT.get().into()))
                                 .into()
@@ -322,18 +322,23 @@ impl Rove {
                         .border_color(rgb(SOFT))
                         .child(div().flex_none().child(status))
                         .child(compact("terminal-cwd", path, 48))
-                        .child(key("⌘⌥↵"))
+                        .child(key(hotkey!(alt, "↵")))
                         .child(if expanded {
                             tr::workflow::RESTORE_PANES.get()
                         } else {
                             tr::workflow::EXPAND.get()
                         })
                         .when(self.terminals.len() > 1, |s| {
-                            s.child(key("⌃Tab")).child(tr::workflow::SWITCH.get())
+                            s.child(key(hotkey!(control, "Tab")))
+                                .child(tr::workflow::SWITCH.get())
                         })
-                        .child(key("⌘T"))
+                        .child(key(if cfg!(target_os = "linux") {
+                            "Ctrl+Shift+N"
+                        } else {
+                            "⌘T"
+                        }))
                         .child(tr::common::NEW_ACTION.get())
-                        .child(key("⌘W"))
+                        .child(key(hotkey!("⌘", "Ctrl+Shift+", "W")))
                         .child(tr::common::CLOSE.get()),
                 );
         }

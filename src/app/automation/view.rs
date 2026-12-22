@@ -62,7 +62,7 @@ impl Rove {
                 v.child(
                     button("macro-save", Tone::Active)
                         .child(text::STOP_SAVE.get())
-                        .child(key("⌃⇧R"))
+                        .child(key(hotkey!(macro_key, "R")))
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_macro(w, cx))),
                 )
             })
@@ -93,7 +93,7 @@ impl Rove {
                     .child(
                         button("macro-start", Tone::Quiet)
                             .child(text::RECORD.get())
-                            .child(key("⌃⇧R"))
+                            .child(key(hotkey!(macro_key, "R")))
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.dialog_macro(false, w, cx)),
                             ),
@@ -102,7 +102,7 @@ impl Rove {
                         r.child(
                             button("macro-play", Tone::Quiet)
                                 .child(text::PLAY.get())
-                                .child(key("⌃⇧P"))
+                                .child(key(hotkey!(macro_key, "P")))
                                 .on_click(
                                     cx.listener(|this, _, w, cx| this.dialog_macro(true, w, cx)),
                                 ),
@@ -230,7 +230,7 @@ impl Rove {
                 r.child(
                     button("saved-new", Tone::Quiet)
                         .child(text::NEW.get())
-                        .child(key("⌘N"))
+                        .child(key(hotkey!(primary, "N")))
                         .on_click(
                             cx.listener(|this, _, w, cx| this.edit_user_command(true, w, cx)),
                         ),
@@ -239,7 +239,7 @@ impl Rove {
                     r.child(
                         button("saved-edit", Tone::Quiet)
                             .child(text::EDIT.get())
-                            .child(key("⌘E"))
+                            .child(key(hotkey!(primary, "E")))
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.edit_user_command(false, w, cx)),
                             ),
@@ -247,7 +247,7 @@ impl Rove {
                     .child(
                         button("saved-remove", Tone::Quiet)
                             .child(text::DELETE.get())
-                            .child(key("⌘⌫"))
+                            .child(key(hotkey!("⌘", "Ctrl+Shift+", "⌫")))
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.confirm_user_action(Mode::Delete, w, cx)
                             })),
@@ -279,7 +279,7 @@ impl Rove {
                         Mode::Replace => text::REPLACE.get(),
                         Mode::List => text::INSERT.get(),
                     })
-                    .child(if edit { "⌘S" } else { "↵" })
+                    .child(if edit { hotkey!(primary, "S") } else { "↵" })
                     .on_click(cx.listener(|this, _, w, cx| this.accept_user_command(w, cx))),
                 )
             });

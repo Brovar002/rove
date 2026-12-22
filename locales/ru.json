@@ -195,7 +195,7 @@
     "invalid_zip_directory": "Некорректное оглавление ZIP или неподдерживаемый ZIP64",
     "missing_entry_name": "Не указано имя в архиве",
     "missing_path": "Путь отсутствует в архиве",
-    "name_collision": "Имена в архиве совпадают на macOS «%{path}»",
+    "name_collision": "Совпадают имена в архиве «%{path}»",
     "open_failed": "Не удалось открыть архив",
     "overlapping_selection": "Выбраны вложенные или повторяющиеся объекты",
     "read_failed": "Не удалось прочитать архив · %{message}",
@@ -371,7 +371,6 @@
     "same_folder": "Файлы уже в этой папке",
     "selection_required": "Поставь курсор на файл или папку",
     "text_file_required": "Для редактирования выбери текстовый файл",
-    "unavailable": "Буфер обмена macOS недоступен",
     "verification_failed": "Не удалось проверить файл. Обнови панель."
   },
   "codex": {
@@ -819,7 +818,6 @@
     "archive_is_read_only": "Архив доступен только для чтения",
     "archive_overwrite_risk": "Извлечение заменит исходный архив. Выбери другую папку",
     "check_destination": "Папка назначения изменилась или недоступна. Проверь её перед повтором.",
-    "copy_init_failed": "Не удалось создать состояние копирования",
     "copy_source_changed": "Исходный файл изменился во время копирования",
     "copy_unverified": "Не удалось проверить результат копирования.",
     "copying": "Копирование",
@@ -879,7 +877,6 @@
     "archive_keys": "Space  Отметить   ↵  Открыть",
     "archive_parent_row": "..  Выйти из архива",
     "archive_path_copied": "Путь в архиве скопирован",
-    "awaiting_folder_access": "Жду ответа macOS. Проверь запрос доступа к папке.",
     "back": "Назад · ⌘[",
     "batch_rename": "Массовое переименование…",
     "batch_rename_hint": "Отметь файлы пробелом для переименования",
@@ -922,7 +919,6 @@
     "filter_command": "Найти в текущей папке",
     "filter_files": "Фильтр файлов",
     "filter_hint": "Фильтр по имени · ⌘F",
-    "folder_access_hint": "Проверь права доступа к папке и настройки конфиденциальности macOS.",
     "folder_gone": "Папка не найдена. Проверь путь или подключи диск и повтори попытку.",
     "folders": "Папки",
     "forward": "Вперёд",
@@ -987,7 +983,6 @@
     "settings": "Настройки…",
     "settings_command": "Настройки · Вид и клавиши",
     "settings_hint": "Настройки · ⌘,",
-    "show_in_finder": "Показать в Finder",
     "size": "Размер",
     "size_total_hint": "Объём файлов без содержимого подпапок",
     "sort_by_date": "Сортировать по дате",
@@ -1348,7 +1343,6 @@
     "folder_required": "Выбери папку для новой задачи",
     "follow_up": "Доработка",
     "interrupted": "Задание остановлено",
-    "invalid_check_path": "Неверный путь проверки",
     "invalid_saved_workflow": "Повреждены данные сценария",
     "local_check_failed": "Локальная проверка не прошла",
     "local_folder_required": "Открой локальную папку для новой задачи",
@@ -1401,7 +1395,6 @@
     "undone": "Отменено · %{count}"
   },
   "viewer": {
-    "access_denied": "Нет доступа к файлу. Проверь разрешения файла и доступ Rove к этой папке в настройках macOS.",
     "current_line": "Строка %{line} из %{total}",
     "empty_file": "Файл пуст",
     "external_preview_required": "Для встроенного предпросмотра изображение должно быть меньше 32 МиБ. Его можно открыть во внешнем приложении.",
@@ -1421,10 +1414,6 @@
     "unsupported_file_type": "Просмотр доступен для обычных файлов. Папки, устройства и каналы не открываются."
   },
   "watcher": {
-    "path_setup_failed": "Не удалось подготовить путь FSEvents",
-    "queue_creation_failed": "Не удалось создать очередь FSEvents",
-    "service_unavailable": "Служба FSEvents недоступна",
-    "stream_creation_failed": "Не удалось создать поток FSEvents",
     "watch_failed": "Rove: не удалось включить наблюдение за панелями (%{error})"
   },
   "workflow": {
@@ -1478,7 +1467,7 @@
     "started_in": "Запуск в",
     "switch": "Сессия",
     "terminal_requires_local_folder": "Терминал доступен в локальной папке",
-    "trash_confirmation": "Выбранные объекты переместятся в корзину macOS.",
+    "trash_confirmation": "Выбранные объекты переместятся в корзину.",
     "undo": "Отменить"
   },
   "workflows": {

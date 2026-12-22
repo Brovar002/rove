@@ -21,8 +21,8 @@ pub fn init(cx: &mut App) {
     let scope = Some("RoveSettings");
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, scope),
-        KeyBinding::new("cmd-w", Dismiss, scope),
-        KeyBinding::new("cmd-,", Dismiss, scope),
+        KeyBinding::new("secondary-w", Dismiss, scope),
+        KeyBinding::new("secondary-,", Dismiss, scope),
         KeyBinding::new("tab", Section, scope),
         KeyBinding::new("shift-tab", Section, scope),
         KeyBinding::new("up", Up, scope),
@@ -31,7 +31,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("right", Right, scope),
         KeyBinding::new("space", Right, scope),
         KeyBinding::new("enter", Right, scope),
-        KeyBinding::new("cmd-backspace", Reset, scope),
+        KeyBinding::new(crate::keymap::REMOVE, Reset, scope),
     ]);
 }
 

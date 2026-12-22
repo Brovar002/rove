@@ -2,11 +2,13 @@
 
 [Rove](../README.md) · [Keyboard reference](#keyboard-reference) · [Agents and workflows](agents.md)
 
+This guide uses macOS key names. See [Linux shortcuts](linux.md#keyboard) for Control, Alt and terminal bindings.
+
 Use one pane to choose files and the other to set their destination. Most actions work on the marked items. With nothing marked, they use the item under the cursor.
 
 ## Panes and tabs
 
-Press `Tab` to switch panes. Use `Enter` to open a folder or launch a file in its default macOS app. The command palette (`⌘K`) can also reveal files in Finder or copy their paths. Type part of a command name in English or Russian, use the arrows to select it and press `Enter`. Results use the active language. You can also search by the shortcut displayed in the palette, such as `F5` or `cmd+shift+f`. Words can appear in any order. Press `Esc` to return to the field or pane you were using.
+Press `Tab` to switch panes. Use `Enter` to open a folder or launch a file in its default desktop app. The command palette (`⌘K`) can also reveal files in the system file manager or copy their paths. Type part of a command name in English or Russian, use the arrows to select it and press `Enter`. Results use the active language. You can also search by the shortcut displayed in the palette, such as `F5` or `cmd+shift+f`. Words can appear in any order. Press `Esc` to return to the field or pane you were using.
 
 - **Paths.** Click an ancestor in the path to jump there. Click the current folder name or press `⌘L` to select the whole path for replacement. Going up selects the folder you left. Back and Forward remember the cursor in each local folder for that visit. Each tab keeps its own history.
 - **Tabs.** `⌘T` opens a tab and `⌘W` closes it. Each pane numbers its own tabs. Use `⌘1`–`⌘9` for the first nine or `Ctrl Tab` and `Ctrl Shift Tab` to cycle through all of them.
@@ -15,13 +17,13 @@ Press `Tab` to switch panes. Use `Enter` to open a folder or launch a file in it
 - **Status.** The bottom of each pane shows folder and file counts and total file size. Marking items switches the total to the marked files. If you only mark folders, the size disappears because Rove does not count their contents recursively.
 - **Permissions.** The status line shows the current name and, when space allows, Unix permissions. Hover for an explanation of owner, group and other permissions. Symlinks show the link's own mode. This indicator is hidden in archives and SFTP panes.
 
-Rove reads directories in the background and draws visible rows on demand. It groups macOS FSEvents notifications for visible local folders and refreshes the lists. After an unambiguous rename, the cursor and mark follow the file. `⌘R` refreshes manually. If opening a directory takes unusually long, check for a macOS access prompt or use `⌘L` to go elsewhere.
+Rove reads directories in the background and draws visible rows on demand. It groups FSEvents notifications on macOS and inotify events on Linux to refresh visible local folders. After an unambiguous rename, the cursor and mark follow the file. `⌘R` refreshes manually. If opening a directory takes unusually long, check for a macOS access prompt or use `⌘L` to go elsewhere.
 
 If a folder stops responding or access is revoked, a failed refresh clears its stale rows and marks. Check the folder's permissions or reconnect the volume, then choose **Retry**. The tab keeps its path and filter.
 
 ### File actions
 
-Right-click or Control-click a row to see its actions. You can also press `Shift F10` in a file pane. Use the arrows, `Home`, `End` or `Tab` to choose an action, then press `Enter`. Press `Esc` to dismiss the menu. The shortcut column follows your function-key assignments.
+Right-click a row to see its actions. On macOS, Control-click opens the same menu. On Linux, Control-click toggles the row selection. You can also press `Shift F10` in a file pane. Use the arrows, `Home`, `End` or `Tab` to choose an action, then press `Enter`. Press `Esc` to dismiss the menu. The shortcut column follows your function-key assignments.
 
 - Right-click a marked row to work on the group. Right-click a different row to act on that item alone. Dismissing the menu leaves your marks intact. Starting a single-item transfer from an unmarked row clears the other marks.
 - `Shift F10` uses the marked items even if `Space` moved the cursor to the next row. With no marks, it uses the cursor.

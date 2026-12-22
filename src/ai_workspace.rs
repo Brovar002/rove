@@ -782,7 +782,7 @@ fn stamp_at(
     let Some(stat) = stat_at(parent, name)? else {
         return Ok(None);
     };
-    let mode = u32::from(stat.st_mode) & 0o7777;
+    let mode = platform_fs::mode_bits(stat.st_mode) & 0o7777;
     let file_type = stat.st_mode & libc::S_IFMT;
     let stamp = if file_type == libc::S_IFDIR {
         EntryStamp {

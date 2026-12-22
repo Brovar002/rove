@@ -14,12 +14,18 @@ pub(crate) enum Mode {
     DirectoryMetadata,
 }
 
+// Keep link cleanup on the link itself. This Darwin API was only exposed
+// in the Rust libc bindings after the version required by GPUI on Linux.
+unsafe extern "C" {
+    fn lchflags(path: *const libc::c_char, flags: libc::c_uint) -> libc::c_int;
+}
+
 /// Clear copied immutable flags on an owned staging item before cleanup.
 /// lchflags acts on a symlink itself, keeping its target untouched.
 pub(crate) fn prepare_for_removal(path: &Path) {
     if let Ok(path) = c_path(path) {
         // SAFETY: the C string outlives the synchronous call.
-        unsafe { libc::lchflags(path.as_ptr(), 0) };
+        unsafe { lchflags(path.as_ptr(), 0) };
     }
 }
 

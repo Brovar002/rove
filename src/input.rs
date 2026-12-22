@@ -39,6 +39,24 @@ actions!(
     ]
 );
 
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace=rove_input, no_json)]
+struct WordMotion(&'static str);
+
+fn word_edge(text: &str, caret: usize, forward: bool) -> usize {
+    if forward {
+        text[caret..]
+            .unicode_word_indices()
+            .next()
+            .map_or(text.len(), |(i, s)| caret + i + s.len())
+    } else {
+        text[..caret]
+            .unicode_word_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+}
+
 pub struct TextInput {
     pub focus_handle: FocusHandle,
     content: SharedString,
@@ -165,6 +183,21 @@ impl TextInput {
         self.move_to(self.content.len(), cx);
     }
 
+    fn word_motion(&mut self, action: &WordMotion, window: &mut Window, cx: &mut Context<Self>) {
+        let forward = action.0.ends_with("right") || action.0.ends_with("delete");
+        let target = word_edge(&self.content, self.cursor_offset(), forward);
+        if matches!(action.0, "ctrl-backspace" | "ctrl-delete") {
+            if self.selected_range.is_empty() {
+                self.select_to(target, cx);
+            }
+            self.replace_text_in_range(None, "", window, cx);
+        } else if action.0.contains("shift") {
+            self.select_to(target, cx);
+        } else {
+            self.move_to(target, cx);
+        }
+    }
+
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx)
@@ -229,6 +262,9 @@ impl TextInput {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
+        } else if cfg!(target_os = "linux") {
+            // With no selection Ctrl+C can reach the running shell command.
+            cx.propagate();
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
@@ -678,6 +714,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::select_home))
             .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::word_motion))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
@@ -718,6 +755,17 @@ impl Focusable for TextInput {
 
 /// Register key bindings once while creating the application.
 pub fn init(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    for key in [
+        "ctrl-left",
+        "ctrl-right",
+        "ctrl-shift-left",
+        "ctrl-shift-right",
+        "ctrl-backspace",
+        "ctrl-delete",
+    ] {
+        cx.bind_keys([KeyBinding::new(key, WordMotion(key), Some("RoveTextInput"))]);
+    }
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("RoveTextInput")),
         KeyBinding::new("delete", Delete, Some("RoveTextInput")),
@@ -725,20 +773,25 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("right", Right, Some("RoveTextInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("RoveTextInput")),
         KeyBinding::new("shift-right", SelectRight, Some("RoveTextInput")),
-        KeyBinding::new("cmd-a", SelectAll, Some("RoveTextInput")),
-        KeyBinding::new("cmd-v", Paste, Some("RoveTextInput")),
-        KeyBinding::new("cmd-c", Copy, Some("RoveTextInput")),
-        KeyBinding::new("cmd-x", Cut, Some("RoveTextInput")),
+        KeyBinding::new("secondary-a", SelectAll, Some("RoveTextInput")),
+        KeyBinding::new("secondary-v", Paste, Some("RoveTextInput")),
+        KeyBinding::new("secondary-c", Copy, Some("RoveTextInput")),
+        KeyBinding::new("secondary-x", Cut, Some("RoveTextInput")),
         KeyBinding::new("home", Home, Some("RoveTextInput")),
         KeyBinding::new("end", End, Some("RoveTextInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-left", Home, Some("RoveTextInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-right", End, Some("RoveTextInput")),
         KeyBinding::new("shift-home", SelectHome, Some("RoveTextInput")),
         KeyBinding::new("shift-end", SelectEnd, Some("RoveTextInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-left", SelectHome, Some("RoveTextInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-right", SelectEnd, Some("RoveTextInput")),
         KeyBinding::new("enter", Submit, Some("RoveTextInput")),
         KeyBinding::new("escape", Cancel, Some("RoveTextInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new(
             "ctrl-cmd-space",
             ShowCharacterPalette,
@@ -780,4 +833,14 @@ mod tests {
     fn pasted_text_stays_on_one_line() {
         assert_eq!(single_line("one\ntwo\tтри"), "one two три");
     }
+}
+
+#[test]
+fn word_shortcuts_preserve_utf8_boundaries_in_paths() {
+    let path = "/home/проект/запись";
+    assert_eq!(&path[word_edge(path, path.len(), false)..], "запись");
+    assert_eq!(
+        &path[..word_edge(path, "/home/".len(), true)],
+        "/home/проект"
+    );
 }

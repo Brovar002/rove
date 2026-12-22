@@ -61,8 +61,8 @@ pub fn init(cx: &mut App) {
     let list = Some("RoveBulk && !RoveTextInput");
     cx.bind_keys([
         KeyBinding::new("escape", Close, context),
-        KeyBinding::new("cmd-w", Close, context),
-        KeyBinding::new("cmd-enter", Apply, context),
+        KeyBinding::new("secondary-w", Close, context),
+        KeyBinding::new("secondary-enter", Apply, context),
         KeyBinding::new("tab", Next, context),
         KeyBinding::new("shift-tab", Previous, context),
         KeyBinding::new("down", Down, context),
@@ -71,8 +71,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("pagedown", PageDown, context),
         KeyBinding::new("home", First, list),
         KeyBinding::new("end", Last, list),
-        KeyBinding::new("cmd-i", CaseMode, context),
-        KeyBinding::new("cmd-r", Reset, context),
+        KeyBinding::new("secondary-i", CaseMode, context),
+        KeyBinding::new("secondary-r", Reset, context),
         KeyBinding::new("enter", FocusTemplate, list),
     ]);
 }

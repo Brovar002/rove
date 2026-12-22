@@ -180,7 +180,7 @@ impl Rove {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, w, cx| {
-                if event.modifiers.control {
+                if cfg!(target_os = "macos") && event.modifiers.control {
                     cx.stop_propagation();
                     w.prevent_default();
                     this.show_file_menu(pane, hit, Some(event.position), w, cx);
@@ -383,8 +383,8 @@ impl Rove {
         match key.key.as_str() {
             "escape" => self.dismiss_file_menu(window, cx),
             "f10" if key.modifiers.shift => self.dismiss_file_menu(window, cx),
-            "up" if !key.modifiers.platform => menu.step(-1),
-            "down" if !key.modifiers.platform => menu.step(1),
+            "up" if !crate::keymap::primary(&key.modifiers) => menu.step(-1),
+            "down" if !crate::keymap::primary(&key.modifiers) => menu.step(1),
             "tab" => menu.step(if key.modifiers.shift { -1 } else { 1 }),
             "home" => menu.index = Some(0),
             "end" => menu.index = Some(menu.rows.len() - 1),

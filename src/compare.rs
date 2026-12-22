@@ -67,7 +67,11 @@ pub fn init(cx: &mut App) {
         "6",
         "7",
     ] {
-        cx.bind_keys([KeyBinding::new(key, CompareKey(key), Some("RoveCompare"))]);
+        cx.bind_keys([KeyBinding::new(
+            &crate::keymap::binding(key),
+            CompareKey(key),
+            Some("RoveCompare"),
+        )]);
     }
 }
 

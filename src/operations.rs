@@ -4,7 +4,11 @@ pub(crate) mod journal;
 pub(crate) mod recovery;
 pub(crate) mod volume;
 use crate::archive::Format;
-use crate::platform::{copy, fs::rename_exclusive, trash};
+use crate::platform::{
+    copy,
+    fs::{mode_bits, rename_exclusive},
+    trash,
+};
 use crate::tr::archive_actions;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -386,11 +390,11 @@ impl Fingerprint {
     }
 
     fn is_directory(&self) -> bool {
-        self.mode & u32::from(libc::S_IFMT) == u32::from(libc::S_IFDIR)
+        self.mode & mode_bits(libc::S_IFMT) == mode_bits(libc::S_IFDIR)
     }
 
     fn is_file(&self) -> bool {
-        self.mode & u32::from(libc::S_IFMT) == u32::from(libc::S_IFREG)
+        self.mode & mode_bits(libc::S_IFMT) == mode_bits(libc::S_IFREG)
     }
 }
 

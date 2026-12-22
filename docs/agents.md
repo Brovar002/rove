@@ -69,7 +69,7 @@ Template names can be up to 128 bytes. Each step instruction and the local comma
 
 Rove waits for your confirmation each time, including when a template already contains a command. Press `⌘L` to focus the field. Read or enter the command and press `⌘Enter` in that field to run it. You can skip the test.
 
-The check runs through zsh in a disposable copy of the proposed result under macOS `sandbox-exec`. Network access is disabled and the timeout is five minutes. Tools that depend on your home directory or online downloads may fail. Output stays in the local log and is excluded from subsequent agent prompts. Rove discards edits made by the test.
+Linux keeps this step disabled until a verified sandbox is available. You can skip the step. On macOS, the check runs through zsh in a disposable copy of the proposed result under macOS `sandbox-exec`. Network access is disabled and the timeout is five minutes. Tools that depend on your home directory or online downloads may fail. Output stays in the local log and is excluded from subsequent agent prompts. Rove discards edits made by the test.
 
 ## Review with another agent
 

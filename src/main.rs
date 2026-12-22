@@ -1,3 +1,6 @@
+#[macro_use]
+mod keymap;
+
 mod agents;
 mod ai_panel;
 mod ai_tasks;
@@ -117,6 +120,10 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(platform::titlebar()),
+                    #[cfg(target_os = "linux")]
+                    app_id: Some("dev.rove.desktop".to_owned()),
+                    #[cfg(target_os = "linux")]
+                    window_decorations: Some(WindowDecorations::Server),
                     window_min_size: Some(size(px(940.0), px(560.0))),
                     ..Default::default()
                 },

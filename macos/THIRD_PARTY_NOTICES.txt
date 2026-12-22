@@ -532,8 +532,12 @@ getrandom 0.2.17 — MIT OR Apache-2.0
 https://crates.io/crates/getrandom/0.2.17
 Authors: The Rand Project Developers
 
-getrandom 0.4.4 — MIT OR Apache-2.0
-https://crates.io/crates/getrandom/0.4.4
+getrandom 0.3.4 — MIT OR Apache-2.0
+https://crates.io/crates/getrandom/0.3.4
+Authors: The Rand Project Developers
+
+getrandom 0.4.3 — MIT OR Apache-2.0
+https://crates.io/crates/getrandom/0.4.3
 Authors: The Rand Project Developers
 
 gif 0.14.2 — MIT OR Apache-2.0
@@ -729,8 +733,8 @@ lebe 0.5.3 — BSD-3-Clause
 https://crates.io/crates/lebe/0.5.3
 Authors: johannesvollmer
 
-libc 0.2.191 — MIT OR Apache-2.0
-https://crates.io/crates/libc/0.2.191
+libc 0.2.189 — MIT OR Apache-2.0
+https://crates.io/crates/libc/0.2.189
 
 libm 0.2.16 — MIT
 https://crates.io/crates/libm/0.2.16
@@ -811,8 +815,8 @@ mint 0.5.9 — MIT
 https://crates.io/crates/mint/0.5.9
 Authors: Benjamin Saunders, Dzmitry Malyshau, Evgenii P., George Burton, Ilya Bogdanov, Osspial, Pâris DOUADY, Rémi Lauzier
 
-mio 1.2.5 — MIT
-https://crates.io/crates/mio/1.2.5
+mio 1.2.4 — MIT
+https://crates.io/crates/mio/1.2.4
 Authors: Carl Lerche, Thomas de Zeeuw, Tokio Contributors
 
 moxcms 0.8.1 — BSD-3-Clause OR Apache-2.0
@@ -2516,7 +2520,7 @@ dyn-clone 1.0.20
 erased-serde 0.4.11
 inventory 0.3.25
 itoa 1.0.19
-libc 0.2.191
+libc 0.2.189
 ref-cast 1.0.27
 rustc-hash 2.1.4
 ryu 1.0.23
@@ -6731,7 +6735,8 @@ SOFTWARE.
 
 ========================================================================
 getrandom 0.2.17
-getrandom 0.4.4
+getrandom 0.3.4
+getrandom 0.4.3
 ------------------------------------------------------------------------
 Apache License
                         Version 2.0, January 2004
@@ -6966,7 +6971,37 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-getrandom 0.4.4
+getrandom 0.3.4
+------------------------------------------------------------------------
+Copyright (c) 2018-2025 The rust-random Project Developers
+Copyright (c) 2014 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+========================================================================
+getrandom 0.4.3
 ------------------------------------------------------------------------
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -8655,7 +8690,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ========================================================================
-libc 0.2.191
+libc 0.2.189
 ------------------------------------------------------------------------
 Copyright (c) The Rust Project Developers
 
@@ -9399,7 +9434,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ========================================================================
-mio 1.2.5
+mio 1.2.4
 ------------------------------------------------------------------------
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 

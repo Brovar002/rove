@@ -19,6 +19,30 @@ pub(crate) use at::{
 mod tests;
 pub(crate) use directory::for_each_name;
 
+// Match std::os::unix::fs::MetadataExt for descriptor-relative stat results.
+// Darwin uses a signed dev_t and a narrower mode_t than Linux.
+pub(crate) fn device_number(device: libc::dev_t) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        device as u64
+    }
+    #[cfg(target_os = "linux")]
+    {
+        device
+    }
+}
+
+pub(crate) fn mode_bits(mode: libc::mode_t) -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        u32::from(mode)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        mode
+    }
+}
+
 /// The caller selects the copy policy. An editor writes new contents and
 /// timestamps, whereas snapshots must preserve existing data and metadata.
 #[derive(Clone, Copy)]

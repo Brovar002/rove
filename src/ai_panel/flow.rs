@@ -17,16 +17,24 @@ pub(super) fn init(cx: &mut App) {
     let panel = Some("RoveAI");
     let setup = Some("RoveFlowSetup");
     cx.bind_keys([
-        KeyBinding::new("cmd-alt-f", Workflow, panel),
-        KeyBinding::new("cmd-alt-i", Adjust, panel),
-        KeyBinding::new("cmd-alt-right", Bypass, Some("RoveAI && !RoveTextInput")),
-        KeyBinding::new("cmd-alt-enter", Advance, Some("RoveAI && !RoveTextInput")),
-        KeyBinding::new("cmd-e", Edit, setup),
-        KeyBinding::new("cmd-s", Save, setup),
-        KeyBinding::new("cmd-shift-n", AddStep, setup),
-        KeyBinding::new("cmd-backspace", RemoveStep, setup),
-        KeyBinding::new("cmd-alt-up", StepUp, setup),
-        KeyBinding::new("cmd-alt-down", StepDown, setup),
+        KeyBinding::new("secondary-alt-f", Workflow, panel),
+        KeyBinding::new("secondary-alt-i", Adjust, panel),
+        KeyBinding::new(
+            "secondary-alt-right",
+            Bypass,
+            Some("RoveAI && !RoveTextInput"),
+        ),
+        KeyBinding::new(
+            "secondary-alt-enter",
+            Advance,
+            Some("RoveAI && !RoveTextInput"),
+        ),
+        KeyBinding::new("secondary-e", Edit, setup),
+        KeyBinding::new("secondary-s", Save, setup),
+        KeyBinding::new("secondary-shift-n", AddStep, setup),
+        KeyBinding::new(crate::keymap::REMOVE, RemoveStep, setup),
+        KeyBinding::new("secondary-alt-up", StepUp, setup),
+        KeyBinding::new("secondary-alt-down", StepDown, setup),
     ]);
 }
 
@@ -186,7 +194,7 @@ fn primary(flow: &FlowState, adjust: bool, input: Option<&str>) -> Option<FlowAc
     match flow.phase {
         FlowPhase::Active => Some(FlowAction::Pause),
         FlowPhase::Paused => Some(FlowAction::Resume),
-        FlowPhase::Check if local(&step.step) => {
+        FlowPhase::Check if cfg!(target_os = "macos") && local(&step.step) => {
             let text = input?;
             (!text.trim().is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control))
                 .then(|| FlowAction::RunCheck(text.to_owned()))
@@ -300,7 +308,10 @@ impl AiPanel {
     pub(super) fn focus_flow(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(flow) = &self.state.flow else { return };
         self.section = Section::Steps;
-        if self.flow_ui.adjust || flow.phase == FlowPhase::Check || limited(flow) {
+        if self.flow_ui.adjust
+            || (flow.phase == FlowPhase::Check && cfg!(target_os = "macos"))
+            || limited(flow)
+        {
             self.flow_ui.input.read(cx).focus_handle.focus(w);
         } else {
             self.focus_handle.focus(w);
@@ -621,7 +632,7 @@ impl AiPanel {
         let adjust = self.flow_ui.adjust;
         let test = flow.phase == FlowPhase::Check;
         let budget = limited(flow);
-        let editing = adjust || test || budget;
+        let editing = adjust || (test && cfg!(target_os = "macos")) || budget;
         let field = self.flow_ui.input.read(cx).text();
         let same = {
             let id = self.state.task_id.clone();
@@ -766,7 +777,14 @@ impl AiPanel {
                             },
                         )
                         .when(enabled, |b| b.tab_index(0))
-                        .child(format!("{button}{}", if editing { "  ⌘↵" } else { "" }))
+                        .child(format!(
+                            "{button}{}",
+                            if editing {
+                                hotkey!("  ⌘", "  Ctrl+", "↵")
+                            } else {
+                                ""
+                            }
+                        ))
                         .on_click(cx.listener(move |p, _, w, cx| {
                             if enabled
                                 && primary_guard(p)
@@ -820,7 +838,7 @@ mod tests {
         assert_eq!(primary(&f, false, Some("echo a\necho b")), None);
         assert_eq!(
             primary(&f, false, Some("echo x")),
-            Some(FlowAction::RunCheck("echo x".into()))
+            cfg!(target_os = "macos").then(|| FlowAction::RunCheck("echo x".into()))
         );
         assert_eq!(primary(&f, true, Some("do not send")), None);
     }

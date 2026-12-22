@@ -281,6 +281,8 @@ impl Batch {
                 if let Some(pair) = action.undo(trash, cancel)? {
                     report.moved.push(pair);
                 }
+                #[cfg(target_os = "linux")]
+                action.cleanup_trash_info();
                 report.count += 1;
                 self.actions.pop();
             }
@@ -299,6 +301,30 @@ pub(crate) struct Report {
 }
 
 impl Action {
+    // The inverse operation can still roll back after an individual restore.
+    // Retire FreeDesktop Trash metadata only after the whole action commits.
+    #[cfg(target_os = "linux")]
+    fn cleanup_trash_info(&self) {
+        let forget = |entry: &Recycled| {
+            trash::forget(&entry.path, (entry.expected.device, entry.expected.inode));
+        };
+        match self {
+            Self::Restore { item, .. } => forget(item),
+            Self::Published {
+                disposition,
+                previous,
+                ..
+            } => {
+                if let Disposition::CrossVolume(_, item) = disposition {
+                    forget(item);
+                }
+                if let Some(item) = previous {
+                    forget(item);
+                }
+            }
+        }
+    }
+
     fn subject(&self) -> &Path {
         match self {
             Self::Restore { origin, .. } => &origin.path,

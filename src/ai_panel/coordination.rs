@@ -294,7 +294,10 @@ impl AiPanel {
                 v.child(
                     control("ai-parent-task", tr::agents::PARENT.get(), true)
                         .text_color(rgb(MUTED))
-                        .tooltip(move |_, cx| cx.new(|_| PanelHint(format!("{title}  ⌘⌥B"))).into())
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| PanelHint(format!("{title}  {}", hotkey!(alt, "B"))))
+                                .into()
+                        })
                         .on_click(cx.listener(move |panel, _, _, cx| {
                             if panel.state.parent.as_ref() == Some(&parent) {
                                 panel.go_parent(cx)

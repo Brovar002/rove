@@ -107,7 +107,7 @@ impl LocalEntry {
 
     fn present(&self, parent: &File) -> bool {
         stat_at(parent, &self.name).is_ok_and(|st| {
-            (st.st_dev as u64, st.st_ino) == self.identity
+            (platform_fs::device_number(st.st_dev), st.st_ino) == self.identity
                 && (st.st_mode & libc::S_IFMT == libc::S_IFDIR) == self.directory
         })
     }

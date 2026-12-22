@@ -36,24 +36,96 @@ impl Rove {
         } else {
             None
         };
-        self.status = Some(match self.file_clipboard.write(&paths, source_ids) {
-            Ok(()) if cut => crate::tr::clipboard::cut_hint(&paths.len()),
-            Ok(()) => crate::tr::clipboard::copied_hint(&paths.len()),
-            Err(message) => message,
-        });
-        cx.notify();
+        #[cfg(target_os = "linux")]
+        self.queue_clipboard(crate::file_clipboard::Request::Write(paths, source_ids), cx);
+
+        #[cfg(target_os = "macos")]
+        {
+            self.status = Some(match self.file_clipboard.write(&paths, source_ids) {
+                Ok(()) if cut => crate::tr::clipboard::cut_hint(&paths.len()),
+                Ok(()) => crate::tr::clipboard::copied_hint(&paths.len()),
+                Err(message) => message,
+            });
+            cx.notify();
+        }
     }
 
     pub fn paste_selection(&mut self, cx: &mut Context<Self>) {
-        let paste = match self.file_clipboard.read() {
-            Ok(paste) => paste,
+        let tab = self.panes[self.active].tab();
+        let destination = tab.path.clone();
+        #[cfg(target_os = "linux")]
+        {
+            // Pin both the folder name and identity before leaving the UI.
+            let Some(id) = tab
+                .directory_id
+                .filter(|_| tab.remote.is_none() && tab.archive.is_none())
+            else {
+                self.status = Some(crate::tr::operations::DESTINATION_REPLACED.get().into());
+                cx.notify();
+                return;
+            };
+            self.queue_clipboard(crate::file_clipboard::Request::Read(destination, id), cx);
+        }
+        #[cfg(target_os = "macos")]
+        match self.file_clipboard.read() {
+            Ok(paste) => {
+                let expected =
+                    self.expected_destination(OperationKind::PasteCopy, &destination, cx);
+                self.apply_paste(paste, destination, expected, cx);
+            }
             Err(error) => {
                 self.status = Some(error);
                 cx.notify();
-                return;
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_clipboard(&mut self, request: crate::file_clipboard::Request, cx: &mut Context<Self>) {
+        if self.file_clipboard.enqueue(request) {
+            self.process_clipboard(cx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_clipboard(&mut self, cx: &mut Context<Self>) {
+        use crate::file_clipboard::Completion;
+        let Some(work) = self.file_clipboard.next_work() else {
+            return;
         };
-        let destination = self.panes[self.active].tab().path.clone();
+        let task = cx.background_executor().spawn(async move { work() });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.quitting {
+                    return;
+                }
+                match this.file_clipboard.complete(result) {
+                    Completion::Notice(text) => this.status = Some(text),
+                    Completion::Transfer(paste, path, id) => {
+                        this.apply_paste(
+                            paste,
+                            path,
+                            Some(operations::volume::Expected::Listed(id)),
+                            cx,
+                        );
+                    }
+                    Completion::Ignored => {}
+                }
+                this.process_clipboard(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_paste(
+        &mut self,
+        paste: crate::file_clipboard::Paste,
+        destination: PathBuf,
+        expected: Option<operations::volume::Expected>,
+        cx: &mut Context<Self>,
+    ) {
         let mut sources = paste.paths;
         if self.cut_in_progress == Some(paste.generation)
             || self
@@ -78,7 +150,7 @@ impl Rove {
             OperationKind::PasteCopy
         };
         self.operation_queue.push_back(QueuedOperation {
-            expected: self.expected_destination(kind, &destination, cx),
+            expected,
             request: OperationRequest {
                 kind,
                 archive: None,

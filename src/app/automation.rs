@@ -200,18 +200,18 @@ pub(super) fn init(cx: &mut App) {
     let any = Some("RoveSaved");
     cx.bind_keys([
         KeyBinding::new("escape", Cancel, list),
-        KeyBinding::new("cmd-w", Cancel, any),
+        KeyBinding::new("secondary-w", Cancel, any),
         KeyBinding::new("enter", Accept, list),
         KeyBinding::new("up", Prev, list),
         KeyBinding::new("down", Next, list),
-        KeyBinding::new("ctrl-shift-r", Record, list),
-        KeyBinding::new("ctrl-shift-p", Play, list),
-        KeyBinding::new("cmd-n", New, list),
-        KeyBinding::new("cmd-e", Edit, list),
-        KeyBinding::new("cmd-backspace", Remove, list),
+        KeyBinding::new(crate::keymap::RECORD, Record, list),
+        KeyBinding::new(crate::keymap::PLAY, Play, list),
+        KeyBinding::new("secondary-n", New, list),
+        KeyBinding::new("secondary-e", Edit, list),
+        KeyBinding::new(crate::keymap::REMOVE, Remove, list),
         KeyBinding::new("tab", Field, any),
         KeyBinding::new("shift-tab", Field, any),
-        KeyBinding::new("cmd-s", Save, Some("RoveSaved && RoveTextInput")),
+        KeyBinding::new("secondary-s", Save, Some("RoveSaved && RoveTextInput")),
     ]);
 }
 

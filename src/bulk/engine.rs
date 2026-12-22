@@ -64,13 +64,6 @@ impl Node {
     fn identity(self) -> (u64, u64) {
         (self.device, self.inode)
     }
-    fn from(stat: libc::stat) -> Self {
-        Self {
-            device: stat.st_dev as u64,
-            inode: stat.st_ino,
-            birth: fs::birth_time(&stat),
-        }
-    }
 }
 
 pub(super) struct Row {
@@ -233,7 +226,14 @@ fn directory(path: &Path) -> io::Result<File> {
 
 fn lookup(dir: &File, name: &str) -> io::Result<Option<Node>> {
     let name = CString::new(name)?;
-    Ok(fs::lookup_at(dir, &name)?.map(Node::from))
+    let Some(stat) = fs::lookup_at(dir, &name)? else {
+        return Ok(None);
+    };
+    Ok(Some(Node {
+        device: fs::device_number(stat.st_dev),
+        inode: stat.st_ino,
+        birth: fs::birth_time(dir, &name, &stat)?,
+    }))
 }
 fn dir_id(dir: &File) -> io::Result<Node> {
     lookup(dir, ".")?.ok_or_else(|| io::Error::other(crate::tr::bulk::FOLDER_UNAVAILABLE.get()))

@@ -71,7 +71,7 @@ pub(super) struct LocalStamp {
 impl LocalStamp {
     pub fn from_stat(stat: &libc::stat) -> Self {
         Self {
-            dev: stat.st_dev as u64,
+            dev: crate::platform::fs::device_number(stat.st_dev),
             ino: stat.st_ino,
             size: stat.st_size as u64,
             mtime: (stat.st_mtime, stat.st_mtime_nsec),

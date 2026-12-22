@@ -104,7 +104,7 @@ impl Rove {
                             ACCENT,
                         )
                         .child(tr::panels::RETURN_TO_FILES.get())
-                        .child(crate::kit::key("⌘⇧T"))
+                        .child(crate::kit::key(hotkey!(shift, "T")))
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
                     )
             })
@@ -199,12 +199,13 @@ impl Rove {
                             } else {
                                 tr::common::COMMANDS.get()
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(DIRECTORY))
-                                    .child(if local { "⌘P" } else { "⌘K" }),
-                            )
+                            .child(div().text_size(px(11.)).text_color(rgb(DIRECTORY)).child(
+                                if local {
+                                    hotkey!(primary, "P")
+                                } else {
+                                    hotkey!(primary, "K")
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 if local {
                                     this.execute(Command::Jump, w, cx)
@@ -266,7 +267,12 @@ impl Rove {
                             DIRECTORY,
                         )
                         .when(wide, |s| {
-                            s.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("⌘K"))
+                            s.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(hotkey!(primary, "K")),
+                            )
                         })
                         .on_click(cx.listener(|this, _, w, cx| this.show_commands(w, cx))),
                     )
@@ -349,8 +355,10 @@ impl Rove {
                         if branch.is_some() { branch_bg } else { PANEL },
                     ))
                     .tooltip(move |_, cx| {
-                        cx.new(|_| crate::kit::Tip(format!("{path}   ⌃O").into()))
-                            .into()
+                        cx.new(|_| {
+                            crate::kit::Tip(format!("{path}   {}", hotkey!(control, "O")).into())
+                        })
+                        .into()
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -412,7 +420,13 @@ impl Rove {
                         rgb(if self.shell_running { MARKED } else { ACCENT }).into(),
                     )),
             )
-            .child(div().flex_1().min_w_0().child(self.shell_input.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .key_context("RoveShell")
+                    .child(self.shell_input.clone()),
+            )
             .child(
                 div()
                     .id("focus-shell")
@@ -423,8 +437,8 @@ impl Rove {
                     .text_color(rgb(MUTED))
                     .text_size(px(11.))
                     .hover(|s| s.text_color(rgb(TEXT)))
-                    .child(crate::platform::process::SHELL_NAME)
-                    .when(!focused, |el| el.child("  ⌃O"))
+                    .child(crate::platform::process::shell_name())
+                    .when(!focused, |el| el.child(hotkey!("  ⌃", "  Ctrl+", "O")))
                     .on_click(cx.listener(|this, _, w, cx| this.focus_shell(w, cx))),
             )
             .child(separator())
@@ -440,7 +454,7 @@ impl Rove {
                         cx.new(|_| Hint(tr::panels::RUN_IN_TERMINAL_HINT.get()))
                             .into()
                     })
-                    .child("⌥↵")
+                    .child(hotkey!(option, "↵"))
                     .on_click(cx.listener(|this, _, w, cx| this.run_in_terminal(w, cx))),
             )
             .child(

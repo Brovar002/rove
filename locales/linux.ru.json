@@ -1,0 +1,22 @@
+{
+  "agents": {
+    "local_check_notice": "Изолированные проверки пока недоступны в Linux"
+  },
+  "clipboard": {
+    "unavailable": "Буфер обмена недоступен. Установи wl-clipboard для Wayland или xclip для X11."
+  },
+  "panels": {
+    "awaiting_folder_access": "Жду открытия папки.",
+    "folder_access_hint": "Проверь права на каталог и доступность тома.",
+    "show_in_finder": "Показать в файловом менеджере"
+  },
+  "tasks": {
+    "check_isolation_unavailable": "Изолированные проверки пока недоступны в Linux"
+  },
+  "viewer": {
+    "access_denied": "Нет доступа. Проверь права на файл и папку."
+  },
+  "workflow": {
+    "new_session_hint": "Новая сессия · Ctrl+Shift+N"
+  }
+}

@@ -28,15 +28,15 @@ actions!(
 pub(super) fn init(cx: &mut App) {
     let sites = Some("RoveSites");
     cx.bind_keys([
-        KeyBinding::new("cmd-s", SaveSite, sites),
-        KeyBinding::new("cmd-n", NewSite, sites),
+        KeyBinding::new("secondary-s", SaveSite, sites),
+        KeyBinding::new("secondary-n", NewSite, sites),
         KeyBinding::new("down", NextSite, sites),
         KeyBinding::new("up", PreviousSite, sites),
         KeyBinding::new("tab", NextField, sites),
         KeyBinding::new("shift-tab", PreviousField, sites),
-        KeyBinding::new("cmd-1", KeyLogin, sites),
-        KeyBinding::new("cmd-2", PasswordLogin, sites),
-        KeyBinding::new("cmd-backspace", RemoveSite, sites),
+        KeyBinding::new("secondary-1", KeyLogin, sites),
+        KeyBinding::new("secondary-2", PasswordLogin, sites),
+        KeyBinding::new(crate::keymap::REMOVE, RemoveSite, sites),
     ]);
 }
 

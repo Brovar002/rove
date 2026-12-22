@@ -1,0 +1,22 @@
+{
+  "agents": {
+    "local_check_notice": "Isolated checks are unavailable on Linux"
+  },
+  "clipboard": {
+    "unavailable": "Clipboard unavailable. Install wl-clipboard on Wayland or xclip on X11."
+  },
+  "panels": {
+    "awaiting_folder_access": "Waiting for the folder to open.",
+    "folder_access_hint": "Check the directory permissions and mount status.",
+    "show_in_finder": "Show in file manager"
+  },
+  "tasks": {
+    "check_isolation_unavailable": "Isolated checks are unavailable on Linux"
+  },
+  "viewer": {
+    "access_denied": "Access denied. Check the file and folder permissions."
+  },
+  "workflow": {
+    "new_session_hint": "New session · Ctrl+Shift+N"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "clipboard": {
+    "unavailable": "Буфер обмена macOS недоступен"
+  },
+  "operations": {
+    "copy_init_failed": "Не удалось создать состояние копирования"
+  },
+  "panels": {
+    "awaiting_folder_access": "Жду ответа macOS. Проверь запрос доступа к папке.",
+    "folder_access_hint": "Проверь права доступа к папке и настройки конфиденциальности macOS.",
+    "show_in_finder": "Показать в Finder"
+  },
+  "tasks": {
+    "invalid_check_path": "Неверный путь проверки"
+  },
+  "viewer": {
+    "access_denied": "Нет доступа к файлу. Проверь разрешения файла и доступ Rove к этой папке в настройках macOS."
+  },
+  "watcher": {
+    "path_setup_failed": "Не удалось подготовить путь FSEvents",
+    "queue_creation_failed": "Не удалось создать очередь FSEvents",
+    "service_unavailable": "Служба FSEvents недоступна",
+    "stream_creation_failed": "Не удалось создать поток FSEvents"
+  }
+}

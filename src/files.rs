@@ -21,7 +21,7 @@ pub enum FileKind {
 pub struct FileEntry {
     pub path: PathBuf,
     pub identity: Option<(u64, u64)>,
-    // macOS st_mode includes a nonzero file type even for permissions 000.
+    // Unix st_mode includes a nonzero file type even for permissions 000.
     pub mode: Option<NonZeroU16>,
     pub name: String,
     pub is_dir: bool,

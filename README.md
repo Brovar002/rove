@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Rove</h1>
 <p align="center">
-  <strong>A keyboard-driven, two-pane file manager for macOS</strong><br>
+  <strong>A keyboard-driven, two-pane file manager for macOS and Linux</strong><br>
   Rust · GPUI · English and Russian · 0.1.1-alpha
 </p>
 <p align="center">
@@ -22,13 +22,17 @@ Rove borrows the two-pane layout and function keys of Far Manager. Keep your pro
 
 ## Try Rove
 
-### From a disk image
+### Linux preview
+
+Rove runs on Wayland and X11. See the [Linux guide](docs/linux.md) for runtime packages, Linux shortcuts, installation and current limits. With the build dependencies in place, run `cargo run --release --locked` or install for the current user with `./scripts/build-linux.sh --install`. Linux builds are separate from the signed macOS release.
+
+### macOS disk image
 
 Download **Rove-0.1.1-alpha-macos-arm64.dmg** from [GitHub Releases](https://github.com/Brovar002/rove/releases). Open **Rove Installer** and drag **Rove** to **Applications**. To upgrade, quit Rove first and replace the old app. macOS may ask you to confirm the first launch.
 
 Starting with 0.1.1-alpha, the [release workflow](docs/signing.md) requires Developer ID signatures and Apple notarization before publishing. The original 0.1.0-alpha download and local previews use ad hoc signatures.
 
-### From source
+### Build on macOS
 
 Use a Mac with a recent stable Rust toolchain, Cargo, Python 3.9 or later and the macOS developer tools. The first build downloads missing dependencies from the locked dependency graph.
 
@@ -40,6 +44,8 @@ open dist/Rove.app
 To start with specific folders during development, run `cargo run --release --locked -- "$HOME" "$HOME/Downloads"`. If a pane stays on **Reading folder**, check for a macOS permission prompt or use `⌘L` to choose another folder.
 
 ## Start with the keyboard
+
+The table uses macOS shortcuts. On Linux, use **Ctrl** for Command and **Alt** for Option. See [Linux keyboard shortcuts](docs/linux.md#keyboard) for terminal and macro bindings.
 
 | Keys | Action |
 | --- | --- |
@@ -70,7 +76,7 @@ Local file management needs no account. SFTP requires an already trusted OpenSSH
 
 Agents are optional and use installed, signed-in CLIs. **Running a task can share file contents and instructions with a provider and use your quota.** Check the selection and [what gets shared](docs/agents.md#data-and-permissions) before submitting.
 
-Rove stores its session and local task history under `~/Library/Application Support/Rove`. Task copies and logs can contain private data. Use `ROVE_STATE_DIR` and `ROVE_TASKS_DIR` to redirect these stores. Read about [undo and interrupted transfers](docs/guide.md#undo-and-recovery) before removing recovery folders.
+On Linux, see [XDG locations](docs/linux.md#data-and-limits). On macOS, Rove stores its session and local task history under `~/Library/Application Support/Rove`. Task copies and logs can contain private data. Use `ROVE_STATE_DIR` and `ROVE_TASKS_DIR` to redirect these stores. Read about [undo and interrupted transfers](docs/guide.md#undo-and-recovery) before removing recovery folders.
 
 ## Development
 
@@ -85,7 +91,7 @@ cargo clippy --locked --release --all-targets --no-deps -- -D warnings
 - [Rust lint](.github/workflows/rust-lint.yml) runs rustfmt and Clippy. You can also run it independently from the Actions tab.
 - [Packaging for macOS](docs/releasing.md) covers the app, disk image, checksums and tag-triggered GitHub Releases.
 - [Native services](docs/platform.md) maps application features to the platform code and explains the filesystem guarantees.
-- [Linux portability](docs/linux.md) tracks the remaining work. This preview runs on macOS only.
+- [Linux CI](.github/workflows/linux.yml) builds and tests the preview. [Linux packaging](docs/linux.md#build-and-install) covers local installs and portable archives.
 
 ## License
 

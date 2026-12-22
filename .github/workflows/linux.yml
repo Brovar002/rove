@@ -1,0 +1,72 @@
+name: Linux
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libarchive-dev libarchive-tools \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-xcb-dev libssl-dev libzstd-dev libvulkan-dev openssh-sftp-server \
+            zip unzip xz-utils bzip2 zsh git python3
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          cargo fetch --locked
+
+      - name: Check formatting, lint and run tests
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          export project_dir="$PWD"
+          . ./scripts/release-env.sh
+          cargo fmt --all -- --check
+          cargo clippy --locked --release --all-targets --no-deps -- -D warnings
+          cargo test --locked --release
+          cargo test --locked --release --bin rove -- --ignored --test-threads=1 \
+            private_pasteboard file_changes_rename_delete_root_replacement
+
+      - name: Package the Linux preview
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          ./scripts/build-linux.sh --archive
+          cd dist
+          sha256sum Rove-*-linux-*.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Save a manual preview
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Rove-linux-${{ runner.arch }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          path: |
+            dist/Rove-*-linux-*.tar.gz
+            dist/SHA256SUMS

@@ -22,8 +22,8 @@ actions!(rove_terminal, [Copy, Paste, ScrollUp, ScrollDown]);
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-c", Copy, Some("RoveTerminal")),
-        KeyBinding::new("cmd-v", Paste, Some("RoveTerminal")),
+        KeyBinding::new(crate::keymap::TERMINAL_COPY, Copy, Some("RoveTerminal")),
+        KeyBinding::new(crate::keymap::TERMINAL_PASTE, Paste, Some("RoveTerminal")),
         KeyBinding::new("shift-pageup", ScrollUp, Some("RoveTerminal")),
         KeyBinding::new("shift-pagedown", ScrollDown, Some("RoveTerminal")),
     ]);
@@ -39,7 +39,7 @@ pub enum TerminalLaunch {
 impl TerminalLaunch {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Shell => process::SHELL_NAME,
+            Self::Shell => process::shell_name(),
             Self::Codex => "Codex",
             Self::Claude => "Claude",
         }
@@ -204,26 +204,41 @@ impl TerminalView {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
-        let action =
-            if modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift {
-                match event.keystroke.key.as_str() {
-                    "w" => Some(TerminalEvent::CloseRequested),
-                    "t" => Some(TerminalEvent::NewRequested),
-                    _ => None,
-                }
-            } else if modifiers.control
-                && !modifiers.platform
-                && !modifiers.alt
-                && event.keystroke.key == "tab"
-            {
-                Some(TerminalEvent::CycleRequested(if modifiers.shift {
-                    -1
-                } else {
-                    1
-                }))
+        let action = if cfg!(target_os = "linux")
+            && modifiers.control
+            && modifiers.shift
+            && !modifiers.platform
+            && !modifiers.alt
+        {
+            match event.keystroke.key.as_str() {
+                "n" => Some(TerminalEvent::NewRequested),
+                "w" => Some(TerminalEvent::CloseRequested),
+                _ => None,
+            }
+        } else if cfg!(target_os = "macos")
+            && modifiers.platform
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+        {
+            match event.keystroke.key.as_str() {
+                "w" => Some(TerminalEvent::CloseRequested),
+                "t" => Some(TerminalEvent::NewRequested),
+                _ => None,
+            }
+        } else if modifiers.control
+            && !modifiers.platform
+            && !modifiers.alt
+            && event.keystroke.key == "tab"
+        {
+            Some(TerminalEvent::CycleRequested(if modifiers.shift {
+                -1
             } else {
-                None
-            };
+                1
+            }))
+        } else {
+            None
+        };
         if let Some(action) = action {
             window.prevent_default();
             cx.stop_propagation();

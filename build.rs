@@ -78,9 +78,35 @@ fn template(key: &str, message: &str) -> (String, std::collections::BTreeSet<Str
     (output, args)
 }
 
+// Only translate the built-in shortcut hints, never paths or user input.
+fn catalog(lang: &str, target: &str) -> Catalog {
+    let mut catalog = load(&format!("locales/{lang}.json"));
+    for (group, UniqueMap(native)) in load(&format!("locales/{target}.{lang}.json")) {
+        let messages = &mut catalog.get_mut(&group).expect("unknown platform group").0;
+        messages.extend(native);
+    }
+    if target == "linux" {
+        for UniqueMap(messages) in catalog.values_mut() {
+            for message in messages.values_mut() {
+                if message.contains(['⌘', '⌃', '⌥', '⇧']) {
+                    *message = message
+                        .replace("⇧⌘", "⌘⇧")
+                        .replace("⌘⌫", "Ctrl+Shift+⌫")
+                        .replace(['⌘', '⌃'], "Ctrl+")
+                        .replace('⌥', "Alt+")
+                        .replace("⇧ ", "Shift ")
+                        .replace('⇧', "Shift+");
+                }
+            }
+        }
+    }
+    catalog
+}
+
 fn main() {
-    let en = load("locales/en.json");
-    let ru = load("locales/ru.json");
+    let os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+    let en = catalog("en", &os);
+    let ru = catalog("ru", &os);
     check_keys("", &en, &ru);
     let mut code = String::new();
     for (group, UniqueMap(messages)) in en {

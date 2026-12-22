@@ -42,6 +42,7 @@ pub fn init(cx: &mut App) {
         "cmd-x",
         "cmd-c",
         "cmd-v",
+        #[cfg(target_os = "macos")]
         "ctrl-cmd-space",
         "left",
         "right",
@@ -84,7 +85,11 @@ pub fn init(cx: &mut App) {
             "cmd-w" | "cmd-s" | "f2" | "cmd-f" | "cmd-g" | "cmd-shift-g" => "RoveEditor",
             _ => "RoveEditor && !RoveTextInput",
         };
-        cx.bind_keys([KeyBinding::new(key, EditorKey(key), Some(context))]);
+        cx.bind_keys([KeyBinding::new(
+            &crate::keymap::binding(key),
+            EditorKey(key),
+            Some(context),
+        )]);
     }
 }
 
@@ -414,8 +419,14 @@ impl FileEditor {
             return;
         }
         let shift = key.contains("shift-");
-        let word = key.starts_with("alt-");
-        let cmd = key.starts_with("cmd-");
+        let primary_word = cfg!(target_os = "linux")
+            && key.starts_with("cmd-")
+            && matches!(
+                key.rsplit('-').next(),
+                Some("left" | "right" | "backspace" | "delete")
+            );
+        let word = primary_word || key.starts_with("alt-");
+        let cmd = key.starts_with("cmd-") && !primary_word;
         let selected = self.doc.sel.range();
         let line = self.doc.line(self.doc.row());
         self.follow = true;

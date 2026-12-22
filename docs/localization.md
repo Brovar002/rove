@@ -1,6 +1,8 @@
 # Translating Rove
 
-Rove starts in English and remembers the language selected in Settings. The two sources of UI text are [en.json](../locales/en.json) and [ru.json](../locales/ru.json). Each is an object of groups containing named messages.
+Rove starts in English and remembers the language selected in Settings. The shared catalogs are [en.json](../locales/en.json) and [ru.json](../locales/ru.json). Each is an object of groups containing named messages.
+
+The build merges platform messages from [macOS English](../locales/macos.en.json), [macOS Russian](../locales/macos.ru.json), [Linux English](../locales/linux.en.json) and [Linux Russian](../locales/linux.ru.json) into the matching shared catalog. A platform can replace a label or provide a message for its own services. Use the same keys in both languages and keep platform-specific messages out of the other backend. The Linux build converts shortcut glyphs in message templates to text before inserting user values.
 
 ## Edit a translation
 

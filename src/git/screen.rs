@@ -102,7 +102,11 @@ pub(crate) fn init(cx: &mut App) {
         } else {
             "RoveGit && !RoveTextInput"
         };
-        cx.bind_keys([KeyBinding::new(key, GitKey(key), Some(context))]);
+        cx.bind_keys([KeyBinding::new(
+            &crate::keymap::binding(key),
+            GitKey(key),
+            Some(context),
+        )]);
     }
 }
 

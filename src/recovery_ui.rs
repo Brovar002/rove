@@ -27,13 +27,13 @@ pub(crate) fn init(cx: &mut App) {
     let scope = Some("RoveRecovery");
     cx.bind_keys([
         KeyBinding::new("escape", Close, scope),
-        KeyBinding::new("cmd-w", Close, scope),
+        KeyBinding::new("secondary-w", Close, scope),
         KeyBinding::new("h", Hide, scope),
         KeyBinding::new("left", Previous, scope),
         KeyBinding::new("right", Next, scope),
-        KeyBinding::new("cmd-r", Rescan, scope),
+        KeyBinding::new("secondary-r", Rescan, scope),
         KeyBinding::new("enter", Reveal, scope),
-        KeyBinding::new("cmd-enter", Restore, scope),
+        KeyBinding::new("secondary-enter", Restore, scope),
     ]);
 }
 
@@ -592,7 +592,7 @@ impl Rove {
                         .child(
                             button("retry-recovery", Tone::Quiet)
                                 .child(common::REFRESH.get())
-                                .child(key("⌘R"))
+                                .child(key(hotkey!(primary, "R")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.scan_recovery(cx);
                                     cx.notify();
@@ -623,7 +623,7 @@ impl Rove {
                             v.child(
                                 button("restore-retained", Tone::Primary)
                                     .child(accept.get())
-                                    .child("⌘↵")
+                                    .child(hotkey!(primary, "↵"))
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.restore_retained(cx)),
                                     ),

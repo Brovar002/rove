@@ -141,7 +141,7 @@ impl Rove {
                             button("undo-operation", Tone::Active)
                                 .child(glyph(Icon::Undo, ACCENT))
                                 .child(tr::workflow::UNDO.get())
-                                .child(key("⌘Z"))
+                                .child(key(hotkey!(primary, "Z")))
                                 .on_click(
                                     cx.listener(|this, _, w, cx| this.undo_file_operation(w, cx)),
                                 ),

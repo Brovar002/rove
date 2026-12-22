@@ -1,6 +1,10 @@
 //! Public path policy. Independent overrides keep sessions and task copies
 //! isolated in tests and allow users to put them on separate volumes.
 use super::backend::paths;
+#[cfg(target_os = "macos")]
+use paths::data_root as state_root;
+#[cfg(target_os = "linux")]
+use paths::state_root;
 use std::path::PathBuf;
 
 pub(crate) use paths::{
@@ -25,7 +29,7 @@ pub(crate) fn home_directory() -> PathBuf {
 }
 
 pub(crate) fn state_directory() -> PathBuf {
-    override_directory("ROVE_STATE_DIR").unwrap_or_else(|| paths::data_root(&home_directory()))
+    override_directory("ROVE_STATE_DIR").unwrap_or_else(|| state_root(&home_directory()))
 }
 
 pub(crate) fn task_directory() -> PathBuf {

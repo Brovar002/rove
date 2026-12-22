@@ -57,8 +57,12 @@ pub(crate) fn copy_file(from: &File, to: &File, mode: CopyMode) -> io::Result<()
     }
 }
 
-pub(crate) fn birth_time(stat: &libc::stat) -> (i64, i64) {
-    (stat.st_birthtime, stat.st_birthtime_nsec)
+pub(crate) fn birth_time(
+    _parent: &File,
+    _name: &CStr,
+    stat: &libc::stat,
+) -> io::Result<(i64, i64)> {
+    Ok((stat.st_birthtime, stat.st_birthtime_nsec))
 }
 
 pub(crate) fn case_sensitive(directory: &File) -> bool {

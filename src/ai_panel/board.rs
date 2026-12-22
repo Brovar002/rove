@@ -278,7 +278,7 @@ impl AiPanel {
             .tab_index(0)
             .child(kit::glyph(Icon::Plus, ACCENT))
             .child(tr::common::NEW_ACTION.get())
-            .child(kit::key("⌘N"))
+            .child(kit::key(hotkey!(primary, "N")))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(AiPanelEvent::NewTask)));
         let paused = self.state.paused;
         let pause = kit::button("ai-pause", Tone::Quiet)
@@ -418,8 +418,8 @@ impl AiPanel {
                         div()
                             .flex()
                             .gap_1()
-                            .child(kit::key("⌘["))
-                            .child(kit::key("⌘]")),
+                            .child(kit::key(hotkey!(primary, "[")))
+                            .child(kit::key(hotkey!(primary, "]"))),
                     ),
             )
             .child(
@@ -660,7 +660,7 @@ impl AiPanel {
                                 div()
                                     .id("ai-focus-prompt")
                                     .cursor_pointer()
-                                    .child(kit::key("⌘L"))
+                                    .child(kit::key(hotkey!(primary, "L")))
                                     .on_click(cx.listener(|p, _, w, cx| p.focus_prompt(w, cx))),
                             )
                         })
@@ -672,7 +672,7 @@ impl AiPanel {
                             .when(ready, |b| b.tab_index(0))
                             .child(kit::glyph(Icon::Play, if ready { 0x14212a } else { MUTED }))
                             .child(caption)
-                            .child("⌘↵")
+                            .child(hotkey!(primary, "↵"))
                             .on_click(cx.listener(
                                 move |panel, _, _, cx| {
                                     if ready && panel.state.task_id == send_id {

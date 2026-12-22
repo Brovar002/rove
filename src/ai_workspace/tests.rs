@@ -425,13 +425,19 @@ fn symlink_permissions_are_preserved_without_touching_the_target() {
     let fixture = Fixture::new();
     fixture.write("target-file", "unchanged");
     let root = Dir::open_absolute(&fixture.source).unwrap();
-    platform_fs::symlink_at(&root.0, c"link", c"target-file", 0o700).unwrap();
+    // Linux symlinks always report 0777, regardless of the target mode.
+    let link_mode = if cfg!(target_os = "linux") {
+        0o777
+    } else {
+        0o700
+    };
+    platform_fs::symlink_at(&root.0, c"link", c"target-file", link_mode as libc::mode_t).unwrap();
     assert_eq!(
         fs::symlink_metadata(fixture.source.join("link"))
             .unwrap()
             .mode()
             & 0o777,
-        0o700,
+        link_mode,
     );
     let workspace = fixture.prepare();
     assert_eq!(
@@ -439,7 +445,7 @@ fn symlink_permissions_are_preserved_without_touching_the_target() {
             .unwrap()
             .mode()
             & 0o777,
-        0o700
+        link_mode
     );
     assert_eq!(
         fs::read_to_string(fixture.source.join("target-file")).unwrap(),
