@@ -1,6 +1,7 @@
 //! Two-pane directory comparison with an explicit one-way update preview.
 //! names and a filtered index, so changing a filter never rereads the tree.
 mod engine;
+mod remote;
 mod sync;
 mod sync_view;
 
@@ -8,6 +9,7 @@ use crate::files::human_size;
 use crate::theme::rgb;
 use engine::{Batch, Node, Progress, Row, Status};
 use gpui::{prelude::*, *};
+pub(crate) use remote::RemoteSide;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{
@@ -79,6 +81,11 @@ pub fn init(cx: &mut App) {
 pub enum CompareEvent {
     Close,
     Synced,
+    QueueRemote {
+        plan: Arc<crate::sftp::sync::Plan>,
+        selected: Vec<bool>,
+        authority: String,
+    },
     Reveal(Option<PathBuf>, Option<PathBuf>),
     Preview(PathBuf),
 }
@@ -157,6 +164,7 @@ pub struct FolderCompare {
     diff: Option<Diff>,
     generation: u64,
     sync: Option<sync_view::SyncView>,
+    remote: Option<Box<remote::RemoteView>>,
     pending_sync: Option<usize>,
     preparing: Option<usize>,
     notice: Option<(String, bool)>,
@@ -177,9 +185,15 @@ impl Drop for FolderCompare {
 
 impl FolderCompare {
     pub fn new(left: PathBuf, right: PathBuf, show_hidden: bool, cx: &mut Context<Self>) -> Self {
-        let mut view = Self {
+        let mut view = Self::empty([left, right], show_hidden, cx);
+        view.refresh(cx);
+        view
+    }
+
+    fn empty(roots: [PathBuf; 2], show_hidden: bool, cx: &mut Context<Self>) -> Self {
+        Self {
             focus_handle: cx.focus_handle(),
-            roots: [left, right],
+            roots,
             hidden: show_hidden,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Progress::default(),
@@ -195,12 +209,11 @@ impl FolderCompare {
             diff: None,
             generation: 0,
             sync: None,
+            remote: None,
             pending_sync: None,
             preparing: None,
             notice: None,
-        };
-        view.refresh(cx);
-        view
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -410,6 +423,10 @@ impl FolderCompare {
 
     fn key(&mut self, key: &CompareKey, window: &mut Window, cx: &mut Context<Self>) {
         let page = ((f32::from(window.viewport_size().height) - 200.) / ROW).max(1.) as isize;
+        if self.remote.is_some() {
+            self.remote_key(key.0, page, cx);
+            return;
+        }
         if self.sync.is_some() {
             self.sync_key(key.0, page, cx);
             return;
@@ -555,7 +572,7 @@ impl FolderCompare {
             }))
     }
 
-    fn paths(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn paths(&self, columns: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
         let panel = |side: usize| {
             let active = self.side == side;
             div()
@@ -578,11 +595,12 @@ impl FolderCompare {
                         .child(if side == 0 { "L" } else { "R" }),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(self.roots[side].display().to_string()),
+                    crate::workflow_ui::paths::label(
+                        ("compare-path", side),
+                        crate::workflow_ui::clean(&self.roots[side]),
+                        columns,
+                    )
+                    .flex_1(),
                 )
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.side = side;
@@ -936,10 +954,16 @@ impl FolderCompare {
 
 impl Render for FolderCompare {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.sync.is_some() {
-            return self.render_sync(cx);
-        }
         let width = f32::from(window.viewport_size().width);
+        // Allow for the direction controls and gutters before dividing the
+        // width between two 12px monospace path labels.
+        let columns = ((width - 264.) / (2. * 8.)).max(12.) as usize;
+        if self.remote.is_some() {
+            return self.render_remote(columns, cx);
+        }
+        if self.sync.is_some() {
+            return self.render_sync(columns, cx);
+        }
         div()
             .id("folder-compare")
             .size_full()
@@ -979,7 +1003,7 @@ impl Render for FolderCompare {
                     .bg(rgb(PANEL))
                     .border_1()
                     .border_color(rgb(LINE))
-                    .child(self.paths(cx))
+                    .child(self.paths(columns, cx))
                     .child(
                         div()
                             .flex_1()

@@ -92,7 +92,11 @@ impl SyncView {
 
 // A second Tab can arrive while a large reverse plan is still being built.
 // Always toggle the requested direction, even before the next paint.
-fn requested_source(key: &str, current: usize, preparing: Option<usize>) -> Option<usize> {
+pub(super) fn requested_source(
+    key: &str,
+    current: usize,
+    preparing: Option<usize>,
+) -> Option<usize> {
     match key {
         "left" => Some(1),
         "right" => Some(0),
@@ -360,7 +364,7 @@ impl FolderCompare {
             }))
     }
 
-    pub(super) fn render_sync(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_sync(&self, columns: usize, cx: &mut Context<Self>) -> AnyElement {
         let sync = self.sync.as_ref().unwrap();
         let applying = sync.progress.is_some();
         let busy = applying || self.preparing.is_some();
@@ -416,7 +420,11 @@ impl FolderCompare {
                             crate::tr::common::TO.get()
                         }),
                 )
-                .child(div().truncate().child(self.roots[n].display().to_string()))
+                .child(crate::workflow_ui::paths::label(
+                    ("sync-root", n),
+                    crate::workflow_ui::clean(&self.roots[n]),
+                    columns,
+                ))
         };
         let direction = |n: usize| {
             button(

@@ -12,9 +12,9 @@ Usage: scripts/build-linux.sh (--install | --archive) [options]
   --output-dir DIR  Choose a destination for --archive
   -h, --help        Show this help
 
-Archives require GNU tar. Without --notices the Linux notice generator needs
-Python 3 and a populated Cargo cache. Provide --binary together with --notices
-to package a previously verified build without invoking Cargo.
+Archives require GNU tar and GNU readelf (binutils). Build for glibc 2.36 or
+earlier. Generating notices requires Python 3 and a populated Cargo cache.
+Provide --binary and --notices to package a verified build without Cargo.
 HELP
 }
 
@@ -84,6 +84,19 @@ LC_ALL=C grep -aFq -- "$version" "$binary" || die 'The binary does not match the
 # Stage only in a unique private directory. Never remove the install prefix.
 if [ "$mode" = --archive ]; then
     output=${output:-"$project_dir/dist"}
+    # Even weak imports can add a loader requirement. Inspect the packaged
+    # ELF itself, including when a cross-built executable was supplied.
+    baseline=2.36
+    versions=$(LC_ALL=C readelf --wide --version-info -- "$binary") ||
+        die 'Cannot inspect the Linux executable. Install binutils.'
+    required=$(printf '%s\n' "$versions" |
+        sed -n 's/.*Name: GLIBC_\([0-9][0-9.]*\)[[:space:]].*/\1/p' |
+        LC_ALL=C sort -V | tail -n 1)
+    [ -n "$required" ] || die 'Missing glibc version requirements in the Linux executable.'
+    highest=$(printf '%s\n' "$baseline" "$required" | LC_ALL=C sort -V | tail -n 1)
+    [ "$highest" = "$baseline" ] ||
+        die "This binary requires glibc $required. Build preview archives on Debian 12 (glibc $baseline) or use --install for this computer."
+    printf 'Highest glibc version required by %s: %s\n' "$arch" "$required"
     mkdir -p -- "$output"
     stem="Rove-$version-linux-$arch"
     archive="$output/$stem.tar.gz"

@@ -3,7 +3,8 @@ use crate::archive::Format;
 use crate::everyday::QueuedOperation;
 use crate::operations::{ConflictChoice, OperationJob, OperationKind, OperationRequest, SourceIds};
 use crate::session::{PaneState, SavedSort, SessionState, TabState, WindowState};
-use crate::terminal::{TerminalEvent, TerminalLaunch, TerminalView};
+use crate::terminal::{TerminalEvent, TerminalLaunch, TerminalTarget, TerminalView};
+use crate::transfers::Work;
 use crate::viewer::{FileViewer, ViewerEvent};
 use gpui::{AppContext as _, Context, Entity, Subscription, Timer, Window, WindowBounds};
 use std::path::{Path, PathBuf};
@@ -89,7 +90,7 @@ fn resolve_destination(input: &str, initial: Option<&Path>, base: &Path, home: &
 
 pub(crate) struct TerminalTab {
     pub view: Entity<TerminalView>,
-    pub directory: PathBuf,
+    pub target: TerminalTarget,
     pub label: String,
     pub _subscription: Subscription,
 }
@@ -97,6 +98,7 @@ pub(crate) struct TerminalTab {
 impl Rove {
     pub fn overlay_open(&self) -> bool {
         self.quitting
+            || self.transfers.open()
             || self.file_menu.is_some()
             || self.automation.dialog.is_some()
             || self.recovery.is_open()
@@ -168,7 +170,7 @@ impl Rove {
         if archive.is_some() && kind != OperationKind::Copy {
             return;
         }
-        let source_ids = if matches!(kind, OperationKind::Move | OperationKind::Trash) {
+        let source_ids = if archive.is_none() && !matches!(kind, OperationKind::CreateDirectory) {
             match selected_ids(self.panes[self.active].tab(), &sources) {
                 Ok(ids) => Some(ids),
                 Err(message) => {
@@ -325,7 +327,7 @@ impl Rove {
                 &self.home,
             )
         };
-        self.operation_queue.push_back(QueuedOperation {
+        let pending = QueuedOperation {
             expected: self.expected_destination(draft.kind, &destination, cx),
             request: OperationRequest {
                 kind: draft.kind,
@@ -335,10 +337,19 @@ impl Rove {
                 destination,
             },
             cut: None,
-        });
+        };
         self.operation_draft = None;
         self.operation_error = None;
         self.focus.focus(window);
+        self.enqueue(Work::Local(pending), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn enqueue(&mut self, work: Work, cx: &mut Context<Self>) {
+        if self.operation_job.is_none() && self.operation_queue.is_empty() {
+            self.operation_errors.clear();
+        }
+        self.operation_queue.push_back(self.transfers.add(work));
         self.start_next_operation(cx);
         cx.notify();
     }
@@ -350,15 +361,18 @@ impl Rove {
         if self.operation_job.is_some() {
             return;
         }
-        let Some(QueuedOperation {
-            request,
-            cut,
-            expected,
-        }) = self.operation_queue.pop_front()
-        else {
+        let Some(pending) = self.operation_queue.pop_front() else {
             return;
         };
-        match OperationJob::start(request, expected) {
+        let cut = pending.cut();
+        let job = match self.transfers.begin(pending) {
+            Work::Local(QueuedOperation {
+                request, expected, ..
+            }) => OperationJob::start(request, expected),
+            Work::Transfer(client, copy) => OperationJob::transfer(client, copy),
+            Work::Sync { plan, selected, .. } => OperationJob::synchronize(plan, selected),
+        };
+        match job {
             Ok(job) => {
                 self.cut_in_progress = cut;
                 let job = Arc::new(job);
@@ -373,8 +387,27 @@ impl Rove {
                         let finished = snapshot.finished;
                         if entity
                             .update(cx, |this, cx| {
-                                let changed = this.operation_snapshot.as_ref() != Some(&snapshot);
+                                let tick = this
+                                    .transfers
+                                    .active
+                                    .as_mut()
+                                    .is_some_and(|active| active.update_clock(&snapshot));
+                                let changed =
+                                    tick || this.operation_snapshot.as_ref() != Some(&snapshot);
                                 if finished {
+                                    let done_id = this.transfers.active_id();
+                                    this.transfers.finish(&snapshot);
+                                    if let Some(id) = done_id
+                                        && !snapshot.can_undo
+                                        && snapshot.errors.is_empty()
+                                        && snapshot.skipped_items == 0
+                                        && !snapshot.cancelled
+                                        && snapshot.detail.is_none()
+                                        && this.operation_errors.is_empty()
+                                        && this.operation_queue.is_empty()
+                                    {
+                                        this.hide_finished_activity(id, cx);
+                                    }
                                     this.undo.push(job.take_undo());
                                     if let Some(generation) = this.cut_in_progress.take()
                                         && snapshot.moved_items > 0
@@ -393,12 +426,15 @@ impl Rove {
                                     {
                                         this.scan_recovery(cx);
                                     }
-                                    this.reload(0, cx);
-                                    this.reload(1, cx);
                                 }
                                 this.operation_snapshot = Some(snapshot);
                                 if finished {
                                     this.start_next_operation(cx);
+                                    if !this.quitting {
+                                        // Establish the next owner before polling a shared SFTP wire.
+                                        this.reload(0, cx);
+                                        this.reload(1, cx);
+                                    }
                                 }
                                 if changed || finished {
                                     cx.notify();
@@ -417,12 +453,42 @@ impl Rove {
                 .detach();
             }
             Err(error) => {
-                self.operation_error = Some(error.to_string());
+                let mut failed = crate::operations::OperationSnapshot::start_error();
+                failed
+                    .errors
+                    .push(crate::tr::workflow::start_failed(&error));
+                self.transfers.finish(&failed);
+                self.operation_snapshot = Some(failed);
                 self.status = Some(crate::tr::workflow::start_failed(&error));
-                self.start_next_operation(cx);
+                cx.spawn(async move |entity, cx| {
+                    let _ = entity.update(cx, |this, cx| this.start_next_operation(cx));
+                })
+                .detach();
             }
         }
         cx.notify();
+    }
+
+    // A routine success stays in F12. Never dismiss a later job, a recovery
+    // path, an error or the undo button on someone else's behalf.
+    fn hide_finished_activity(&self, id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |entity, cx| {
+            Timer::after(Duration::from_secs(6)).await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.operation_job.is_none()
+                    && !this.undo.busy()
+                    && this.operation_errors.is_empty()
+                    && this.transfers.recent.front().is_some_and(|job| {
+                        job.summary.id == id
+                            && this.operation_snapshot.as_ref() == Some(&job.snapshot)
+                    })
+                {
+                    this.operation_snapshot = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn resolve_conflict(
@@ -513,25 +579,64 @@ impl Rove {
         cx.notify();
     }
 
+    fn terminal_target(&self) -> Result<TerminalTarget, String> {
+        let tab = self.panes[self.active].tab();
+        match &tab.remote {
+            Some(remote) => Ok(TerminalTarget {
+                directory: remote.directory.clone(),
+                ssh: Some(remote.ssh_host()?),
+            }),
+            None => Ok(TerminalTarget {
+                directory: tab.path.clone(),
+                ssh: None,
+            }),
+        }
+    }
+
+    pub(crate) fn hide_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_visible = false;
+        self.terminal_expanded = false;
+        self.terminal_resize = None;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay_open() {
             return;
         }
-        if self.terminal_visible {
-            self.terminal_visible = false;
-            self.terminal_expanded = false;
-            self.terminal_resize = None;
-            self.focus.focus(window);
-        } else if let Some(tab) = self.terminals.get(self.active_terminal) {
-            self.ai_visible = false;
-            self.terminal_visible = true;
-            self.shell_visible = false;
-            self.terminal_scroll.scroll_to_item(self.active_terminal);
-            tab.view.read(cx).focus_handle.focus(window);
-        } else {
-            self.open_terminal(TerminalLaunch::Shell, window, cx);
+        let target = match self.terminal_target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let current = self.terminals.get(self.active_terminal);
+        if self.terminal_visible
+            && (self.terminal_expanded
+                || self.terminal_has_focus(window, cx)
+                || current.is_some_and(|tab| tab.target.matches(&target)))
+        {
+            self.hide_terminal(window, cx);
+            return;
         }
-        cx.notify();
+        let matches = |tab: &TerminalTab| {
+            tab.target.matches(&target)
+                && (target.ssh.is_none() || tab.view.read(cx).exit.is_none())
+        };
+        if let Some(index) = current
+            .filter(|tab| matches(tab))
+            .map(|_| self.active_terminal)
+            .or_else(|| self.terminals.iter().rposition(matches))
+        {
+            self.ai_visible = false;
+            self.shell_visible = false;
+            self.select_terminal(index, window, cx);
+        } else {
+            self.start_terminal(target, TerminalLaunch::Shell, None, window, cx);
+        }
     }
 
     pub fn open_terminal(
@@ -540,32 +645,80 @@ impl Rove {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.panes[self.active].tab().remote.is_some() {
-            self.status = Some(
-                crate::tr::workflow::TERMINAL_REQUIRES_LOCAL_FOLDER
-                    .get()
-                    .into(),
-            );
-            cx.notify();
+        match self.terminal_target() {
+            Ok(target) => self.start_terminal(target, launch, None, window, cx),
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn reconnect_terminal(
+        &mut self,
+        id: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_open() || self.commands_open {
             return;
         }
+        let Some(tab) = self.terminals.get(self.active_terminal) else {
+            return;
+        };
+        if tab.view.entity_id() == id
+            && tab.target.ssh.is_some()
+            && tab.view.read(cx).exit.is_some()
+        {
+            self.start_terminal(
+                tab.target.clone(),
+                TerminalLaunch::Shell,
+                Some(self.active_terminal),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn start_terminal(
+        &mut self,
+        target: TerminalTarget,
+        launch: TerminalLaunch,
+        replace: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ai_visible = false;
         self.commands_open = false;
-        let directory = self.panes[self.active].tab().path.clone();
-        let label = launch.label().to_owned();
-        match TerminalView::open(directory.clone(), launch, cx) {
+        let label = target
+            .ssh
+            .as_ref()
+            .map_or_else(|| launch.label().to_owned(), |host| host.authority.clone());
+        match TerminalView::open(&target, launch, cx) {
             Ok(view) => {
                 let subscription =
                     cx.subscribe_in(&view, window, |this, emitter, event, window, cx| {
                         match event {
                             TerminalEvent::Error(error) => this.status = Some(error.clone()),
-                            TerminalEvent::Exited(code) if !this.terminal_visible => {
-                                this.status = Some(crate::tr::workflow::session_exit_code(
-                                    &(code.map_or(
-                                        crate::tr::workflow::SIGNAL.get().into(),
-                                        |code| code.to_string(),
-                                    )),
-                                ))
+                            TerminalEvent::Exited(exit) if !this.terminal_visible => {
+                                let host = this
+                                    .terminals
+                                    .iter()
+                                    .find(|tab| tab.view.entity_id() == emitter.entity_id())
+                                    .and_then(|tab| tab.target.ssh.as_ref());
+                                this.status = Some(match host {
+                                    Some(host) => crate::tr::ssh::Exit {
+                                        host: &host.authority,
+                                        status: &exit.ssh_status(),
+                                    }
+                                    .render(),
+                                    None => crate::tr::workflow::session_exit_code(
+                                        &(exit.code().map_or(
+                                            crate::tr::workflow::SIGNAL.get().into(),
+                                            |code| code.to_string(),
+                                        )),
+                                    ),
+                                });
                             }
                             TerminalEvent::Exited(_) => {}
                             TerminalEvent::TitleChanged(title) => {
@@ -605,13 +758,19 @@ impl Rove {
                         cx.notify();
                     });
                 view.read(cx).focus_handle.focus(window);
-                self.terminals.push(TerminalTab {
+                let tab = TerminalTab {
                     view,
-                    directory,
+                    target,
                     label,
                     _subscription: subscription,
-                });
-                self.active_terminal = self.terminals.len() - 1;
+                };
+                self.active_terminal = if let Some(index) = replace {
+                    self.terminals[index] = tab;
+                    index
+                } else {
+                    self.terminals.push(tab);
+                    self.terminals.len() - 1
+                };
                 self.terminal_scroll.scroll_to_item(self.active_terminal);
                 self.terminal_visible = true;
                 self.shell_visible = false;

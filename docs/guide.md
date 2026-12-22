@@ -88,7 +88,21 @@ Operations run in a background queue with progress and cancellation. Rove checks
 
 If names collide, compare the two versions side by side. Regular files show size and modification time. The **Newer** indicator uses modification time. During extraction Rove hides the timestamp of the temporary copy. Use `←`, `→` or `Tab` to choose **Keep both** (the default), **Replace** or **Skip**. Press `Enter` to confirm or `Esc` to stop the operation. Replace is unavailable when both paths refer to the same object.
 
-**Replacing a folder replaces it as a whole.** Rove stages a copy before putting it in the destination. It preserves permissions, dates, extended attributes and symbolic links. Replaced items go to the macOS Trash through `NSFileManager`. When moving between volumes, Rove moves the source to the Trash after verifying it and publishing the copy.
+**Replacing a folder replaces it as a whole.** Rove stages a copy before putting it in the destination. It preserves permissions, dates, extended attributes and symbolic links. Replaced items go to the Trash. See [Linux notes](linux.md) for volume requirements. When moving between volumes, Rove moves the source to the Trash after verifying it and publishing the copy.
+
+### Background operations
+
+Press `F12` or click the clock to see the running job, waiting jobs and the last 32 results in this session. Local operations, SFTP transfers and SFTP sync plans share one queue. Press `Esc` to return to the files while work continues.
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓`, `Home` / `End` | Inspect a job, its paths and any error or backup location |
+| `Space` | Pause or resume the active job when available |
+| `⌥↑` / `⌥↓` | Move a waiting job earlier or later |
+| `Delete` or `⌫` | Request cancellation or remove a waiting job |
+| `Enter` | Retry an eligible copy or review an interrupted SFTP sync again |
+
+A pause takes effect at a safe stopping point. Some stages, including the final rename, must finish first. Creating a folder and packing an archive do not support pause. Rove offers a retry for eligible copies and archive creation jobs that stopped before publishing any items. For remote jobs, reopen the same local and server folders first. Clearing history leaves files and backups in place. The queue does not resume after a restart.
 
 ### Undo and recovery
 
@@ -152,7 +166,7 @@ Encrypted, split and ZIP64 archives are unsupported, as are links, special files
 
 ### Compare two trees
 
-Open a folder in each pane. Click the opposing arrows or press `⌘⇧D`. Rove compares relative paths, types and file contents. For symlinks it compares the stored targets. It ignores dates and permissions. Comparison is read-only.
+Open a local folder in each pane. For a server, see [Sync with an SFTP folder](#sync-with-an-sftp-folder). Click the opposing arrows or press `⌘⇧D`. Rove compares relative paths, types and file contents. For symlinks it compares the stored targets. It ignores dates and permissions. Comparison is read-only.
 
 | Key | Action |
 | --- | --- |
@@ -179,6 +193,17 @@ Items found only at the destination stay in place. Rove skips links and type con
 
 Previous versions of replaced files go into a hidden `.rove-sync-backup-*` folder under the destination, using their original relative paths. Press `⌘⇧.` to show hidden files and copy back the version you need. Rove attempts rollback on failure or cancellation. A concurrent change can prevent full rollback.
 
+### Sync with an SFTP folder
+
+1. Open a local folder in one pane and an SFTP folder in the other. Activate the **source** pane. Press `⌘⇧D` to compare or `⌘⇧Y` to go straight to the plan.
+2. In comparison, press `0` for all entries or `1` for differences. `F3` previews the local file when available. `⌥H` changes whether hidden entries are included. `Ctrl C` stops the scan. Press `Enter` to plan a sync.
+3. Check the direction. `Tab` reverses it. Missing files and folders start selected. **Replacements require an explicit mark.** Use `Space` to toggle a row or `⌘A` to select or clear all. Each direction keeps its own marks.
+4. Press `⌘Enter` to review the totals and destination. Press `Enter` to queue the selected changes, or `Esc` to revise the plan. Follow progress and find the backup path in [Background operations](#background-operations).
+
+Rove reads file contents over SFTP to compare SHA-256 digests. Large trees can take time and bandwidth. The scan covers up to 100,000 entries and 64 levels. It excludes `.git` and names starting with `.rove-`. Links and conflicting types are skipped. Files found only at the destination stay in place.
+
+Rove rechecks selected paths before writing. If something changed, compare again. Replaced files go into a hidden `.rove-sync-backup-*` directory under the destination. An interrupted SFTP rename can leave a file temporarily missing. If rollback cannot finish, reconnect and inspect the reported backup and destination before retrying.
+
 ## SFTP
 
 Open **SFTP connections** with the server icon or `⌘⇧S`. You can also paste an `sftp://` URL into the path field with `⌘L`. Connections use the active tab. Disconnecting returns to its local folder.
@@ -197,7 +222,7 @@ The profile list is stored locally in the session file and holds up to 64 entrie
 Rove uses `/usr/bin/ssh` and requires an already trusted server key. Verify a new host independently and configure it in OpenSSH first. A changed host key blocks the connection.
 
 - **SSH key** (`⌘1`). Use the configured identity or SSH agent, or enter an absolute identity file path or a path beginning with `~/`. For an encrypted key, unlock it in your SSH agent before connecting.
-- **Password** (`⌘2`). OpenSSH asks for the password in a separate secure macOS field at connection time. The prompt passes the answer directly to OpenSSH. Never put a password into an address, profile name or custom command. This mode handles SSH password authentication. Keyboard-interactive challenges and multi-factor prompts are unsupported.
+- **Password** (`⌘2`). OpenSSH asks for the password in a separate prompt at connection time. Linux requires Zenity or SSH Askpass. The prompt passes the answer directly to OpenSSH. Never put a password into an address, profile name or custom command. This mode handles SSH password authentication. Keyboard-interactive challenges and multi-factor prompts are unsupported.
 
 ### Work with remote files
 
@@ -205,9 +230,9 @@ The pane supports history, filtering, rename (`F2`), folder creation (`F7`) and 
 
 Before a rename, Rove checks the parent folder and compares the item's mode, size and modification time with the listing. If a check fails, refresh and select the item again. SFTP v3 cannot guarantee that the server will leave the item unchanged between the check and the rename.
 
-- **Transfer** — Mark files or folders in the source pane and press `F5`. Start on the local side to upload, or on the server side to download. Check the destination and press `Enter`. Rove checks for existing names and calculates the size before copying. The progress bar shows the byte count, percentage, average speed and estimated time left. Finalizing can take longer than the estimate.
+- **Transfer** — Mark files or folders in the source pane and press `F5`. Start on the local side to upload, or on the server side to download. Check the destination and press `Enter`. Rove queues the transfer, checks for existing names and calculates the size before copying. The confirmation shows the source and destination on separate rows. Hover over a shortened path to read the full location. The transfer uses the current SFTP connection. You can work in other tabs while it runs. The progress bar shows the byte count, percentage, average speed and estimated time left. Finalizing can take longer than the estimate.
 - **Hidden files** — Folder transfers in either direction skip nested Rove recovery, staging and trash directories identified by their generated names. Rove reports how many it skipped. To copy a recovery folder, show hidden items with `⌘⇧.` and select that folder directly. Other hidden files, including `.env`, still travel with the folder.
-- **Limits and cancellation** — A transfer supports up to 100,000 entries, 64 levels and 32 MiB of nested names. A symbolic link stops the scan. Use `Esc` to cancel. Completed top-level items stay in place. If cleanup fails, check the reported `.rove-sftp-*` location before trying again.
+- **Limits and cancellation** — A transfer supports up to 100,000 entries, 64 levels and 32 MiB of nested names. A symbolic link stops the scan. Press `F12`, select the transfer and press `Delete` to cancel. Completed top-level items stay in place. If cleanup fails, check the reported `.rove-sftp-*` location before trying again.
 - **Reconnect** — After a drop, choose **Reconnect** in the message or pane, or press `⌘R` in the disconnected pane. Review the prefilled details and press `Enter`. Returning to the same folder with the same server and login settings preserves history, filter and cursor where possible. Rove clears marks and refreshes the listing. Check the destination before retrying an interrupted operation. Rove never replays it automatically.
 - **Permissions** — Select one readable file or folder and press `⌘I`, or choose **Permissions…** in the file menu. Toggle the owner, group and other permissions or type three octal digits such as `640`. Confirm with `⌘Enter` or **Apply**. Only this item changes. Removing owner access can require another tool to restore it. Rove rejects symlinks, special bits and private SFTP directories. The server must support changing permissions through a file handle. SFTP v3 cannot distinguish replacements with identical attributes.
 - **Edit.** Use `F4` on a writable regular UTF-8 file up to 4 MiB. Press `⌘S` to upload the edits. Rove checks the server content and attributes against the version opened, verifies the staged upload and retains the original in `.rove-sftp-edit-*/original` on the server. Each successful save keeps a backup. If the file changed or the operation fails, the editor keeps your unsaved text. Copy it somewhere safe before closing.
@@ -257,7 +282,7 @@ For example, save `ls -lh {selected}`. Use placeholders as standalone, unquoted 
 
 ## Command line and terminal
 
-**One command.** Press `Ctrl O` to focus the command line. Rove runs commands through `zsh -f -c` in the active folder. The built-in `cd` command updates the pane and accepts quoted paths. The view keeps the last 512 KiB of output. `Ctrl C` stops the command and its child processes. Background processes started by the command end when it exits. Use `⌥Enter` to run the line in a new interactive session instead.
+**One command.** Press `Ctrl O` to focus the command line. Rove runs commands in the active local folder through `zsh -f -c` on macOS or the configured shell on Linux. The built-in `cd` command updates the pane and accepts quoted paths. The view keeps the last 512 KiB of output. `Ctrl C` stops the command and its child processes. Background processes started by the command end when it exits. Use `⌥Enter` to run the line in a new interactive session instead.
 
 **Interactive terminal.** Click **Terminal** or use `⌘⇧T`. The terminal runs a PTY with ANSI emulation, scrollback, text selection and Unicode input. Drag its top edge to resize. The built-in zsh prompt shows the current directory and a nonzero exit status from the previous command. When a shell exits, its tab shows the exit code. Rove leaves shell configuration files unchanged.
 
@@ -273,6 +298,14 @@ For example, save `ls -lh {selected}`. Use placeholders as standalone, unquoted 
 | `⌘W` | Close the current session and end its processes |
 
 Quitting Rove ends its terminal processes. The **View** menu and command palette can start Codex CLI or Claude Code in a terminal. The CLIs handle sign-in. Direct terminal sessions run in the current directory. Use [Agents](agents.md) for a separate working copy and a review step.
+
+### SSH terminals
+
+Activate a connected SFTP pane and click **SSH** or press `⌘⇧T`. Rove opens a separate OpenSSH session in the displayed server folder. The terminal shows the host so you can distinguish it from a local shell. A matching live tab is reused. Use `+` for another shell. Changing folders in a pane leaves a running shell alone.
+
+The terminal uses the connection's host, user, port and login method. Password login prompts again. The server must allow interactive shells and provide `/bin/sh` with access to the same path as SFTP. If the starting folder cannot be opened, the session exits. **Reconnect** starts a fresh shell. Closing a terminal tab leaves the SFTP connection open.
+
+On exit, the tab shows the status reported by OpenSSH. A shell can return the status of the last command, including `127` when a command was not found. For `255`, check the terminal output for details. Rove reports a signal or a missing exit status separately.
 
 ## Keyboard reference
 
@@ -317,7 +350,8 @@ These are the default file pane bindings. `⌘` means Command, `⌥` means Optio
 | `⌘Z` | Undo a local file operation |
 | `⌥F5` | Create a ZIP or TAR archive from selected items |
 | `Enter` / `Ctrl Page Down` on an archive | Browse the archive in the current pane |
-| `⌘⇧D` / `⌘⇧Y` | Compare folders / open a one-way sync plan |
+| `F12` | Open [Background operations](#background-operations) |
+| `⌘⇧D` / `⌘⇧Y` | Compare folders / open a one-way sync plan locally or over SFTP |
 | `⌘⇧S` | Manage saved SFTP connections |
 | `⌘R` in a disconnected SFTP pane | Review settings and reconnect |
 | `⌘I` / `⌘Enter` in SFTP | Review / apply permissions for one item |
@@ -334,6 +368,6 @@ These are the default file pane bindings. `⌘` means Command, `⌥` means Optio
 | `Ctrl Shift R` / `Ctrl Shift P` | Start or stop recording / play a panel macro |
 | `Ctrl O` / `Ctrl C` | Focus the command line / stop a one-off command |
 | `⌥Enter` | Run the command line in a new terminal session |
-| `⌘⇧T` / `Ctrl` + backtick | Show or hide the terminal |
+| `⌘⇧T` / `Ctrl` + backtick | Show or hide the terminal, including [SSH](#ssh-terminals) from an SFTP pane |
 | `Esc` | Dismiss the palette or return to the file list |
 | `⌘Q` / `F10` | Quit Rove |

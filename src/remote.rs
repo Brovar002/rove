@@ -2,7 +2,7 @@
 //! the only path eligible for session restore, file watchers and local tools.
 mod permissions;
 pub(crate) mod profiles;
-mod progress;
+pub(crate) mod progress;
 mod reconnect;
 mod sites;
 mod trash;
@@ -20,7 +20,7 @@ use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
-    Arc, OnceLock,
+    Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -177,6 +177,19 @@ impl Drop for RemoteTab {
 }
 
 impl RemoteTab {
+    pub(crate) fn client(&self) -> Sftp {
+        self.client.clone()
+    }
+
+    pub(crate) fn ssh_host(&self) -> Result<crate::terminal::SshHost, String> {
+        let (endpoint, _) = parse_address(&self.authority)?;
+        Ok(crate::terminal::SshHost {
+            authority: self.authority.clone(),
+            endpoint,
+            login: self.login.clone(),
+        })
+    }
+
     pub fn location(&self) -> String {
         format!("{}  {}", self.authority, self.directory.display())
     }
@@ -198,20 +211,13 @@ enum Navigation {
 #[derive(Clone)]
 enum Action {
     Connect,
-    Navigate {
-        path: PathBuf,
-        mode: Navigation,
-    },
+    Navigate { path: PathBuf, mode: Navigation },
     Preview(PathBuf),
     Mkdir,
     Rename(RenameSource),
     Permissions(crate::sftp::permissions::Target),
     Trash(trash::Plan),
-    Transfer {
-        upload: bool,
-        sources: Vec<PathBuf>,
-        target: PathBuf,
-    },
+    Transfer(Arc<crate::transfers::RemoteCopy>),
 }
 
 impl Action {
@@ -227,8 +233,8 @@ impl Action {
             Self::Mkdir => crate::tr::remote::NEW_FOLDER_TITLE.get(),
             Self::Rename(_) => crate::tr::remote::RENAME_TITLE.get(),
             Self::Permissions(_) => crate::tr::remote_permissions::TITLE.get(),
-            Self::Transfer { upload: true, .. } => crate::tr::remote::UPLOAD_TITLE.get(),
-            Self::Transfer { upload: false, .. } => crate::tr::remote::DOWNLOAD_TITLE.get(),
+            Self::Transfer(copy) if copy.upload => crate::tr::remote::UPLOAD_TITLE.get(),
+            Self::Transfer(_) => crate::tr::remote::DOWNLOAD_TITLE.get(),
         }
     }
 }
@@ -249,7 +255,6 @@ struct Dialog {
 struct Job {
     cancel: AtomicBool,
     bytes: AtomicU64,
-    plan: OnceLock<progress::Plan>,
 }
 
 pub(crate) struct RemoteState {
@@ -264,7 +269,6 @@ pub(crate) struct RemoteState {
 }
 
 enum Outcome {
-    Cancelled,
     Connected(Sftp, String, PathBuf, Vec<FileEntry>),
     Listed(PathBuf, Vec<FileEntry>),
     Preview(Extraction, PathBuf),
@@ -379,25 +383,7 @@ impl Dialog {
                     }
                     Ok(Outcome::Changed(Some(new)))
                 }
-                Action::Transfer {
-                    upload,
-                    sources,
-                    target,
-                } => {
-                    let progress = |done, total, skipped| job.record(done, total, skipped);
-                    let result = if upload {
-                        client.upload_with_progress(&sources, &target, cancel, progress)
-                    } else {
-                        client.download_with_progress(&sources, &target, cancel, progress)
-                    };
-                    if cancel.load(Ordering::Acquire)
-                        && matches!(&result, Err(e) if e.kind() == io::ErrorKind::Interrupted)
-                    {
-                        return Ok(Outcome::Cancelled);
-                    }
-                    result?;
-                    Ok(Outcome::Changed(None))
-                }
+                Action::Transfer(_) => unreachable!("F5 transfers run on the file queue"),
             }
         };
         result().map_err(|error| error.to_string())
@@ -420,9 +406,15 @@ impl Rove {
         if self.remote.is_open() {
             return;
         }
-        if self.operation_job.is_some() {
+        if self.operation_job.is_some() && !matches!(action, Action::Transfer(_) | Action::Connect)
+        {
             self.status = Some(crate::tr::common::FILE_OPERATION_BUSY.get().into());
             cx.notify();
+            return;
+        }
+        if matches!(action, Action::Connect)
+            && self.keep_connection(pane, self.panes[pane].active_tab, cx)
+        {
             return;
         }
         let tab = self.panes[pane].tab();
@@ -528,7 +520,17 @@ impl Rove {
                 .input
                 .update(cx, |field, cx| field.set_text(&value, cx));
         }
-        let show_progress = matches!(dialog.action, Action::Transfer { .. } | Action::Preview(_));
+        if let Action::Transfer(copy) = &dialog.action {
+            let Some(client) = dialog.client.clone() else {
+                return;
+            };
+            let copy = copy.clone();
+            self.remote.dialog = None;
+            self.focus.focus(window);
+            self.enqueue(crate::transfers::Work::Transfer(client, copy), cx);
+            return;
+        }
+        let show_progress = matches!(dialog.action, Action::Preview(_));
         let work = dialog.clone();
         let job = Arc::new(Job::default());
         let running = job.clone();
@@ -630,30 +632,16 @@ impl Rove {
                         this.finish_server_trash(dialog, report, window, cx)
                     }
                     Ok(Outcome::Changed(reveal)) => {
-                        this.status = Some(job.summary(dialog.action.title()));
+                        this.status = Some(crate::tr::remote::done(&dialog.action.title()));
                         if let Some(tab) = &mut this.panes[pane].tab_mut().remote {
                             tab.issue = None;
                         }
                         this.refresh_remote_at(pane, reveal, cx);
-                        if matches!(dialog.action, Action::Transfer { .. }) {
-                            this.reload(1 - pane, cx);
-                        }
                     }
-                    // Closing a progress dialog must not hide an unconfirmed
-                    // chmod or the location of a leftover staging directory.
-                    Err(error)
-                        if !cancelled
-                            || matches!(
-                                dialog.action,
-                                Action::Permissions(_) | Action::Transfer { .. }
-                            ) =>
-                    {
+                    // A cancelled chmod can still leave an unconfirmed write.
+                    Err(error) if !cancelled || matches!(dialog.action, Action::Permissions(_)) => {
                         if matches!(dialog.action, Action::Permissions(_) | Action::Rename(_)) {
                             this.refresh_remote(pane, cx);
-                        }
-                        if matches!(dialog.action, Action::Transfer { .. }) {
-                            this.reload(0, cx);
-                            this.reload(1, cx);
                         }
                         dialog.error = Some(error);
                         if matches!(dialog.action, Action::Connect) {
@@ -667,10 +655,7 @@ impl Rove {
                     }
                     _ => {
                         this.status = Some(crate::tr::remote::CANCELLED.get().into());
-                        if matches!(
-                            dialog.action,
-                            Action::Transfer { .. } | Action::Rename(_) | Action::Mkdir
-                        ) {
+                        if matches!(dialog.action, Action::Rename(_) | Action::Mkdir) {
                             this.reload(0, cx);
                             this.reload(1, cx);
                         }
@@ -709,6 +694,9 @@ impl Rove {
 
     pub fn disconnect_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.active;
+        if self.keep_connection(pane, self.panes[pane].active_tab, cx) {
+            return;
+        }
         let tab = self.panes[pane].tab_mut();
         if let Some(remote) = tab.remote.take() {
             let path = tab.path.clone();
@@ -778,7 +766,7 @@ impl Rove {
     }
 
     fn refresh_remote_at(&mut self, pane: usize, reveal: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.quitting || self.remote.busy() {
+        if self.quitting || self.remote.busy() || self.transfers.server_busy() {
             return;
         }
         let tab = self.panes[pane].tab_mut();
@@ -936,6 +924,16 @@ impl Rove {
         true
     }
 
+    pub(crate) fn review_transfer(
+        &mut self,
+        pane: usize,
+        copy: Arc<crate::transfers::RemoteCopy>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_remote_dialog(pane, Action::Transfer(copy), "", window, cx);
+    }
+
     fn edit_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.panes[self.active].tab();
         let Some(remote) = tab.remote.as_ref() else {
@@ -976,22 +974,21 @@ impl Rove {
                     return true;
                 }
                 let remote_pane = if incoming { pane } else { other };
-                let target = if let Some(remote) = &other_tab.remote {
-                    remote.directory.clone()
-                } else {
-                    other_tab.path.clone()
-                };
-                self.show_remote_dialog(
-                    remote_pane,
-                    Action::Transfer {
-                        upload: outgoing,
-                        sources,
-                        target,
-                    },
-                    "",
-                    window,
-                    cx,
-                );
+                let local = self.panes[1 - remote_pane].tab();
+                let server = self.panes[remote_pane].tab();
+                match crate::transfers::RemoteCopy::prepare(local, server, outgoing, sources) {
+                    Ok(copy) => self.show_remote_dialog(
+                        remote_pane,
+                        Action::Transfer(Arc::new(copy)),
+                        "",
+                        window,
+                        cx,
+                    ),
+                    Err(message) => {
+                        self.status = Some(message.into());
+                        cx.notify();
+                    }
+                }
             }
             return true;
         }
@@ -1014,6 +1011,10 @@ impl Rove {
         let navigate = |path: PathBuf, mode| Action::Navigate { path, mode };
         let action = match command {
             Command::Edit => {
+                if self.transfers.server_busy() {
+                    self.status = Some(crate::tr::sftp::CONNECTION_BUSY.get().into());
+                    return true;
+                }
                 self.edit_remote(window, cx);
                 return true;
             }
@@ -1124,7 +1125,9 @@ impl Rove {
             | Command::FocusFilter
             | Command::Disconnect
             | Command::Compare
-            | Command::Sync => return false,
+            | Command::Sync
+            | Command::Transfers
+            | Command::Terminal => return false,
             _ => {
                 self.status = Some(crate::tr::remote::SUPPORTED_ACTIONS.get().into());
                 return true;
@@ -1141,6 +1144,55 @@ impl Rove {
 mod tests {
     use super::{authority, parse_address, single_name};
     use std::path::Path;
+    #[test]
+    fn marked_downloads_queue_during_staging_and_verify_the_destination_before_writing() {
+        use super::{Login, RemoteTab};
+        use crate::app::Tab;
+        use crate::operations::volume;
+        use crate::sftp::tests::Fixture;
+        use crate::transfers::RemoteCopy;
+        use std::{fs, sync::atomic::AtomicBool};
+
+        let fixture = Fixture::new();
+        let remote = fixture.0.join("remote");
+        let files = ["a", "b", "c"].map(|name| remote.join(name));
+        for file in &files {
+            fs::write(file, b"data").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let client = fixture.session();
+        let (directory, entries) = client.list(&remote, &cancel).unwrap();
+        let mut server = Tab::new(1, fixture.0.join("dest"));
+        RemoteTab::install(
+            &mut server,
+            client.clone(),
+            "dev@build".into(),
+            Login::Keys,
+            directory,
+        );
+        server.replace_entries(entries);
+        server.cursor = None;
+        let mut local = Tab::new(2, fixture.0.join("local"));
+        local.directory_id = Some(volume::identity(&local.path).unwrap());
+        // No listing refresh while the preceding job owns the queue.
+        local.dirty = true;
+        let first = RemoteCopy::prepare(&local, &server, false, files[..2].to_vec()).unwrap();
+        let last = RemoteCopy::prepare(&local, &server, false, files[2..].to_vec()).unwrap();
+        assert!(RemoteCopy::prepare(&local, &server, false, vec![remote.join("missing")]).is_err());
+        let run =
+            |copy| client.queued_transfer(copy, &cancel, &AtomicBool::new(false), |_, _, _, _| {});
+        run(&first).unwrap();
+        for name in ["a", "b"] {
+            assert_eq!(fs::read(local.path.join(name)).unwrap(), b"data");
+        }
+        let original = fixture.0.join("original");
+        fs::rename(&local.path, &original).unwrap();
+        fs::create_dir(&local.path).unwrap();
+        assert!(run(&last).is_err());
+        assert!(!local.path.join("c").exists());
+        assert!(!original.join("c").exists());
+    }
+
     #[test]
     fn addresses_keep_ssh_alias_defaults_and_handle_ipv6_and_escaped_paths() {
         let (endpoint, path) = parse_address("prod-01").unwrap();

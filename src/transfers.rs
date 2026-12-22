@@ -1,0 +1,504 @@
+//! One ordered write queue for local and SFTP operations. History never holds
+//! live SFTP clients, task snapshots or passwords.
+use crate::app::Tab;
+use crate::everyday::QueuedOperation;
+use crate::operations::{OperationKind, OperationSnapshot, Pause, volume};
+use crate::sftp::{Sftp, sync};
+use crate::tr;
+use gpui::{FocusHandle, UniformListScrollHandle};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+const HISTORY_LIMIT: usize = 32;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Source {
+    pub id: Option<volume::Id>,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub mode: Option<u32>,
+    pub directory: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteCopy {
+    pub authority: String,
+    pub upload: bool,
+    pub sources: Vec<PathBuf>,
+    pub stamps: Vec<Source>,
+    pub local: PathBuf,
+    pub remote: PathBuf,
+    pub local_id: volume::Id,
+}
+
+impl RemoteCopy {
+    pub(crate) fn prepare(
+        local: &Tab,
+        server: &Tab,
+        upload: bool,
+        sources: Vec<PathBuf>,
+    ) -> Result<Self, &'static str> {
+        let stale = tr::clipboard::VERIFICATION_FAILED.get();
+        let remote = server.remote.as_ref().ok_or(stale)?;
+        if local.remote.is_some()
+            || local.archive.is_some()
+            || sources.is_empty()
+            || local.loading
+            // A running download dirties the target listing with its staging
+            // directory. Downloads verify the directory ID and refuse existing
+            // names at execution. Only uploads depend on local source rows.
+            || (upload && local.dirty)
+            || remote.issue.is_some()
+            || !remote.client().is_connected()
+        {
+            return Err(stale);
+        }
+        let source = if upload { local } else { server };
+        let parent = if upload {
+            &local.path
+        } else {
+            &remote.directory
+        };
+        // The local ordered lookup cannot search an SFTP listing. A marked
+        // server row may also be different from the one under the cursor.
+        let index_remote =
+            !upload && (sources.len() > 1 || source.listed_entry(&sources[0]).is_none());
+        let rows = (index_remote || sources.len() > 16).then(|| {
+            source
+                .entries
+                .iter()
+                .map(|entry| (entry.path.as_path(), entry))
+                .collect::<HashMap<_, _>>()
+        });
+        let stamps = sources
+            .iter()
+            .map(|path| {
+                let item = if let Some(rows) = &rows {
+                    rows.get(path.as_path()).copied()
+                } else {
+                    source.listed_entry(path)
+                }
+                .ok_or(stale)?;
+                if item.is_symlink
+                    || item.path.parent() != Some(parent)
+                    || (upload && item.identity.is_none())
+                {
+                    return Err(stale);
+                }
+                Ok(Source {
+                    id: item.identity,
+                    size: item.size,
+                    modified: item.modified,
+                    mode: item.mode.map(|mode| u32::from(mode.get())),
+                    directory: item.is_dir,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            authority: remote.authority.clone(),
+            upload,
+            sources,
+            stamps,
+            local: local.path.clone(),
+            remote: remote.directory.clone(),
+            local_id: local.directory_id.ok_or(stale)?,
+        })
+    }
+}
+
+pub(crate) enum Work {
+    Local(QueuedOperation),
+    Transfer(Sftp, Arc<RemoteCopy>),
+    Sync {
+        plan: Arc<sync::Plan>,
+        selected: Vec<bool>,
+        authority: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Local(OperationKind),
+    Upload,
+    Download,
+    Sync,
+}
+
+impl Kind {
+    pub fn can_pause(self) -> bool {
+        !matches!(
+            self,
+            Self::Local(OperationKind::CreateDirectory | OperationKind::PackArchive(_))
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local(OperationKind::Copy | OperationKind::PasteCopy) => tr::common::COPY.get(),
+            Self::Local(OperationKind::Move) => tr::common::MOVE_ITEMS.get(),
+            Self::Local(OperationKind::Trash) => tr::workflow::MOVE_TO_TRASH.get(),
+            Self::Local(OperationKind::PackArchive(_)) => tr::archive_actions::TITLE.get(),
+            Self::Local(OperationKind::CreateDirectory) => tr::common::NEW_FOLDER.get(),
+            Self::Upload => tr::transfers::UPLOAD.get(),
+            Self::Download => tr::transfers::DOWNLOAD.get(),
+            Self::Sync => tr::transfers::SYNC.get(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Summary {
+    pub id: u64,
+    pub kind: Kind,
+    pub source: String,
+    pub target: String,
+    pub count: usize,
+    pub server: Option<String>,
+}
+
+fn display(path: &Path) -> String {
+    if path
+        .to_str()
+        .is_some_and(|s| !s.chars().any(char::is_control))
+    {
+        crate::kit::display_path(path)
+    } else {
+        format!("{path:?}")
+    }
+}
+
+fn server_path(authority: &str, path: &Path) -> String {
+    let path = path.to_string_lossy();
+    format!("sftp://{authority}{}", path.escape_debug())
+}
+
+impl Work {
+    fn summary(&self, id: u64) -> Summary {
+        let (kind, source, target, count) = match self {
+            Self::Local(op) => {
+                let r = &op.request;
+                let origin = if let Some(archive) = &r.archive {
+                    display(archive.path())
+                } else {
+                    r.sources.first().map_or_else(String::new, |p| display(p))
+                };
+                (
+                    Kind::Local(r.kind),
+                    origin,
+                    display(&r.destination),
+                    r.sources.len().max(1),
+                )
+            }
+            Self::Transfer(_, r) => {
+                let source = &r.sources[0];
+                if r.upload {
+                    (
+                        Kind::Upload,
+                        display(source),
+                        server_path(&r.authority, &r.remote),
+                        r.sources.len(),
+                    )
+                } else {
+                    (
+                        Kind::Download,
+                        server_path(&r.authority, source),
+                        display(&r.local),
+                        r.sources.len(),
+                    )
+                }
+            }
+            Self::Sync {
+                plan,
+                selected,
+                authority,
+            } => {
+                let local = display(&plan.local);
+                let remote = server_path(authority, &plan.remote);
+                let count = selected.iter().filter(|s| **s).count();
+                if plan.upload {
+                    (Kind::Sync, local, remote, count)
+                } else {
+                    (Kind::Sync, remote, local, count)
+                }
+            }
+        };
+        let server = match self {
+            Self::Transfer(_, copy) => Some(copy.authority.clone()),
+            Self::Sync { authority, .. } => Some(authority.clone()),
+            Self::Local(_) => None,
+        };
+        Summary {
+            id,
+            server,
+            kind,
+            source,
+            target,
+            count,
+        }
+    }
+}
+
+pub(crate) struct Pending {
+    pub summary: Summary,
+    pub work: Work,
+}
+
+impl Pending {
+    pub fn cut(&self) -> Option<isize> {
+        match &self.work {
+            Work::Local(op) => op.cut,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Retry {
+    Local(crate::operations::OperationRequest, volume::Id),
+    Transfer(Arc<RemoteCopy>),
+    Review {
+        authority: String,
+        local: PathBuf,
+        remote: PathBuf,
+        upload: bool,
+    },
+}
+
+impl Work {
+    fn retry(&self) -> Option<Retry> {
+        match self {
+            Self::Local(op)
+                if op.cut.is_none()
+                    && op.request.sources.len() <= 4096
+                    && op.request.archive.is_none()
+                    && op.request.source_ids.is_some()
+                    && matches!(
+                        op.request.kind,
+                        OperationKind::Copy
+                            | OperationKind::PasteCopy
+                            | OperationKind::PackArchive(_)
+                    ) =>
+            {
+                let Some(volume::Expected::Listed(id)) = op.expected.as_ref() else {
+                    return None;
+                };
+                Some(Retry::Local(op.request.clone(), *id))
+            }
+            Self::Transfer(_, r) if r.sources.len() <= 4096 => Some(Retry::Transfer(r.clone())),
+            Self::Sync {
+                plan, authority, ..
+            } => Some(Retry::Review {
+                authority: authority.clone(),
+                local: plan.local.clone(),
+                remote: plan.remote.clone(),
+                upload: plan.upload,
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct Record {
+    pub summary: Summary,
+    pub snapshot: OperationSnapshot,
+    pub elapsed: Duration,
+    pub retry: Option<Retry>,
+}
+
+pub(crate) struct Active {
+    pub summary: Summary,
+    retry: Option<Retry>,
+    started: Instant,
+    held: Duration,
+    last_second: u64,
+    paused: Option<Instant>,
+}
+
+impl Active {
+    pub fn elapsed(&self) -> Duration {
+        self.paused
+            .unwrap_or_else(Instant::now)
+            .duration_since(self.started)
+            .saturating_sub(self.held)
+    }
+
+    pub fn update_clock(&mut self, snapshot: &OperationSnapshot) -> bool {
+        let seconds = self.elapsed().as_secs();
+        if snapshot.pause == Pause::Paused || snapshot.conflict.is_some() {
+            self.paused.get_or_insert_with(Instant::now);
+        } else if let Some(since) = self.paused.take() {
+            self.held += since.elapsed();
+        }
+        let changed = self.last_second != seconds;
+        self.last_second = seconds;
+        changed
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Manager {
+    next: u64,
+    pub active: Option<Active>,
+    pub recent: VecDeque<Record>,
+    pub focus: Option<FocusHandle>,
+    pub selected: Option<u64>,
+    pub scroll: UniformListScrollHandle,
+}
+
+impl Manager {
+    pub fn add(&mut self, work: Work) -> Pending {
+        self.next += 1;
+        Pending {
+            summary: work.summary(self.next),
+            work,
+        }
+    }
+
+    pub fn begin(&mut self, pending: Pending) -> Work {
+        self.active = Some(Active {
+            summary: pending.summary,
+            retry: pending.work.retry(),
+            started: Instant::now(),
+            held: Duration::ZERO,
+            paused: None,
+            last_second: 0,
+        });
+        pending.work
+    }
+
+    pub fn finish(&mut self, snapshot: &OperationSnapshot) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        let elapsed = active.elapsed();
+        // An interrupted move or a partially published batch must never play again.
+        let retry = active.retry.filter(|retry| {
+            (snapshot.cancelled || !snapshot.errors.is_empty())
+                && (matches!(retry, Retry::Review { .. })
+                    || (!snapshot.can_undo && snapshot.published_items == 0))
+        });
+        self.recent.push_front(Record {
+            summary: active.summary,
+            snapshot: snapshot.clone(),
+            elapsed,
+            retry,
+        });
+        self.recent.truncate(HISTORY_LIMIT);
+    }
+
+    pub fn active_id(&self) -> Option<u64> {
+        self.active.as_ref().map(|job| job.summary.id)
+    }
+
+    pub fn server_busy(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|job| !matches!(job.summary.kind, Kind::Local(_)))
+    }
+
+    pub fn open(&self) -> bool {
+        self.focus.is_some()
+    }
+}
+
+impl crate::app::Rove {
+    pub(crate) fn keep_connection(
+        &mut self,
+        pane: usize,
+        index: usize,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        let Some(remote) = self.panes[pane]
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.remote.as_ref())
+        else {
+            return false;
+        };
+        let uses_server = |summary: &Summary| summary.server.as_ref() == Some(&remote.authority);
+        if self
+            .transfers
+            .active
+            .as_ref()
+            .is_some_and(|job| uses_server(&job.summary))
+            || self
+                .operation_queue
+                .iter()
+                .any(|op| uses_server(&op.summary))
+        {
+            self.status = Some(tr::transfers::KEEP_CONNECTION.get().into());
+            cx.notify();
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operations::OperationRequest;
+
+    fn local(kind: OperationKind) -> Work {
+        let path = PathBuf::from("/example/file");
+        Work::Local(QueuedOperation {
+            request: OperationRequest {
+                source_ids: Some(Arc::new(HashMap::from([(path.clone(), (1, 2))]))),
+                kind,
+                archive: None,
+                sources: vec![path],
+                destination: PathBuf::from("/target"),
+            },
+            cut: None,
+            expected: Some(volume::Expected::Listed((2, 3))),
+        })
+    }
+
+    #[test]
+    fn history_is_bounded_and_only_unpublished_copies_can_retry() {
+        let mut manager = Manager::default();
+        for index in 0..HISTORY_LIMIT + 3 {
+            let kind = match index % 3 {
+                0 => OperationKind::Copy,
+                1 => OperationKind::Trash,
+                _ => OperationKind::Move,
+            };
+            let pending = manager.add(local(kind));
+            let id = pending.summary.id;
+            assert_eq!(id, index as u64 + 1);
+            manager.begin(pending);
+            assert_eq!(manager.active_id(), Some(id));
+            let mut s = OperationSnapshot::start_error();
+            s.errors.push("fixture".to_owned());
+            s.published_items = index % 2;
+            manager.finish(&s);
+            assert!(manager.active_id().is_none());
+            let newest = &manager.recent[0];
+            assert_eq!(newest.summary.id, id);
+            assert_eq!(
+                newest.retry.is_some(),
+                kind == OperationKind::Copy && s.published_items == 0
+            );
+        }
+        assert_eq!(manager.recent.len(), HISTORY_LIMIT);
+        assert_eq!(manager.recent.back().unwrap().summary.id, 4);
+    }
+
+    #[test]
+    fn retry_never_replays_a_paste_cut_or_an_unverified_source() {
+        let Work::Local(mut op) = local(OperationKind::PasteCopy) else {
+            unreachable!()
+        };
+        op.cut = Some(17);
+        let mut work = Work::Local(op);
+        assert!(work.retry().is_none());
+        let Work::Local(op) = &mut work else {
+            unreachable!()
+        };
+        op.cut = None;
+        op.request.source_ids = None;
+        assert!(work.retry().is_none());
+    }
+}

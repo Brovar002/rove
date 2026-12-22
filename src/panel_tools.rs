@@ -109,23 +109,64 @@ impl Rove {
             self.status = Some(crate::tr::common::FILE_OPERATION_BUSY.get().into());
             return;
         }
-        if self
-            .panes
-            .iter()
-            .any(|pane| pane.tab().archive.is_some() || pane.tab().remote.is_some())
-        {
-            self.status = Some(crate::tr::panels::COMPARE_FOLDERS_REQUIRED.get().into());
+        let tabs = [self.panes[0].tab(), self.panes[1].tab()];
+        let remote_count = tabs.iter().filter(|tab| tab.remote.is_some()).count();
+        if tabs.iter().any(|tab| tab.archive.is_some()) || remote_count > 1 {
+            self.status = Some(
+                if remote_count == 0 {
+                    crate::tr::panels::COMPARE_FOLDERS_REQUIRED.get()
+                } else {
+                    crate::tr::sync_panel::COMPARE_REQUIRED.get()
+                }
+                .into(),
+            );
+            cx.notify();
             return;
         }
-        let left = self.panes[0].tab().path.clone();
-        let right = self.panes[1].tab().path.clone();
-        let compare = cx.new(|cx| {
-            if sync {
-                FolderCompare::new_sync(left, right, self.show_hidden, cx)
-            } else {
-                FolderCompare::new(left, right, self.show_hidden, cx)
-            }
+        let roots = tabs.map(|tab| {
+            tab.remote
+                .as_ref()
+                .map_or_else(|| tab.path.clone(), |r| r.directory.clone())
         });
+        let endpoint = tabs
+            .iter()
+            .enumerate()
+            .find_map(|(index, tab)| tab.remote.as_ref().map(|remote| (index, remote)));
+        let compare = if let Some((index, remote)) = endpoint {
+            if remote.issue.is_some()
+                || remote.listing
+                || !remote.client().is_connected()
+                || tabs[1 - index].loading
+                || tabs[1 - index].directory_id.is_none()
+            {
+                self.status = Some(crate::tr::sync_panel::WAIT_FOR_CONNECTION.get().into());
+                cx.notify();
+                return;
+            }
+            let side = crate::compare::RemoteSide {
+                index,
+                authority: remote.authority.clone(),
+                client: remote.client(),
+            };
+            cx.new(|cx| {
+                FolderCompare::new_remote(
+                    roots,
+                    side,
+                    self.show_hidden,
+                    sync.then_some(self.active),
+                    cx,
+                )
+            })
+        } else {
+            let [left, right] = roots;
+            cx.new(|cx| {
+                if sync {
+                    FolderCompare::new_sync(left, right, self.show_hidden, cx)
+                } else {
+                    FolderCompare::new(left, right, self.show_hidden, cx)
+                }
+            })
+        };
         self.tools.subscription = Some(cx.subscribe_in(
             &compare,
             window,
@@ -134,6 +175,21 @@ impl Rove {
                     return;
                 }
                 match event {
+                    CompareEvent::QueueRemote {
+                        plan,
+                        selected,
+                        authority,
+                    } => {
+                        this.close_foreground(window, cx);
+                        this.enqueue(
+                            crate::transfers::Work::Sync {
+                                plan: plan.clone(),
+                                selected: selected.clone(),
+                                authority: authority.clone(),
+                            },
+                            cx,
+                        );
+                    }
                     CompareEvent::Synced => {
                         this.reload(0, cx);
                         this.reload(1, cx);

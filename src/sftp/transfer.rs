@@ -7,15 +7,17 @@ use super::{
     CHUNK, CLEANUP, MAX_DEPTH, MAX_ENTRIES, Sftp, Wire, check, invalid, remote_entry, remote_path,
 };
 use crate::platform::fs::{self as platform_fs, open_at};
+use crate::transfers::RemoteCopy;
 use plan::{LocalStamp, Node, Plan};
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 const DIR: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -176,38 +178,145 @@ impl Drop for LocalStage<'_> {
     }
 }
 
+// SFTP v3 has no portable inode number. Keep the metadata from the open
+// upload handle and a digest of exactly the bytes acknowledged by the server.
+// A cancelled write may have stopped halfway through a file.
+struct Receipt {
+    metadata: Attr,
+    digest: Option<[u8; 32]>,
+}
+
+impl Receipt {
+    fn verify(
+        &self,
+        wire: &mut Wire,
+        path: &Path,
+        cancel: &AtomicBool,
+        deep: bool,
+    ) -> io::Result<()> {
+        let current = wire.stat(path, cancel)?;
+        if let Some(expected) = self.digest {
+            if current != self.metadata {
+                return Err(changed());
+            }
+            if deep {
+                self.verify_bytes(wire, path, cancel, expected)?;
+            }
+        } else if !current.is_dir()
+            || current.mode != self.metadata.mode
+            || current.owner != self.metadata.owner
+            || wire.realpath(path, cancel)? != path
+        {
+            // Directory size and times change as we create or remove children.
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn verify_bytes(
+        &self,
+        wire: &mut Wire,
+        path: &Path,
+        cancel: &AtomicBool,
+        expected: [u8; 32],
+    ) -> io::Result<()> {
+        let size = self.metadata.size.ok_or_else(changed)?;
+        let handle = wire.open(path, false, false, cancel)?;
+        let result = (|| {
+            if wire.fstat(&handle, cancel)? != self.metadata {
+                return Err(changed());
+            }
+            let mut offset = 0;
+            let mut hash = Sha256::new();
+            while offset < size {
+                let bytes = wire.read(&handle, offset, cancel)?;
+                if bytes.is_empty() || bytes.len() as u64 > size - offset {
+                    return Err(changed());
+                }
+                hash.update(&bytes);
+                offset += bytes.len() as u64;
+            }
+            let digest: [u8; 32] = hash.finalize().into();
+            if digest != expected || wire.fstat(&handle, cancel)? != self.metadata {
+                return Err(changed());
+            }
+            Ok(())
+        })();
+        let closed = wire.close(&handle);
+        result?;
+        closed?;
+        if wire.stat(path, cancel)? != self.metadata {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Pending {
-    // Only objects created successfully by this transfer are cleanup candidates.
-    paths: Vec<(PathBuf, bool)>,
+    entries: BTreeMap<PathBuf, Receipt>,
 }
 
 impl Pending {
-    fn discard(&self, wire: &mut Wire, root: &Path) -> bool {
-        wire.cleanup(|wire| {
-            for (path, directory) in self.paths.iter().rev() {
-                if !wire.alive() {
-                    return false;
+    fn directory(&mut self, wire: &mut Wire, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
+        let metadata = wire.stat(path, cancel)?;
+        if !metadata.is_dir() || wire.realpath(path, cancel)? != path {
+            return Err(special());
+        }
+        self.entries.insert(
+            path.to_owned(),
+            Receipt {
+                metadata,
+                digest: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn verify(&self, wire: &mut Wire, cancel: &AtomicBool, deep: bool) -> io::Result<()> {
+        // Parents sort before their descendants. Never publish extra items
+        // placed in a staging folder or descend through a substituted link.
+        for (path, receipt) in &self.entries {
+            receipt.verify(wire, path, cancel, deep)?;
+            if receipt.digest.is_none() {
+                for (name, _) in wire.list(path, cancel)? {
+                    if !self.entries.contains_key(&path.join(name)) {
+                        return Err(changed());
+                    }
                 }
-                let Some(parent) = path.parent() else {
-                    return false;
-                };
-                if !parent.starts_with(root)
-                    || !wire.realpath(parent, &CLEANUP).is_ok_and(|p| p == parent)
-                {
-                    continue;
-                }
-                let _ = wire.discard(path, *directory);
             }
-            wire.discard(root, true).is_ok()
+        }
+        Ok(())
+    }
+
+    fn discard(&self, wire: &mut Wire, root: &Path) -> bool {
+        if !self.entries.contains_key(root) {
+            return false;
+        }
+        // Keep cleanup within the existing wire deadline. When verification
+        // cannot finish, preserve the stage and report it for manual recovery.
+        wire.cleanup(|wire| {
+            self.verify(wire, &CLEANUP, false)?;
+            for (path, receipt) in self.entries.iter().rev() {
+                let parent = path.parent().ok_or_else(changed)?;
+                if wire.realpath(parent, &CLEANUP)? != parent {
+                    return Err(changed());
+                }
+                receipt.verify(wire, path, &CLEANUP, true)?;
+                wire.discard(path, receipt.digest.is_none())?;
+            }
+            Ok(())
         })
+        .is_ok()
     }
 }
 
 struct Transfer<'a> {
     wire: &'a mut Wire,
     cancel: &'a AtomicBool,
-    progress: &'a mut dyn FnMut(u64, u64, usize),
+    progress: &'a mut dyn FnMut(u64, u64, usize, usize),
+    published: usize,
+    paused: Option<&'a AtomicBool>,
     bytes: u64,
     plan: Plan,
 }
@@ -219,6 +328,16 @@ enum DownloadMode {
 }
 
 impl Transfer<'_> {
+    fn published(&mut self) {
+        self.published += 1;
+        (self.progress)(
+            self.bytes,
+            self.plan.total,
+            self.plan.skipped,
+            self.published,
+        );
+    }
+
     fn begin(&self, remote: &Path, depth: usize) -> io::Result<()> {
         check(self.cancel)?;
         remote_entry(remote)?;
@@ -236,7 +355,12 @@ impl Transfer<'_> {
         if self.bytes > self.plan.total {
             return Err(changed());
         }
-        (self.progress)(self.bytes, self.plan.total, self.plan.skipped);
+        (self.progress)(
+            self.bytes,
+            self.plan.total,
+            self.plan.skipped,
+            self.published,
+        );
         check(self.cancel)
     }
 
@@ -337,15 +461,21 @@ impl Transfer<'_> {
         node: &Node<LocalStamp>,
     ) -> io::Result<()> {
         self.begin(remote, depth)?;
+        if self.paused.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            let folder = remote.parent().ok_or_else(changed)?;
+            pending.entries.get(folder).ok_or_else(changed)?.verify(
+                self.wire,
+                folder,
+                self.cancel,
+                false,
+            )?;
+        }
         let name = component(name)?;
         let mut input = local_source(parent, &name, node.stamp)?;
         let original = input.metadata()?;
         if original.is_dir() {
             self.wire.mkdir(remote, self.cancel)?;
-            pending.paths.push((remote.to_owned(), true));
-            if self.wire.realpath(remote, self.cancel)? != remote {
-                return Err(special());
-            }
+            pending.directory(self.wire, remote, self.cancel)?;
             for (child, data) in &node.children {
                 self.upload_one(&input, child, &remote.join(child), pending, depth + 1, data)?;
             }
@@ -353,10 +483,10 @@ impl Transfer<'_> {
             let handle = self
                 .wire
                 .open(remote, true, original.mode() & 0o100 != 0, self.cancel)?;
-            pending.paths.push((remote.to_owned(), false));
+            let mut offset = 0u64;
+            let mut hash = Sha256::new();
             let result = (|| {
                 let mut buffer = vec![0; CHUNK];
-                let mut offset = 0u64;
                 loop {
                     check(self.cancel)?;
                     let n = input.read(&mut buffer)?;
@@ -368,6 +498,7 @@ impl Transfer<'_> {
                     }
                     self.wire
                         .write(&handle, offset, &buffer[..n], self.cancel)?;
+                    hash.update(&buffer[..n]);
                     offset += n as u64;
                     self.advance(n)?;
                 }
@@ -376,13 +507,23 @@ impl Transfer<'_> {
                 }
                 Ok(())
             })();
+            // The path could have been replaced while the callback was paused.
+            // Observe the writer even after cancellation, before closing it.
+            let metadata = self.wire.cleanup(|wire| wire.fstat(&handle, &CLEANUP));
             let closed = self.wire.close(&handle);
-            result?;
-            closed?;
-            let uploaded = self.wire.stat(remote, self.cancel)?;
-            if !uploaded.is_file() || uploaded.size != Some(original.len()) {
+            let metadata = metadata?;
+            if !metadata.is_file() || metadata.size != Some(offset) {
                 return Err(invalid(crate::tr::sftp::UPLOAD_SIZE_MISMATCH.get()));
             }
+            pending.entries.insert(
+                remote.to_owned(),
+                Receipt {
+                    metadata,
+                    digest: Some(hash.finalize().into()),
+                },
+            );
+            result?;
+            closed?;
         } else {
             return Err(special());
         }
@@ -426,14 +567,22 @@ impl Sftp {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn download_with_progress(
         &self,
         sources: &[PathBuf],
         target: &Path,
         cancel: &AtomicBool,
-        progress: impl FnMut(u64, u64, usize),
+        mut progress: impl FnMut(u64, u64, usize),
     ) -> io::Result<()> {
-        self.download_selected(sources, target, cancel, progress, DownloadMode::Copy)
+        self.download_selected(
+            sources,
+            target,
+            cancel,
+            |n, t, s, _| progress(n, t, s),
+            DownloadMode::Copy,
+            None,
+        )
     }
 
     pub(crate) fn download_preview(
@@ -447,12 +596,13 @@ impl Sftp {
             &[source.to_owned()],
             target,
             cancel,
-            |bytes, _, _| {
+            |bytes, _, _, _| {
                 if bytes > 0 {
                     progress(bytes)
                 }
             },
             DownloadMode::Preview,
+            None,
         )
     }
 
@@ -461,8 +611,9 @@ impl Sftp {
         sources: &[PathBuf],
         target: &Path,
         cancel: &AtomicBool,
-        mut progress: impl FnMut(u64, u64, usize),
+        mut progress: impl FnMut(u64, u64, usize, usize),
         mode: DownloadMode,
+        guard: Option<&RemoteCopy>,
     ) -> io::Result<()> {
         check(cancel)?;
         validate_sources(sources)?;
@@ -471,6 +622,12 @@ impl Sftp {
             .read(true)
             .custom_flags(DIR)
             .open(&target)?;
+        if let Some(copy) = guard {
+            let meta = parent.metadata()?;
+            if (meta.dev(), meta.ino()) != copy.local_id {
+                return Err(changed());
+            }
+        }
         for source in sources {
             check(cancel)?;
             let destination = target.join(source.file_name().unwrap());
@@ -487,12 +644,36 @@ impl Sftp {
         }
         let mut wire = self.lock(cancel)?;
         let mut plan = Plan::default();
+        if let Some(copy) = guard
+            && wire.realpath(&copy.remote, cancel)? != copy.remote
+        {
+            return Err(changed());
+        }
         let trees = plan.download(&mut wire, sources, mode, cancel)?;
-        progress(0, plan.total, plan.skipped);
+        if let Some(copy) = guard {
+            for (tree, expected) in trees.iter().zip(&copy.stamps) {
+                let stamp = tree.stamp;
+                if stamp.is_dir() != expected.directory
+                    || expected.mode.is_some_and(|m| stamp.mode != Some(m))
+                    || (!expected.directory && stamp.size != Some(expected.size))
+                    || expected.modified.is_some_and(|time| {
+                        stamp
+                            .mtime
+                            .map(|n| UNIX_EPOCH + Duration::from_secs(n as u64))
+                            != Some(time)
+                    })
+                {
+                    return Err(changed());
+                }
+            }
+        }
+        progress(0, plan.total, plan.skipped, 0);
         let mut transfer = Transfer {
             wire: &mut wire,
             cancel,
             progress: &mut progress,
+            published: 0,
+            paused: None,
             bytes: 0,
             plan,
         };
@@ -508,7 +689,13 @@ impl Sftp {
                 node,
             )?;
             check(cancel)?;
+            if let Some(copy) = guard {
+                copy.check_local()?;
+            }
             stage.publish(source.file_name().unwrap())?;
+            if guard.is_some() {
+                transfer.published();
+            }
         }
         Ok(())
     }
@@ -528,6 +715,7 @@ impl Sftp {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn upload_with_progress(
         &self,
         sources: &[PathBuf],
@@ -535,11 +723,75 @@ impl Sftp {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64, u64, usize),
     ) -> io::Result<()> {
+        self.upload_selected(
+            sources,
+            target,
+            cancel,
+            &AtomicBool::new(false),
+            |n, t, s, _| progress(n, t, s),
+            None,
+        )
+    }
+
+    pub(crate) fn queued_transfer(
+        &self,
+        copy: &RemoteCopy,
+        cancel: &AtomicBool,
+        paused: &AtomicBool,
+        progress: impl FnMut(u64, u64, usize, usize),
+    ) -> io::Result<()> {
+        check(cancel)?;
+        copy.check_local()?;
+        let root = if copy.upload {
+            &copy.local
+        } else {
+            &copy.remote
+        };
+        if copy.stamps.len() != copy.sources.len()
+            || copy.sources.iter().any(|path| path.parent() != Some(root))
+        {
+            return Err(changed());
+        }
+        if copy.upload {
+            self.upload_selected(
+                &copy.sources,
+                &copy.remote,
+                cancel,
+                paused,
+                progress,
+                Some(copy),
+            )
+        } else {
+            self.download_selected(
+                &copy.sources,
+                &copy.local,
+                cancel,
+                progress,
+                DownloadMode::Copy,
+                Some(copy),
+            )
+        }
+    }
+
+    fn upload_selected(
+        &self,
+        sources: &[PathBuf],
+        target: &Path,
+        cancel: &AtomicBool,
+        paused: &AtomicBool,
+        mut progress: impl FnMut(u64, u64, usize, usize),
+        guard: Option<&RemoteCopy>,
+    ) -> io::Result<()> {
         check(cancel)?;
         remote_path(target)?;
         validate_sources(sources)?;
         let mut wire = self.lock(cancel)?;
         let target = wire.realpath(target, cancel)?;
+        if let Some(copy) = guard
+            && copy.remote != target
+        {
+            return Err(changed());
+        }
         if !wire.stat(&target, cancel)?.is_dir() {
             return Err(invalid(crate::tr::sftp::DESTINATION_REQUIRED.get()));
         }
@@ -550,16 +802,39 @@ impl Sftp {
         }
         let mut plan = Plan::default();
         let trees = plan.upload(sources, cancel)?;
-        progress(0, plan.total, plan.skipped);
+        if let Some(copy) = guard {
+            for ((path, expected), tree) in sources.iter().zip(&copy.stamps).zip(&trees) {
+                check(cancel)?;
+                let meta = fs::symlink_metadata(path)?;
+                if !tree.stamp.matches(&meta)
+                    || Some((meta.dev(), meta.ino())) != expected.id
+                    || meta.is_dir() != expected.directory
+                    || (!expected.directory && meta.len() != expected.size)
+                    || expected
+                        .modified
+                        .is_some_and(|time| meta.modified().ok() != Some(time))
+                {
+                    return Err(changed());
+                }
+            }
+        }
+        progress(0, plan.total, plan.skipped, 0);
         let mut transfer = Transfer {
             wire: &mut wire,
             cancel,
             progress: &mut progress,
+            published: 0,
+            paused: Some(paused),
             bytes: 0,
             plan,
         };
         for (source, node) in sources.iter().zip(&trees) {
             check(cancel)?;
+            if paused.swap(false, Ordering::AcqRel)
+                && transfer.wire.realpath(&target, cancel)? != target
+            {
+                return Err(changed());
+            }
             let parent = OpenOptions::new()
                 .read(true)
                 .custom_flags(DIR)
@@ -570,12 +845,21 @@ impl Sftp {
             transfer.wire.mkdir(&stage, cancel)?;
             let mut pending = Pending::default();
             let result = (|| {
-                if transfer.wire.realpath(&stage, cancel)? != stage {
-                    return Err(special());
-                }
+                pending.directory(transfer.wire, &stage, cancel)?;
                 let item = stage.join("item");
                 transfer.upload_one(&parent, name, &item, &mut pending, 1, node)?;
-                transfer.wire.rename(&item, &target.join(name), cancel)
+                if let Some(copy) = guard {
+                    copy.check_local()?;
+                }
+                // A normal upload performs metadata checks only. Read back the
+                // exact bytes when a user pause exposed this stage for longer.
+                pending.verify(transfer.wire, cancel, paused.load(Ordering::Acquire))?;
+                transfer
+                    .wire
+                    .rename_checked(&item, &target.join(name), cancel, |wire| {
+                        pending.entries[&stage].verify(wire, &stage, cancel, false)?;
+                        pending.entries[&item].verify(wire, &item, cancel, false)
+                    })
             })();
             if let Err(error) = result {
                 if !pending.discard(transfer.wire, &stage) {
@@ -589,15 +873,31 @@ impl Sftp {
                 }
                 return Err(error);
             }
-            if transfer
-                .wire
-                .cleanup(|wire| wire.discard(&stage, true))
-                .is_err()
-            {
+            let cleaned = transfer.wire.cleanup(|wire| {
+                pending.entries[&stage].verify(wire, &stage, &CLEANUP, false)?;
+                wire.discard(&stage, true)
+            });
+            // A progress callback may pause. Clean up first, then account for
+            // the successful rename even if removing the empty stage failed.
+            if guard.is_some() {
+                transfer.published();
+            }
+            if cleaned.is_err() {
                 return Err(io::Error::other(crate::tr::sftp::cleanup_failed(
                     &stage.display(),
                 )));
             }
+        }
+        Ok(())
+    }
+}
+
+impl RemoteCopy {
+    fn check_local(&self) -> io::Result<()> {
+        if crate::operations::volume::identity(&self.local)? != self.local_id {
+            return Err(io::Error::other(
+                crate::tr::operations::DESTINATION_REPLACED.get(),
+            ));
         }
         Ok(())
     }

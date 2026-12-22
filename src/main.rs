@@ -39,6 +39,7 @@ mod shell;
 mod shortcuts;
 mod terminal;
 mod theme;
+mod transfers;
 mod ui;
 mod tr {
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));

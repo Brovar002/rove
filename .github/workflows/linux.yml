@@ -16,10 +16,14 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    # Link and run against the oldest glibc supported by the preview.
+    container:
+      image: rust:1-bookworm
+      # Reap orphaned PTY children after their shell exits.
+      options: --init
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
-      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@v6
@@ -28,18 +32,22 @@ jobs:
 
       - name: Install Linux build and test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake pkg-config libarchive-dev libarchive-tools \
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential binutils clang cmake pkg-config libarchive-dev libarchive-tools \
             libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libx11-xcb-dev libssl-dev libzstd-dev libvulkan-dev openssh-sftp-server \
             zip unzip xz-utils bzip2 zsh git python3
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          cargo fetch --locked
+          useradd --create-home --shell /bin/bash rove-test
+          rustup component add rustfmt clippy
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 
       - name: Check formatting, lint and run tests
         env:
+          # Exercise filesystem permissions as an ordinary desktop user.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: runuser -u rove-test --
           CARGO_NET_OFFLINE: 'true'
         run: |
           export project_dir="$PWD"

@@ -4,28 +4,13 @@ use super::{Job, Rove};
 use crate::{files::human_size, kit, tr::remote as text};
 use gpui::{Context, Timer};
 use std::sync::{Arc, atomic::Ordering};
-use std::time::{Duration, Instant};
-
-pub(super) struct Plan {
-    total: u64,
-    skipped: usize,
-    started: Instant,
-}
+use std::time::Duration;
 
 impl Job {
-    pub(super) fn record(&self, done: u64, total: u64, skipped: usize) {
-        self.plan.get_or_init(|| Plan {
-            total,
-            skipped,
-            started: Instant::now(),
-        });
-        self.bytes.store(done, Ordering::Relaxed);
-    }
-
     pub(super) fn observe_progress(self: &Arc<Self>, cx: &mut Context<Rove>) {
         let tick = self.clone();
         cx.spawn(async move |view, cx| {
-            let mut last = (0, None);
+            let mut last = 0;
             loop {
                 Timer::after(Duration::from_millis(100)).await;
                 let active = view.update(cx, |this, cx| {
@@ -37,11 +22,7 @@ impl Job {
                     {
                         return false;
                     }
-                    // Refresh an average rate even if the transfer has stalled.
-                    let state = (
-                        tick.bytes.load(Ordering::Relaxed),
-                        tick.plan.get().map(|plan| plan.started.elapsed().as_secs()),
-                    );
+                    let state = tick.bytes.load(Ordering::Relaxed);
                     if state != last {
                         last = state;
                         cx.notify();
@@ -56,29 +37,12 @@ impl Job {
         .detach();
     }
 
-    pub(super) fn summary(&self, title: &str) -> String {
-        match self.plan.get() {
-            Some(plan) if plan.skipped != 0 => text::TransferSkipped {
-                title: &title,
-                count: &plan.skipped,
-            }
-            .render(),
-            _ => text::done(&title),
-        }
-    }
-
-    pub(super) fn status(&self, transfer: bool) -> (String, Option<f32>) {
+    pub(super) fn status(&self) -> (String, Option<f32>) {
         if self.cancel.load(Ordering::Acquire) {
             return (text::STOPPING.get().into(), None);
         }
         let done = self.bytes.load(Ordering::Relaxed);
-        if let Some(plan) = self.plan.get() {
-            let (label, fraction) = describe(done, plan.total, plan.started.elapsed());
-            return (label, Some(fraction));
-        }
-        let label = if transfer {
-            text::MEASURING.get().into()
-        } else if done != 0 {
+        let label = if done != 0 {
             text::transferred(&human_size(done))
         } else {
             text::WORKING.get().into()
@@ -87,7 +51,7 @@ impl Job {
     }
 }
 
-fn describe(done: u64, total: u64, elapsed: Duration) -> (String, f32) {
+pub(crate) fn describe(done: u64, total: u64, elapsed: Duration) -> (String, f32) {
     // All bytes may have arrived before the final rename has been confirmed.
     if done >= total {
         return (text::PUBLISHING.get().into(), 1.);
@@ -115,14 +79,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transfer_status_distinguishes_scan_empty_publish_and_cancellation() {
+    fn preview_status_tracks_cancellation() {
         let job = Job::default();
-        assert_eq!(job.status(true), (text::MEASURING.get().into(), None));
-        job.record(0, 0, 2);
-        assert_eq!(job.status(true), (text::PUBLISHING.get().into(), Some(1.0)));
-        assert!(job.summary("test").contains('2'));
+        assert_eq!(job.status(), (text::WORKING.get().into(), None));
         job.cancel.store(true, Ordering::Release);
-        assert_eq!(job.status(true), (text::STOPPING.get().into(), None));
+        assert_eq!(job.status(), (text::STOPPING.get().into(), None));
     }
 
     #[test]

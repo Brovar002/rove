@@ -54,7 +54,8 @@ The table uses macOS shortcuts. On Linux, use **Ctrl** for Command and **Alt** f
 | `Ctrl Q` · `F3` · `F4` | Preview in the other pane, view or edit |
 | `⌘P` · `⌘K` | Find a file or search for a command in either language |
 | `⌘⇧S` · `⌘I` | Open SFTP connections or change permissions on a remote item |
-| `⌘G` · `⌘⇧T` | Review local Git changes or open the terminal |
+| `F12` | Pause a transfer, reorder the queue or inspect [recent operations](docs/guide.md#background-operations) |
+| `⌘G` · `⌘⇧T` | Review local Git changes or open a local or [SSH terminal](docs/guide.md#ssh-terminals) |
 | `⌘,` | Choose Arch, Dusk or Pine, change the language or remap function keys |
 
 Some Mac keyboards require `Fn` for function keys. You can also click the function bar or right-click a row. [All shortcuts →](docs/guide.md#keyboard-reference)
@@ -65,7 +66,7 @@ Some Mac keyboards require `Fn` for function keys. You can also click the functi
 
 ## Work in context
 
-- **Compare two trees.** Inspect content differences with `⌘⇧D`, then review a [one-way sync plan](docs/guide.md#compare-and-sync). Browse and extract [ZIP and TAR archives](docs/guide.md#archives) from the same panes.
+- **Compare two trees.** Inspect content differences with `⌘⇧D`. Review a one-way sync with `⌘⇧Y` between local folders or [over SFTP](docs/guide.md#sync-with-an-sftp-folder). Browse and extract [ZIP and TAR archives](docs/guide.md#archives) from the same panes.
 - **Edit on a server.** Save an [SFTP profile](docs/guide.md#sftp), open a UTF-8 file with `F4` and save with `⌘S`. Rove keeps the previous version on the server. After a disconnect, review the destination before retrying.
 - **Stay in the repository.** Review [Git changes](docs/guide.md#local-git) by hunk, inspect history and resolve conflicts. Record [panel macros](docs/guide.md#custom-commands-and-macros) or run a command in the [active folder](docs/guide.md#command-line-and-terminal).
 - **Review an agent's work.** Select local files and press `⌘⇧A`. Give Codex or Claude Code a working copy, compare its edits and choose which hunks to apply. A [workflow](docs/agents.md#choose-a-workflow) can have one agent implement a change and the other review it.

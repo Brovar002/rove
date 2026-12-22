@@ -1,5 +1,14 @@
 use super::*;
 use crate::terminal::TerminalLaunch;
+use crate::workflow::TerminalTab;
+
+fn session_location(tab: &TerminalTab, home: &Path) -> String {
+    if let Some(host) = &tab.target.ssh {
+        format!("{}  {}", host.authority, clean(&tab.target.directory))
+    } else {
+        caption(&tab.target.directory, home)
+    }
+}
 
 const MIN_HEIGHT: f32 = 142.;
 fn dock_height(preferred: f32, viewport: Pixels) -> f32 {
@@ -68,30 +77,39 @@ impl Rove {
                     .children(self.terminals.iter().enumerate().map(|(index, tab)| {
                         let view = tab.view.read(cx);
                         let current = self.active_terminal == index;
-                        let exited = view.exited;
+                        let exited = view.exit.is_some();
+                        let exit_code = view.exit.and_then(crate::terminal::TerminalExit::code);
                         let close_hint = if exited {
                             tr::common::CLOSE_TAB.get()
                         } else {
                             tr::workflow::CLOSE_SESSION_HINT.get()
                         };
-                        let title = if view.title.is_empty() {
-                            crate::platform::process::shell_name()
+                        let path = session_location(tab, &self.home);
+                        let ssh = tab.target.ssh.as_ref();
+                        let label = if let Some(host) = ssh {
+                            format!(
+                                "{}  {}",
+                                tr::ssh::LABEL.get(),
+                                fit_name(&host.authority, 22)
+                            )
+                        } else if view.title.is_empty()
+                            || tab.label == crate::platform::process::shell_name()
+                        {
+                            let directory = &tab.target.directory;
+                            let subtitle = directory
+                                .file_name()
+                                .unwrap_or(directory.as_os_str())
+                                .to_string_lossy();
+                            format!(
+                                "{}  {}",
+                                crate::platform::process::shell_name(),
+                                fit_name(&subtitle, 16)
+                            )
                         } else {
-                            &tab.label
-                        };
-                        let path = caption(&tab.directory, &self.home);
-                        let subtitle = tab
-                            .directory
-                            .file_name()
-                            .unwrap_or(tab.directory.as_os_str())
-                            .to_string_lossy();
-                        let label = if title == crate::platform::process::shell_name() {
-                            format!("{}  {}", title, fit_name(&subtitle, 16))
-                        } else {
-                            fit_name(title, 25)
+                            fit_name(&tab.label, 25)
                         };
                         let status = if exited {
-                            view.exit_code.map_or_else(
+                            exit_code.map_or_else(
                                 || tr::workflow::ENDED.get().to_owned(),
                                 |code| tr::workflow::exit_code(&code),
                             )
@@ -128,8 +146,18 @@ impl Rove {
                                 )
                             })
                             .child(glyph(
-                                Icon::Terminal,
-                                if current && focused { ACCENT } else { MUTED },
+                                if ssh.is_some() {
+                                    Icon::Server
+                                } else {
+                                    Icon::Terminal
+                                },
+                                if ssh.is_some() && !exited {
+                                    GREEN
+                                } else if current && focused {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                },
                             ))
                             .child(
                                 div()
@@ -147,7 +175,7 @@ impl Rove {
                                     div()
                                         .flex_none()
                                         .text_size(px(10.5))
-                                        .text_color(rgb(if view.exit_code == Some(0) {
+                                        .text_color(rgb(if exit_code == Some(0) {
                                             GREEN
                                         } else {
                                             RED
@@ -183,7 +211,11 @@ impl Rove {
                 icon_button(
                     "new-terminal-session",
                     Icon::Plus,
-                    tr::workflow::NEW_SESSION_HINT.get(),
+                    if self.panes[self.active].tab().remote.is_some() {
+                        tr::ssh::NEW_HINT.get()
+                    } else {
+                        tr::workflow::NEW_SESSION_HINT.get()
+                    },
                 )
                 .on_click(
                     cx.listener(|this, _, w, cx| this.open_terminal(TerminalLaunch::Shell, w, cx)),
@@ -236,7 +268,7 @@ impl Rove {
                             cx.new(|_| Tip(tr::workflow::HIDE_TERMINAL_HINT.get().into()))
                                 .into()
                         })
-                        .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.hide_terminal(w, cx))),
                 )
             })
     }
@@ -290,12 +322,16 @@ impl Rove {
             })
             .child(self.session_strip(focused, cx));
         if let Some(tab) = self.terminals.get(self.active_terminal) {
-            let path = caption(&tab.directory, &self.home);
+            let path = session_location(tab, &self.home);
+            let session_id = tab.view.entity_id();
             let session = tab.view.read(cx);
-            let status = if session.exited {
-                tr::workflow::SESSION_ENDED.get()
-            } else {
-                tr::workflow::STARTED_IN.get()
+            let remote = tab.target.ssh.is_some();
+            let retry = remote && session.exit.is_some();
+            let status: SharedString = match (remote, session.exit) {
+                (true, Some(exit)) => exit.ssh_status().into(),
+                (true, None) => tr::ssh::LABEL.get().into(),
+                (false, Some(_)) => tr::workflow::SESSION_ENDED.get().into(),
+                (false, None) => tr::workflow::STARTED_IN.get().into(),
             };
             panel = panel
                 .child(
@@ -320,24 +356,45 @@ impl Rove {
                         .bg(rgb(BASE))
                         .border_t_1()
                         .border_color(rgb(SOFT))
-                        .child(div().flex_none().child(status))
+                        .child(
+                            div()
+                                .flex_none()
+                                .when(remote, |v| {
+                                    let warning =
+                                        session.exit.is_some_and(|exit| exit.code() != Some(0));
+                                    v.text_color(rgb(if warning { GOLD } else { GREEN }))
+                                })
+                                .child(status),
+                        )
                         .child(compact("terminal-cwd", path, 48))
-                        .child(key(hotkey!(alt, "↵")))
-                        .child(if expanded {
-                            tr::workflow::RESTORE_PANES.get()
-                        } else {
-                            tr::workflow::EXPAND.get()
+                        .when(retry, |v| {
+                            v.child(
+                                button("ssh-reconnect", Tone::Quiet)
+                                    .child(glyph(Icon::Refresh, ACCENT))
+                                    .child(tr::ssh::RECONNECT.get())
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.reconnect_terminal(session_id, w, cx)
+                                    })),
+                            )
                         })
-                        .when(self.terminals.len() > 1, |s| {
-                            s.child(key(hotkey!(control, "Tab")))
-                                .child(tr::workflow::SWITCH.get())
+                        .when(!retry, |v| {
+                            v.child(key(hotkey!(alt, "↵")))
+                                .child(if expanded {
+                                    tr::workflow::RESTORE_PANES.get()
+                                } else {
+                                    tr::workflow::EXPAND.get()
+                                })
+                                .when(self.terminals.len() > 1, |s| {
+                                    s.child(key(hotkey!(control, "Tab")))
+                                        .child(tr::workflow::SWITCH.get())
+                                })
+                                .child(key(if cfg!(target_os = "linux") {
+                                    "Ctrl+Shift+N"
+                                } else {
+                                    "⌘T"
+                                }))
+                                .child(tr::common::NEW_ACTION.get())
                         })
-                        .child(key(if cfg!(target_os = "linux") {
-                            "Ctrl+Shift+N"
-                        } else {
-                            "⌘T"
-                        }))
-                        .child(tr::common::NEW_ACTION.get())
                         .child(key(hotkey!("⌘", "Ctrl+Shift+", "W")))
                         .child(tr::common::CLOSE.get()),
                 );

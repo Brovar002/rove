@@ -91,11 +91,11 @@ fn detail_cell(width: f32, text: String, color: u32) -> Div {
         .child(div().w_full().text_right().truncate().child(text))
 }
 
-fn split_path_label(display: String, active: bool) -> Div {
-    let (parent, folder) = display.rsplit_once('/').map_or_else(
-        || (String::new(), display.clone()),
-        |(parent, folder)| (format!("{parent}/"), folder.to_owned()),
-    );
+fn split_path_label(path: &Path, active: bool) -> Div {
+    // The tab names the server. Keep the final slash with the folder so that
+    // clipping a long prefix cannot join two names into a different path.
+    let mut parent = crate::workflow_ui::clean(path);
+    let folder = parent.split_off(parent.rfind('/').unwrap_or(0));
     div()
         .min_w_0()
         .flex()
@@ -365,7 +365,7 @@ impl Rove {
                                     .text_color(rgb(0x83cdbb))
                                     .child("SFTP"),
                             )
-                            .child(split_path_label(remote.location(), self.active == pane))
+                            .child(split_path_label(&remote.directory, self.active == pane))
                     })
                     .when(tab.archive.is_none() && tab.remote.is_none(), |row| {
                         row.child(self.breadcrumbs(pane, cx))
@@ -1073,7 +1073,7 @@ impl Rove {
     }
 
     fn command_palette(&self, height: Pixels, cx: &Context<Self>) -> impl IntoElement {
-        let commands: Vec<_> = commands(&self.command_query, &self.places.shortcuts).collect();
+        let commands: Vec<_> = self.palette_commands().collect();
         div()
             .id("command-overlay")
             .absolute()
@@ -1268,7 +1268,9 @@ impl Render for Rove {
             .line_height(px(22.))
             .text_color(rgb(TEXT))
             .bg(rgb(BASE))
-            .key_context(if self.file_menu.is_some() {
+            .key_context(if self.transfers.open() {
+                "RoveTransfers"
+            } else if self.file_menu.is_some() {
                 "RovePopup"
             } else if self.commands_open {
                 "RovePaletteShell"
@@ -1277,6 +1279,9 @@ impl Render for Rove {
             } else {
                 "Rove"
             })
+            .on_action(cx.listener(|this, _: &ShowTransfers, window, cx| {
+                this.execute(Command::Transfers, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &UserCommands, window, cx| {
                 this.execute(Command::UserCommands, window, cx)
             }))
@@ -1590,9 +1595,14 @@ impl Render for Rove {
                     .when(self.recovery.visible(), |view| {
                         view.child(self.recovery_strip(cx))
                     })
-                    .when(self.panes[self.active].tab().remote.is_some(), |view| {
-                        view.child(self.remote_bar(cx))
-                    })
+                    .when(
+                        self.panes[self.active]
+                            .tab()
+                            .remote
+                            .as_ref()
+                            .is_some_and(|tab| !self.terminal_visible || tab.issue.is_some()),
+                        |view| view.child(self.remote_bar(cx)),
+                    )
                     .when(
                         self.panes[self.active].tab().archive.is_none()
                             && !self.terminal_visible
@@ -1771,6 +1781,9 @@ impl Render for Rove {
             })
             .when(self.recovery.is_open(), |view| {
                 view.child(self.recovery_dialog(cx))
+            })
+            .when(self.transfers.open(), |element| {
+                element.child(self.transfer_panel(window, cx))
             })
             .when(self.operation_draft.is_some() || conflict, |element| {
                 element.child(self.operation_overlay(cx))

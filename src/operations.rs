@@ -1,3 +1,4 @@
+mod background;
 #[cfg(test)]
 mod crash_tests;
 pub(crate) mod journal;
@@ -77,8 +78,19 @@ pub struct Conflict {
     pub same_item: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Pause {
+    #[default]
+    Running,
+    Requested,
+    Paused,
+    Publishing,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationSnapshot {
+    pub pause: Pause,
+    pub detail: Option<String>,
     pub phase: OperationPhase,
     status: crate::i18n::Message,
     pub can_undo: bool,
@@ -87,6 +99,7 @@ pub struct OperationSnapshot {
     pub total_bytes: u64,
     /// Counts selected top-level items, including skipped and failed items.
     pub completed_items: usize,
+    pub published_items: usize,
     pub skipped_items: usize,
     /// Only committed moves consume cut intent. Skips and errors are processed too.
     pub moved_items: usize,
@@ -102,8 +115,18 @@ impl OperationSnapshot {
         self.status.get()
     }
 
+    pub(crate) fn start_error() -> Self {
+        Self {
+            status: crate::tr::operations::FINISHED_WITH_ERRORS,
+            can_undo: false,
+            ..Self::undo_error(0)
+        }
+    }
+
     pub(crate) fn undo_error(count: usize) -> Self {
         Self {
+            pause: Pause::Running,
+            detail: None,
             phase: OperationPhase::Finished,
             status: crate::tr::operations::UNDO_STOPPED,
             can_undo: true,
@@ -111,6 +134,7 @@ impl OperationSnapshot {
             completed_bytes: 0,
             total_bytes: 0,
             completed_items: count,
+            published_items: 0,
             skipped_items: 0,
             moved_items: 0,
             total_items: count,
@@ -135,6 +159,8 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    pause: AtomicBool,
+    did_pause: AtomicBool,
     cancelled: AtomicBool,
 }
 
@@ -143,6 +169,20 @@ impl Shared {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn checkpoint(&self) {
+        if !self.pause.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock();
+        while self.pause.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire) {
+            self.did_pause.store(true, Ordering::Release);
+            state.snapshot.pause = Pause::Paused;
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    // Never block between displacing an existing target and publishing its
+    // replacement. Pause only at explicit boundaries before validation.
     fn check_cancelled(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             Err(io::Error::new(
@@ -232,11 +272,22 @@ impl OperationJob {
         } else {
             request.sources.len()
         };
+        Self::spawn(total_items, move |worker| {
+            execute(request, expected, worker, &trash)
+        })
+    }
+
+    fn spawn(
+        total_items: usize,
+        work: impl FnOnce(&Shared) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 journal: journal::Batch::default(),
                 archive_paths: None,
                 snapshot: OperationSnapshot {
+                    pause: Pause::Running,
+                    detail: None,
                     phase: OperationPhase::Preparing,
                     status: crate::tr::common::PREPARING,
                     can_undo: false,
@@ -244,6 +295,7 @@ impl OperationJob {
                     completed_bytes: 0,
                     total_bytes: 0,
                     completed_items: 0,
+                    published_items: 0,
                     skipped_items: 0,
                     moved_items: 0,
                     total_items,
@@ -257,15 +309,16 @@ impl OperationJob {
                 next_conflict: 0,
             }),
             wake: Condvar::new(),
+            pause: AtomicBool::new(false),
+            did_pause: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
         });
         let worker = shared.clone();
         std::thread::Builder::new()
             .name("rove-file-operation".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    execute(request, expected, &worker, &trash)
-                }));
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&worker)));
                 match result {
                     Ok(Err(error)) if error.kind() != io::ErrorKind::Interrupted => {
                         worker.error(volume::describe(&error))
@@ -276,14 +329,15 @@ impl OperationJob {
                 let mut state = worker.lock();
                 state.snapshot.cancelled = worker.cancelled.load(Ordering::Acquire);
                 state.snapshot.finished = true;
+                state.snapshot.pause = Pause::Running;
                 state.snapshot.conflict = None;
                 state.snapshot.phase = OperationPhase::Finished;
                 state.journal.finish();
                 state.snapshot.can_undo = state.journal.len() > 0;
-                state.snapshot.status = if state.snapshot.cancelled {
-                    crate::tr::common::CANCELLED
-                } else if !state.snapshot.errors.is_empty() {
+                state.snapshot.status = if !state.snapshot.errors.is_empty() {
                     crate::tr::operations::FINISHED_WITH_ERRORS
+                } else if state.snapshot.cancelled {
+                    crate::tr::common::CANCELLED
                 } else if state.snapshot.skipped_items > 0 {
                     crate::tr::operations::SKIPPED
                 } else {
@@ -342,10 +396,35 @@ impl OperationJob {
         }
     }
 
+    pub(crate) fn toggle_pause(&self) {
+        let mut state = self.shared.lock();
+        if state.snapshot.finished
+            || state.snapshot.conflict.is_some()
+            || state.snapshot.pause == Pause::Publishing
+            || self.shared.cancelled.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let pause = !self.shared.pause.load(Ordering::Acquire);
+        self.shared.pause.store(pause, Ordering::Release);
+        state.snapshot.pause = if pause {
+            Pause::Requested
+        } else {
+            Pause::Running
+        };
+        self.shared.wake.notify_all();
+    }
+
     pub fn cancel(&self) {
         // Share the predicate mutex with Condvar::wait to avoid a lost cancellation wakeup.
-        let _state = self.shared.lock();
+        let mut state = self.shared.lock();
         self.shared.cancelled.store(true, Ordering::Release);
+        if state.snapshot.finished {
+            return;
+        }
+        state.snapshot.cancelled = true;
+        self.shared.pause.store(false, Ordering::Release);
+        state.snapshot.pause = Pause::Running;
         self.shared.wake.notify_all();
     }
 }
@@ -494,16 +573,18 @@ fn prepare_sources(
         .transpose()?
         .map(|metadata| metadata.dev());
     for path in paths {
+        shared.checkpoint();
         shared.check_cancelled()?;
-        let expected = if matches!(kind, OperationKind::Move | OperationKind::Trash) {
-            Some(
-                source_ids
-                    .and_then(|ids| ids.get(&path))
-                    .ok_or_else(|| invalid(crate::tr::operations::STALE_SELECTION.get()))?,
-            )
-        } else {
-            None
-        };
+        let expected =
+            if source_ids.is_some() || matches!(kind, OperationKind::Move | OperationKind::Trash) {
+                Some(
+                    source_ids
+                        .and_then(|ids| ids.get(&path))
+                        .ok_or_else(|| invalid(crate::tr::operations::STALE_SELECTION.get()))?,
+                )
+            } else {
+                None
+            };
         normalized.push((normalize_entry(&path)?, expected));
     }
     // Path ordering compares whole components, so an ancestor immediately
@@ -517,6 +598,7 @@ fn prepare_sources(
     }
     let mut sources = Vec::with_capacity(normalized.len());
     for (path, expected) in normalized {
+        shared.checkpoint();
         shared.check_cancelled()?;
         shared.lock().snapshot.current_path = Some(path.clone());
         let root = fingerprint(&path)?;
@@ -615,6 +697,7 @@ fn execute(
             &request.sources,
             &shared.cancelled,
             |done, total| {
+                shared.checkpoint();
                 let mut state = shared.lock();
                 state.snapshot.completed_bytes = done;
                 state.snapshot.total_bytes = total;
@@ -687,9 +770,13 @@ fn execute(
         state.snapshot.status = crate::tr::operations::IN_PROGRESS;
     }
     for source in sources {
+        shared.checkpoint();
         shared.check_cancelled()?;
         shared.lock().snapshot.current_path = Some(source.path.clone());
-        let byte_start = shared.lock().snapshot.completed_bytes;
+        let (byte_start, skipped_before) = {
+            let state = shared.lock();
+            (state.snapshot.completed_bytes, state.snapshot.skipped_items)
+        };
         let result = if request.kind == OperationKind::Trash {
             ensure_source_unchanged(&source, shared)
                 .and_then(|_| trash(&source.path))
@@ -703,6 +790,7 @@ fn execute(
                 trash,
             )
         };
+        let success = result.is_ok();
         if let Err(error) = result {
             if error.kind() == io::ErrorKind::Interrupted {
                 return Err(error);
@@ -718,6 +806,9 @@ fn execute(
             shared.error(format!("{} — {error}", source.path.display()));
         }
         let mut state = shared.lock();
+        if success && state.snapshot.skipped_items == skipped_before {
+            state.snapshot.published_items += 1;
+        }
         state.snapshot.completed_items += 1;
         state.snapshot.completed_bytes = byte_start.saturating_add(source.bytes);
     }
@@ -761,7 +852,14 @@ fn pack_archive(
     let mut snapshots = Vec::new();
     for path in &request.sources {
         shared.check_cancelled()?;
+        let original = path;
         let path = normalize_entry(path)?;
+        if let Some(ids) = &request.source_ids {
+            let stamp = fingerprint(&path)?;
+            if ids.get(original) != Some(&(stamp.device, stamp.inode)) {
+                return Err(invalid(crate::tr::operations::STALE_SELECTION.get()));
+            }
+        }
         if path.parent() != Some(base) || path == destination {
             return Err(invalid(archive_actions::MIXED_PARENTS.get()));
         }
@@ -1081,6 +1179,10 @@ fn transfer(
         payload
     };
 
+    // After this checkpoint the stage and source are revalidated. Publication
+    // and any rollback run to completion without a user-controlled pause.
+    shared.checkpoint();
+    shared.check_cancelled()?;
     let stamp = journal::Stamp::for_transfer(&payload, direct_move, &shared.cancelled)?;
     loop {
         shared.check_cancelled()?;
@@ -1366,6 +1468,7 @@ pub(crate) fn rename_in_place(
 
 fn copy_tree(source: &Source, destination: &Path, shared: &Shared) -> io::Result<()> {
     for (relative, expected) in &source.manifest {
+        shared.checkpoint();
         shared.check_cancelled()?;
         let from = manifest_path(&source.path, relative);
         let to = manifest_path(destination, relative);
@@ -1404,6 +1507,7 @@ fn copy_entry(from: &Path, to: &Path, mode: copy::Mode, shared: &Shared) -> io::
     let before = shared.lock().snapshot.completed_bytes;
     let result = copy::run(from, to, mode, &shared.cancelled, |copied| {
         shared.lock().snapshot.completed_bytes = before.saturating_add(copied);
+        shared.checkpoint();
     });
     shared.check_cancelled()?;
     result

@@ -208,6 +208,8 @@ mod tests {
                 next_conflict: 0,
             }),
             wake: Condvar::new(),
+            pause: AtomicBool::new(false),
+            did_pause: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
         }
     }

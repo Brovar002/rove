@@ -109,6 +109,12 @@ pub(crate) fn display_path(path: &std::path::Path) -> String {
 pub(crate) struct Tip(pub SharedString);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.panel()
+    }
+}
+
+impl Tip {
+    pub(crate) fn panel(&self) -> Div {
         div()
             .px_2()
             .py_1()

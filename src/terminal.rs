@@ -1,5 +1,7 @@
 //! Interactive PTY-backed terminal view. Sessions are created only by an explicit open action.
 mod backend;
+mod ssh;
+pub(crate) use ssh::{SshHost, TerminalTarget};
 
 use crate::platform::{process, unix};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -12,7 +14,6 @@ use backend::{BACKGROUND, FOREGROUND, Session, Size as TerminalSize, color, lock
 use gpui::{prelude::*, *};
 use portable_pty::CommandBuilder;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::time::Duration;
 
 const FONT_SIZE: f32 = 12.0;
@@ -46,10 +47,26 @@ impl TerminalLaunch {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalExit {
+    Code(u32),
+    Signal,
+    Unavailable,
+}
+
+impl TerminalExit {
+    pub fn code(self) -> Option<u32> {
+        match self {
+            Self::Code(code) => Some(code),
+            Self::Signal | Self::Unavailable => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum TerminalEvent {
     TitleChanged(String),
-    Exited(Option<u32>),
+    Exited(TerminalExit),
     Error(String),
     CloseRequested,
     NewRequested,
@@ -59,8 +76,7 @@ pub enum TerminalEvent {
 pub struct TerminalView {
     pub focus_handle: FocusHandle,
     pub title: String,
-    pub exited: bool,
-    pub exit_code: Option<u32>,
+    pub exit: Option<TerminalExit>,
     session: Session,
     size: TerminalSize,
     bounds: Option<Bounds<Pixels>>,
@@ -78,38 +94,53 @@ pub struct TerminalView {
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
-    pub fn open(
-        directory: PathBuf,
+    pub(crate) fn open(
+        target: &TerminalTarget,
         launch: TerminalLaunch,
         cx: &mut App,
     ) -> Result<Entity<Self>, String> {
-        let path = process::executable_path();
-        let mut command = match launch {
-            TerminalLaunch::Shell => process::terminal_shell(),
-            TerminalLaunch::Codex => CommandBuilder::new(
-                unix::find_executable(&path, "codex")
-                    .ok_or(crate::tr::common::CODEX_NOT_FOUND.get())?,
-            ),
-            TerminalLaunch::Claude => CommandBuilder::new(
-                unix::find_executable(&path, "claude")
-                    .ok_or(crate::tr::terminal::CLAUDE_CLI_MISSING.get())?,
-            ),
+        let remote = target.ssh.is_some();
+        let mut command = if let Some(host) = &target.ssh {
+            if launch != TerminalLaunch::Shell {
+                return Err(crate::tr::workflow::TERMINAL_REQUIRES_LOCAL_FOLDER
+                    .get()
+                    .into());
+            }
+            host.command(&target.directory)?
+        } else {
+            let path = process::executable_path();
+            let mut command = match launch {
+                TerminalLaunch::Shell => process::terminal_shell(),
+                TerminalLaunch::Codex => CommandBuilder::new(
+                    unix::find_executable(&path, "codex")
+                        .ok_or(crate::tr::common::CODEX_NOT_FOUND.get())?,
+                ),
+                TerminalLaunch::Claude => CommandBuilder::new(
+                    unix::find_executable(&path, "claude")
+                        .ok_or(crate::tr::terminal::CLAUDE_CLI_MISSING.get())?,
+                ),
+            };
+            command.cwd(&target.directory);
+            command.env("PATH", path);
+            command
         };
-        command.cwd(directory);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "Rove");
         command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        command.env("PATH", path);
         let (session, notifications) = Session::spawn(command)?;
-        let initial_title = launch.label().to_owned();
+        let initial_title = target
+            .ssh
+            .as_ref()
+            .map_or_else(|| launch.label().to_owned(), |host| host.authority.clone());
         Ok(cx.new(move |cx| {
             let fallback_title = initial_title.clone();
             let updates = cx.spawn(async move |entity, cx| {
                 while notifications.recv().await.is_ok() {
                     let updated = entity.update(cx, |view: &mut TerminalView, cx| {
                         let changes = std::mem::take(&mut *lock(&view.session.updates));
-                        if let Some(title) = changes.title {
+                        // Remote OSC titles must never disguise a server as a local tab.
+                        if !remote && let Some(title) = changes.title {
                             view.title = if title.is_empty() {
                                 fallback_title.clone()
                             } else {
@@ -117,10 +148,9 @@ impl TerminalView {
                             };
                             cx.emit(TerminalEvent::TitleChanged(view.title.clone()));
                         }
-                        if let Some(code) = changes.exited {
-                            view.exited = true;
-                            view.exit_code = code;
-                            cx.emit(TerminalEvent::Exited(code));
+                        if let Some(exit) = changes.exited {
+                            view.exit = Some(exit);
+                            cx.emit(TerminalEvent::Exited(exit));
                         }
                         if let Some(error) = changes.error {
                             cx.emit(TerminalEvent::Error(error));
@@ -138,14 +168,13 @@ impl TerminalView {
             });
             let quit = cx.on_app_quit(|view: &mut TerminalView, _| {
                 view.session.stop();
-                view.exited = true;
+                view.exit.get_or_insert(TerminalExit::Unavailable);
                 async {}
             });
             Self {
                 focus_handle: cx.focus_handle(),
                 title: initial_title,
-                exited: false,
-                exit_code: None,
+                exit: None,
                 session,
                 size: TerminalSize::default(),
                 bounds: None,
@@ -170,7 +199,7 @@ impl TerminalView {
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.session.stop();
-        self.exited = true;
+        self.exit.get_or_insert(TerminalExit::Unavailable);
         cx.notify();
     }
 
@@ -190,7 +219,7 @@ impl TerminalView {
     }
 
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if bytes.is_empty() || self.exited {
+        if bytes.is_empty() || self.exit.is_some() {
             return;
         }
         {
@@ -728,7 +757,7 @@ impl Element for TerminalElement {
         let cursor_visible = cursor.shape != TerminalCursorShape::Hidden
             && cursor_row >= 0
             && cursor_row < term.screen_lines() as i32
-            && !view.exited;
+            && view.exit.is_none();
         let base_color = crate::theme::value(BACKGROUND);
         let selection = content.selection;
         let mut painted = TerminalPaint {

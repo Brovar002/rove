@@ -569,6 +569,131 @@ fn preflight_rejects_changed_members_and_allows_cancellation_before_publication(
     f.assert_clean();
 }
 
+fn queued_upload(f: &Fixture, name: &str) -> crate::transfers::RemoteCopy {
+    use crate::transfers::{RemoteCopy, Source};
+    use std::os::unix::fs::MetadataExt;
+    let local = f.0.join("local");
+    let file = local.join(name);
+    let meta = fs::symlink_metadata(&file).unwrap();
+    RemoteCopy {
+        authority: "fixture.invalid".into(),
+        upload: true,
+        sources: vec![file],
+        stamps: vec![Source {
+            id: Some((meta.dev(), meta.ino())),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            mode: Some(meta.mode()),
+            directory: meta.is_dir(),
+        }],
+        local_id: crate::operations::volume::identity(&local).unwrap(),
+        local,
+        remote: f.0.join("remote"),
+    }
+}
+
+#[test]
+fn same_metadata_upload_substitution_survives_pause_or_cancellation() {
+    use std::io::Write;
+    for interrupt in [false, true] {
+        let f = Fixture::new();
+        let data = vec![2; if interrupt { CHUNK + 1 } else { 23 }];
+        fs::write(f.0.join("local/upload"), &data).unwrap();
+        let copy = queued_upload(&f, "upload");
+        let s = f.session();
+        let cancel = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+        let mut leftover = None;
+        let error = s
+            .queued_transfer(&copy, &cancel, &paused, |done, _, _, completed| {
+                assert_eq!(completed, 0);
+                if done == 0 || leftover.is_some() {
+                    return;
+                }
+                // The callback is the same point where the operation manager can
+                // suspend a worker while its upload handle remains open.
+                let stage = fs::read_dir(&copy.remote)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let item = stage.join("item");
+                let meta = fs::metadata(&item).unwrap();
+                fs::rename(&item, f.0.join("displaced")).unwrap();
+                let mut other = fs::File::create_new(&item).unwrap();
+                other.write_all(&vec![4; done as usize]).unwrap();
+                other.set_permissions(meta.permissions()).unwrap();
+                other.set_modified(meta.modified().unwrap()).unwrap();
+                leftover = Some((stage, done as usize));
+                paused.store(!interrupt, Ordering::Release);
+                cancel.store(interrupt, Ordering::Release);
+            })
+            .unwrap_err();
+        let (stage, written) = leftover.unwrap();
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(error.to_string().contains(stage.to_str().unwrap()));
+        assert!(!copy.remote.join("upload").exists());
+        assert_eq!(fs::read(stage.join("item")).unwrap(), vec![4; written]);
+        assert!(s.is_connected());
+    }
+}
+
+#[test]
+fn resumed_upload_rejects_an_extra_directory_member() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("local/tree")).unwrap();
+    fs::write(f.0.join("local/tree/file"), b"ours").unwrap();
+    let copy = queued_upload(&f, "tree");
+    let s = f.session();
+    let paused = AtomicBool::new(false);
+    let mut leftover = None;
+    let error = s
+        .queued_transfer(&copy, &GO, &paused, |done, _, _, completed| {
+            assert_eq!(completed, 0);
+            if done == 0 || leftover.is_some() {
+                return;
+            }
+            let stage = fs::read_dir(&copy.remote)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            fs::write(stage.join("item/other"), b"keep").unwrap();
+            paused.store(true, Ordering::Release);
+            leftover = Some(stage);
+        })
+        .unwrap_err();
+    let stage = leftover.unwrap();
+    assert!(error.to_string().contains(stage.to_str().unwrap()));
+    assert_eq!(fs::read(stage.join("item/other")).unwrap(), b"keep");
+    assert!(!copy.remote.join("tree").exists());
+}
+
+#[test]
+fn upload_reports_publication_after_removing_the_empty_stage() {
+    let f = Fixture::new();
+    let data = vec![5; CHUNK + 17];
+    fs::write(f.0.join("local/file"), &data).unwrap();
+    let copy = queued_upload(&f, "file");
+    let paused = AtomicBool::new(false);
+    let mut published = 0;
+    f.session()
+        .queued_transfer(&copy, &GO, &paused, |done, _, _, completed| {
+            if completed == 0 && done > 0 {
+                paused.store(true, Ordering::Release);
+            }
+            if completed != 0 {
+                published += 1;
+                f.assert_clean();
+                assert_eq!(fs::read(copy.remote.join("file")).unwrap(), data);
+            }
+        })
+        .unwrap();
+    assert_eq!(published, 1);
+}
+
 pub(crate) fn disconnect(session: &Sftp) {
     session.lock(&GO).unwrap().stop();
 }

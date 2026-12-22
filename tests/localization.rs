@@ -35,6 +35,21 @@ fn language_switch_updates_existing_labels_and_formats_named_fields() {
                 .unwrap()
                 .replace("%{count}", "23")
         );
+        let status = tr::ssh::CHECK_COMMAND.get();
+        assert_eq!(status, messages["ssh"]["check_command"]);
+        assert!(status.contains("127"));
+        assert_eq!(
+            tr::ssh::Exit {
+                host: &"test.example",
+                status: &status,
+            }
+            .render(),
+            messages["ssh"]["exit"]
+                .as_str()
+                .unwrap()
+                .replace("%{host}", "test.example")
+                .replace("%{status}", status)
+        );
         assert_eq!(
             tr::panels::ItemCounts {
                 files: &13,

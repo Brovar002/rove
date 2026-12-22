@@ -123,10 +123,14 @@ fn main() {
                 let constant = key.to_ascii_uppercase();
                 writeln!(code, "pub(crate) const {constant}: crate::i18n::Message = crate::i18n::Message::new({english:?}, {russian:?});").unwrap();
             } else {
-                let body = format!(
-                    "if crate::i18n::english() {{ format!({en_format:?}) }}
-                    else {{ format!({ru_format:?}) }}"
-                );
+                let body = if en_format == ru_format {
+                    format!("format!({en_format:?})")
+                } else {
+                    format!(
+                        "if crate::i18n::english() {{ format!({en_format:?}) }}
+                        else {{ format!({ru_format:?}) }}"
+                    )
+                };
                 if fields.len() == 1 {
                     let field = fields.first().unwrap();
                     writeln!(code, "pub(crate) fn {key}({field}: &dyn std::fmt::Display) -> String {{ {body} }}").unwrap();

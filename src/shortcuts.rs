@@ -206,10 +206,11 @@ impl Shortcut {
         let local = !archive && !remote;
         match self {
             Self::Rename | Self::CreateDirectory if archive => None,
-            Self::Terminal if remote => None,
+            Self::Terminal if remote => Some(tr::ssh::LABEL.get()),
             Self::Edit | Self::Trash if archive => None,
             Self::Jump | Self::Search | Self::SideView | Self::Git | Self::Agents if !local => None,
-            Self::Move | Self::Compare if !local || sending || other.archive.is_some() => None,
+            Self::Move if !local || sending || other.archive.is_some() => None,
+            Self::Compare if archive || other.archive.is_some() || (remote && sending) => None,
             Self::Rename if !remote && tab.selection.len() > 1 => {
                 Some(tr::shortcuts::BATCH_RENAME.get())
             }

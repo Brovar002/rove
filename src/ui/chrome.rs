@@ -215,22 +215,30 @@ impl Rove {
                             })),
                     )
                     .child(drag_space())
-                    .when(!remote, |v| {
-                        v.child(
-                            tool(
-                                "open-terminal",
-                                Icon::Terminal,
-                                tr::panels::TERMINAL_HINT.get(),
-                                if self.terminal_visible {
-                                    ACCENT
-                                } else {
-                                    DIRECTORY
-                                },
-                            )
-                            .when(wide, |s| s.child(tr::common::TERMINAL.get()))
-                            .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
+                    .child(
+                        tool(
+                            "open-terminal",
+                            Icon::Terminal,
+                            if remote {
+                                tr::ssh::OPEN_HINT.get()
+                            } else {
+                                tr::panels::TERMINAL_HINT.get()
+                            },
+                            if self.terminal_visible {
+                                ACCENT
+                            } else {
+                                DIRECTORY
+                            },
                         )
-                    })
+                        .when(wide || remote, |s| {
+                            s.child(if remote {
+                                tr::ssh::LABEL.get()
+                            } else {
+                                tr::common::TERMINAL.get()
+                            })
+                        })
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
+                    )
                     .when(local, |v| {
                         v.child(
                             tool("open-git", Icon::Git, tr::panels::GIT_HINT.get(), DIRECTORY)
@@ -275,6 +283,21 @@ impl Rove {
                             )
                         })
                         .on_click(cx.listener(|this, _, w, cx| this.show_commands(w, cx))),
+                    )
+                    .child(
+                        tool(
+                            "show-transfers",
+                            Icon::Clock,
+                            tr::transfers::OPEN_HINT.get(),
+                            if self.operation_job.is_some() {
+                                ACCENT
+                            } else {
+                                MUTED
+                            },
+                        )
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.execute(Command::Transfers, w, cx)),
+                        ),
                     )
                     .child(
                         tool(

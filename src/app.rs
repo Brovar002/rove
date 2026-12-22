@@ -1,10 +1,11 @@
 mod history;
-use crate::everyday::{QueuedOperation, RenameDraft};
+use crate::everyday::RenameDraft;
 use crate::files::{self, FileEntry};
 use crate::input::{InputEvent, TextInput};
 use crate::operations::{OperationJob, OperationKind, OperationSnapshot};
 use crate::session::{SavedSort, SessionState, SessionWriter, WindowState};
 use crate::shell::ShellJob;
+use crate::transfers::{Manager, Pending};
 use crate::viewer::FileViewer;
 use crate::workflow::{OperationDraft, TerminalTab};
 use gpui::{
@@ -28,6 +29,7 @@ actions!(
         RecordMacro,
         PlayMacro,
         QuickJump,
+        ShowTransfers,
         SidePreview,
         UndoFiles,
         StarFolder,
@@ -144,6 +146,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("secondary-shift-a", OpenCodex, manager),
         KeyBinding::new("secondary-p", QuickJump, files),
         KeyBinding::new("ctrl-q", SidePreview, files),
+        KeyBinding::new("f12", ShowTransfers, manager),
         KeyBinding::new("secondary-z", UndoFiles, files),
         KeyBinding::new("secondary-d", StarFolder, files),
         KeyBinding::new("secondary-b", OpenPlaces, files),
@@ -328,6 +331,7 @@ pub(crate) fn update_menus(cx: &mut App) {
                 MenuItem::action(crate::tr::panels::SORT_BY_DATE.get(), SortModified),
                 MenuItem::separator(),
                 MenuItem::action(crate::tr::common::COMMANDS.get(), ShowCommands),
+                MenuItem::action(crate::tr::transfers::TITLE.get(), ShowTransfers),
                 MenuItem::action(crate::tr::automation::TITLE.get(), UserCommands),
                 MenuItem::action(crate::tr::automation::RECORD_MENU.get(), RecordMacro),
                 MenuItem::action(crate::tr::automation::PLAY_MENU.get(), PlayMacro),
@@ -1029,6 +1033,7 @@ pub(crate) enum Command {
     RecordMacro,
     PlayMacro,
     Recovery,
+    Transfers,
     Jump,
     SideView,
     Undo,
@@ -1100,6 +1105,14 @@ pub(crate) fn commands(
     query: &str,
     keys: &crate::shortcuts::Shortcuts,
 ) -> impl Iterator<Item = (Command, &'static str, &'static str)> + use<> {
+    command_list(query, keys, false)
+}
+
+fn command_list(
+    query: &str,
+    keys: &crate::shortcuts::Shortcuts,
+    remote: bool,
+) -> impl Iterator<Item = (Command, &'static str, &'static str)> + use<> {
     let query = query.trim().to_lowercase();
     let shortcut = key_search(&query);
     let keys = keys.clone();
@@ -1115,6 +1128,7 @@ pub(crate) fn commands(
             crate::tr::panels::UNDO_FILE_OPERATION,
             hotkey!(primary, "Z"),
         ),
+        (Command::Transfers, crate::tr::transfers::TITLE, "F12"),
         (Command::Recovery, crate::tr::recovery_ui::COMMAND, ""),
         (
             Command::UserCommands,
@@ -1224,7 +1238,11 @@ pub(crate) fn commands(
         (Command::Trash, crate::tr::panels::MOVE_TO_TRASH, "F8"),
         (
             Command::Terminal,
-            crate::tr::panels::OPEN_TERMINAL,
+            if remote {
+                crate::tr::ssh::COMMAND
+            } else {
+                crate::tr::panels::OPEN_TERMINAL
+            },
             "Ctrl `",
         ),
         (
@@ -1334,7 +1352,8 @@ pub(crate) struct Rove {
     pub operation_draft: Option<OperationDraft>,
     pub operation_error: Option<String>,
     pub operation_snapshot: Option<OperationSnapshot>,
-    pub operation_queue: VecDeque<QueuedOperation>,
+    pub operation_queue: VecDeque<Pending>,
+    pub transfers: Manager,
     pub file_clipboard: crate::file_clipboard::FileClipboard,
     pub cut_in_progress: Option<isize>,
     pub rename: Option<RenameDraft>,
@@ -1474,6 +1493,8 @@ impl Rove {
             }),
         );
         subscriptions.push(cx.on_app_quit(|this, _| {
+            this.quitting = true;
+            this.operation_queue.clear();
             this.stop_remote();
             this.live.stop();
             for client in this.ai.stop_for_quit() {
@@ -1589,8 +1610,7 @@ impl Rove {
                     }
                     InputEvent::Submitted(_) => {
                         if let Some((command, _, _)) =
-                            commands(&this.command_query, &this.places.shortcuts)
-                                .nth(this.command_index)
+                            this.palette_commands().nth(this.command_index)
                         {
                             this.execute(command, window, cx);
                         }
@@ -1627,6 +1647,7 @@ impl Rove {
             operation_error: None,
             operation_snapshot: None,
             operation_queue: VecDeque::new(),
+            transfers: Manager::default(),
             file_clipboard: Default::default(),
             cut_in_progress: None,
             rename_input,
@@ -1697,6 +1718,9 @@ impl Rove {
         reveal: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        if self.keep_connection(pane, self.panes[pane].active_tab, cx) {
+            return;
+        }
         self.active = pane;
         self.panes[pane].editing_path = false;
         self.panes[pane].filter_visible = false;
@@ -1952,6 +1976,9 @@ impl Rove {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.keep_connection(pane, index, cx) {
+            return;
+        }
         let state = &mut self.panes[pane];
         if !remove_tab(&mut state.tabs, &mut state.active_tab, index) {
             return;
@@ -2046,6 +2073,16 @@ impl Rove {
         cx.notify();
     }
 
+    pub(crate) fn palette_commands(
+        &self,
+    ) -> impl Iterator<Item = (Command, &'static str, &'static str)> + use<> {
+        command_list(
+            &self.command_query,
+            &self.places.shortcuts,
+            self.panes[self.active].tab().remote.is_some(),
+        )
+    }
+
     pub fn show_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay_open() {
             return;
@@ -2072,7 +2109,7 @@ impl Rove {
     }
 
     pub fn move_command(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = commands(&self.command_query, &self.places.shortcuts).count();
+        let count = self.palette_commands().count();
         if count == 0 {
             return;
         }
@@ -2098,6 +2135,12 @@ impl Rove {
         if self.recovery.is_open() {
             if matches!(command, Command::CloseTab) {
                 self.close_recovery(window, cx);
+            }
+            return;
+        }
+        if self.transfers.open() {
+            if matches!(command, Command::CloseTab | Command::Transfers) && !self.has_conflict() {
+                self.close_transfers(window, cx);
             }
             return;
         }
@@ -2139,6 +2182,7 @@ impl Rove {
                 | Command::Terminal
                 | Command::Settings
                 | Command::Recovery
+                | Command::Transfers
                 | Command::Language => {}
                 _ => return,
             }
@@ -2159,6 +2203,10 @@ impl Rove {
             self.open_jump(command, window, cx);
             return;
         }
+        if matches!(command, Command::Transfers) {
+            self.open_transfers(window, cx);
+            return;
+        }
         if self.handle_remote_command(command, window, cx)
             || self.handle_archive_command(command, window, cx)
         {
@@ -2170,6 +2218,7 @@ impl Rove {
             Command::RecordMacro => self.toggle_macro(window, cx),
             Command::PlayMacro => self.play_macro(window, cx),
             Command::Recovery => self.open_recovery(true, window, cx),
+            Command::Transfers => self.open_transfers(window, cx),
             Command::Settings => self.open_preferences(window, cx),
             Command::Jump | Command::SaveWorkspace | Command::Places | Command::Language => {
                 self.open_jump(command, window, cx)

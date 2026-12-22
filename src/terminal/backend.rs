@@ -1,3 +1,4 @@
+use super::TerminalExit;
 use crate::platform::{process, unix};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
@@ -62,7 +63,7 @@ impl Size {
 #[derive(Default)]
 pub(super) struct Updates {
     pub title: Option<String>,
-    pub exited: Option<Option<u32>>,
+    pub exited: Option<TerminalExit>,
     pub error: Option<String>,
 }
 
@@ -262,8 +263,13 @@ impl Session {
             .spawn(move || {
                 let result = lock(&waiter_child).wait();
                 waiter_alive.store(false, Ordering::Release);
-                lock(&notifications.state).exited =
-                    Some(result.ok().map(|status| status.exit_code()));
+                // portable-pty synthesizes code 1 for a signal. It is not a
+                // command exit code, especially when the PTY runs OpenSSH.
+                lock(&notifications.state).exited = Some(match result {
+                    Ok(status) if status.signal().is_some() => TerminalExit::Signal,
+                    Ok(status) => TerminalExit::Code(status.exit_code()),
+                    Err(_) => TerminalExit::Unavailable,
+                });
                 notifications.redraw();
                 waiter_controller.send(Control::Exited);
             });
@@ -598,7 +604,7 @@ mod tests {
         let updates = lock(&session.updates);
         assert_eq!(updates.error, None);
         assert_eq!(updates.title.as_deref(), Some("burst complete"));
-        assert_eq!(updates.exited, Some(Some(23)));
+        assert_eq!(updates.exited, Some(TerminalExit::Code(23)));
         assert_eq!(lock(&session.term).grid().history_size(), HISTORY_LINES);
         let screen = text(&session);
         assert!(screen.contains("row 49999") && screen.contains("END_OF_OUTPUT"));
@@ -703,9 +709,68 @@ mod tests {
             wait_until(|| text(&session).contains("INT_READY"));
             session.write(control("c"));
             wait_until(|| lock(&session.updates).exited.is_some());
-            assert_eq!(lock(&session.updates).exited, Some(Some(0)), "{program}");
+            assert_eq!(
+                lock(&session.updates).exited,
+                Some(TerminalExit::Code(0)),
+                "{program}"
+            );
             wait_until(|| text(&session).contains("INT_OK"));
         }
+    }
+
+    #[test]
+    fn pty_distinguishes_shell_exit_status_from_a_terminated_client() {
+        for (script, expected) in [
+            ("exit 1", TerminalExit::Code(1)),
+            ("./missing-rove-test-command; exit", TerminalExit::Code(127)),
+            ("exit 255", TerminalExit::Code(255)),
+            ("kill -TERM $$", TerminalExit::Signal),
+        ] {
+            let mut command = CommandBuilder::new("/bin/sh");
+            command.args(["-c", script]);
+            command.env_clear();
+            let sandbox = crate::sftp::tests::Fixture::new();
+            command.cwd(&sandbox.0);
+            let (session, _) = Session::spawn(command).unwrap();
+            wait_until(|| lock(&session.updates).exited.is_some());
+            assert_eq!(lock(&session.updates).exited, Some(expected), "{script}");
+        }
+    }
+
+    #[test]
+    fn ssh_bootstrap_starts_an_interactive_pty_in_the_expected_directory() {
+        let sandbox = crate::sftp::tests::Fixture::new();
+        let directory = sandbox.0.join("remote/Folder 'one'");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("remote-marker"), b"").unwrap();
+        let host = super::super::SshHost {
+            authority: "example.invalid".into(),
+            endpoint: crate::sftp::Endpoint {
+                host: "example.invalid".into(),
+                user: String::new(),
+                port: 0,
+            },
+            login: crate::sftp::Login::Keys,
+        };
+        // Feed the final shell argument into a local shell to emulate the
+        // server login shell. Never launch ssh or consult a real profile.
+        let invocation = host.command(&directory).unwrap();
+        let mut shell = CommandBuilder::new("/bin/sh");
+        shell.arg("-c");
+        shell.arg(invocation.get_argv().last().unwrap());
+        shell.env_clear();
+        shell.env("PATH", "/usr/bin:/bin");
+        shell.env("HOME", &sandbox.0);
+        shell.env("SHELL", "/bin/sh");
+        shell.env("TERM", "xterm-256color");
+        shell.cwd(&sandbox.0);
+        let (session, _) = Session::spawn(shell).unwrap();
+        session.write(
+            b"test -t 0 && test -f remote-marker && printf 'SSH_%s' READY; exit 0\r".to_vec(),
+        );
+        wait_until(|| lock(&session.updates).exited.is_some());
+        wait_until(|| text(&session).contains("SSH_READY"));
+        assert_eq!(lock(&session.updates).exited, Some(TerminalExit::Code(0)));
     }
 
     #[test]

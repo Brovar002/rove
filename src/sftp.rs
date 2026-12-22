@@ -1,9 +1,10 @@
 //! A single SFTP v3 subsystem over OpenSSH pipes. Password prompts run
-//! in a separate, short-lived AppKit process started by OpenSSH.
+//! in a separate, short-lived prompt process started by OpenSSH.
 pub(crate) mod askpass;
 mod edit;
 pub(crate) mod permissions;
 pub(crate) use edit::RemoteDocument;
+pub(crate) mod sync;
 #[cfg(test)]
 pub(crate) mod tests;
 mod transfer;
@@ -29,7 +30,7 @@ const MAX_DEPTH: usize = 64;
 const CHUNK: usize = 128 * 1024;
 static CLEANUP: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Endpoint {
     pub host: String,
     pub user: String,
@@ -149,6 +150,38 @@ impl Login {
 }
 
 fn ssh_command(endpoint: &Endpoint, login: &Login) -> io::Result<Command> {
+    transport(endpoint, login, None)
+}
+
+/// Request an interactive PTY from the same host, independently of the SFTP
+/// transport. No bytes from a local command line are ever sent to this shell.
+pub(crate) fn shell_command(
+    endpoint: &Endpoint,
+    login: &Login,
+    directory: &Path,
+) -> io::Result<Command> {
+    remote_path(directory)?;
+    transport(endpoint, login, Some(directory))
+}
+
+/// OpenSSH joins all trailing arguments into one command for the login shell.
+/// Pass only octal escapes through that shell. A POSIX shell decodes them into
+/// one literal path, including quotes, non-UTF-8 bytes and trailing newlines.
+/// An inaccessible directory must end the session instead of dropping the
+/// user into an unexpected working directory.
+fn shell_bootstrap(directory: &Path) -> String {
+    use std::fmt::Write as _;
+    let mut command = String::from(
+        r#"exec /bin/sh -c 'rove_dir=$(printf "%b." "$1") && cd -P "${rove_dir%.}" && exec "${SHELL:-/bin/sh}" -i' rove '"#,
+    );
+    for byte in directory.as_os_str().as_bytes() {
+        write!(command, "\\0{byte:03o}").expect("writing to a String");
+    }
+    command.push('\'');
+    command
+}
+
+fn transport(endpoint: &Endpoint, login: &Login, directory: Option<&Path>) -> io::Result<Command> {
     let host = &endpoint.host;
     let user = &endpoint.user;
     if host.is_empty()
@@ -171,7 +204,12 @@ fn ssh_command(endpoint: &Endpoint, login: &Login) -> io::Result<Command> {
         return Err(invalid(crate::tr::sftp::INVALID_USERNAME.get()));
     }
     let mut command = Command::new(crate::platform::process::SSH);
-    command.args(["-T", "-s", "-a", "-x"]);
+    if directory.is_some() {
+        command.args(["-tt", "-o", "EscapeChar=none"]);
+    } else {
+        command.args(["-T", "-s", "-o", "RequestTTY=no"]);
+    }
+    command.args(["-a", "-x"]);
     for option in [
         "StrictHostKeyChecking=yes",
         "UpdateHostKeys=no",
@@ -189,7 +227,6 @@ fn ssh_command(endpoint: &Endpoint, login: &Login) -> io::Result<Command> {
         "PermitLocalCommand=no",
         "ForkAfterAuthentication=no",
         "StdinNull=no",
-        "RequestTTY=no",
         "KbdInteractiveAuthentication=no",
         "NumberOfPasswordPrompts=1",
         "AddKeysToAgent=no",
@@ -240,8 +277,14 @@ fn ssh_command(endpoint: &Endpoint, login: &Login) -> io::Result<Command> {
     if !user.is_empty() {
         command.arg("-l").arg(user);
     }
-    command.arg("--").arg(host).arg("sftp");
-    command.env("LC_ALL", "C");
+    command.arg("--").arg(host);
+    if let Some(directory) = directory {
+        command.arg(shell_bootstrap(directory));
+        // Keep password prompts parseable without forcing ASCII in the PTY.
+        command.env_remove("LC_ALL").env("LC_MESSAGES", "C");
+    } else {
+        command.arg("sftp").env("LC_ALL", "C");
+    }
     Ok(command)
 }
 

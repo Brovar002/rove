@@ -1,7 +1,9 @@
 //! File action dialogs. All filesystem work, including conflict metadata,
 //! stays in the workers. Rendering uses only the draft and the latest snapshot.
+pub(crate) mod paths;
 mod progress;
 mod sessions;
+mod transfers;
 use crate::{
     app::{NextArchiveFormat, PreviousArchiveFormat, Rove},
     archive::Format,
@@ -76,9 +78,18 @@ fn footer() -> Div {
         .border_color(rgb(SOFT))
 }
 
-fn clean(path: &Path) -> String {
+// Do not let a newline, bidi override, or lossy UTF-8 conversion make two
+// transfer targets look identical in the review.
+pub(crate) fn clean(path: &Path) -> String {
     match path.to_str() {
-        Some(s) if !s.chars().any(char::is_control) => s.into(),
+        Some(name)
+            if !name.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\\' | '"' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            }) =>
+        {
+            name.to_owned()
+        }
         _ => format!("{path:?}"),
     }
 }
@@ -132,24 +143,6 @@ pub(crate) fn fit_path(value: &str, columns: usize) -> String {
     fit_name(value, columns)
 }
 
-/// GPUI does not wrap long unbroken words. Break only the tooltip, never
-/// the path in the input or the underlying operation.
-fn wrapped(value: &str) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut output = String::with_capacity(value.len());
-    let mut used = 0;
-    for cluster in value.graphemes(true) {
-        let n = cluster.width();
-        if used + n > 72 {
-            output.push('\n');
-            used = 0;
-        }
-        output.push_str(cluster);
-        used += n;
-    }
-    output
-}
-
 pub(crate) fn dialog_path(
     id: impl Into<ElementId>,
     value: &str,
@@ -163,7 +156,7 @@ pub(crate) fn dialog_path(
         .flex_1()
         .truncate()
         .child(fit_path(value, columns))
-        .tooltip(move |_, cx| cx.new(|_| Tip(wrapped(&path).into())).into())
+        .hoverable_tooltip(move |_, cx| paths::tooltip(&path, cx))
 }
 
 fn type_info(dir: bool, bytes: Option<u64>, peer: Option<u64>) -> String {
@@ -694,9 +687,7 @@ impl Rove {
                             }))
                             .id("operation-destination")
                             .when(input.width() > 76, |field| {
-                                field.tooltip(move |_, cx| {
-                                    cx.new(|_| Tip(wrapped(&input).into())).into()
-                                })
+                                field.hoverable_tooltip(move |_, cx| paths::tooltip(&input, cx))
                             })
                             .child(self.operation_input.clone()),
                     ),
@@ -826,7 +817,7 @@ impl Rove {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConflictChoice, fit_path, next_choice, type_info, wrapped};
+    use super::{ConflictChoice, fit_path, next_choice, type_info};
     use unicode_width::UnicodeWidthStr;
 
     #[test]
@@ -840,10 +831,6 @@ mod tests {
         let short = fit_path(&value, 19);
         assert!(short.starts_with("…/e\u{301}") && short.ends_with(".md") && short.width() <= 19);
         assert_eq!(fit_path("~/short", 16), "~/short");
-        let text = path.repeat(3);
-        let full = wrapped(&text);
-        assert!(full.lines().all(|line| line.width() <= 72));
-        assert_eq!(full.lines().collect::<String>(), text);
     }
 
     #[test]

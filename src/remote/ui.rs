@@ -1,5 +1,6 @@
 use super::{Action, RemoteAccept, RemoteDismiss, Rove};
 use crate::theme::rgb;
+use crate::workflow_ui::{clean, paths};
 use gpui::{prelude::*, *};
 const BASE: u32 = 0x101419;
 const PANEL: u32 = 0x151b21;
@@ -128,8 +129,8 @@ impl Rove {
                 crate::tr::common::FOLDER_NAME.get(),
                 crate::tr::remote::CREATE.get(),
             ),
-            Action::Transfer { upload: true, .. } => ("", crate::tr::remote::UPLOAD.get()),
-            Action::Transfer { upload: false, .. } => ("", crate::tr::remote::DOWNLOAD.get()),
+            Action::Transfer(copy) if copy.upload => ("", crate::tr::remote::UPLOAD.get()),
+            Action::Transfer(_) => ("", crate::tr::remote::DOWNLOAD.get()),
             Action::Preview(_) | Action::Navigate { .. } => ("", crate::tr::remote::RETRY.get()),
         };
         let confirm = if reconnect {
@@ -137,175 +138,163 @@ impl Rove {
         } else {
             confirm
         };
-        let mut content =
-            div()
-                .w(px(620.))
-                .max_w_full()
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(LINE))
-                .flex()
-                .flex_col()
-                .shadow_lg()
-                .child(
-                    div()
-                        .h(px(42.))
-                        .px_4()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .bg(rgb(0x1b2b30))
-                        .child(div().text_color(rgb(LINK)).child("SFTP"))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(dialog.action.title()),
-                        ),
-                )
-                .child(
-                    div()
-                        .p_4()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .when(!dialog.context.is_empty(), |el| {
+        let mut content = div()
+            .w(px(620.))
+            .max_w_full()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(42.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .bg(rgb(0x1b2b30))
+                    .child(div().text_color(rgb(LINK)).child("SFTP"))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(dialog.action.title()),
+                    ),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(
+                        !dialog.context.is_empty() && !matches!(dialog.action, Action::Transfer(_)),
+                        |el| {
                             el.child(
-                                div()
-                                    .truncate()
-                                    .text_color(rgb(LINK))
-                                    .child(dialog.context.clone()),
+                                paths::label("server-location", dialog.context.clone(), 72)
+                                    .text_color(rgb(LINK)),
                             )
-                        })
-                        .when_some(
-                            match &dialog.action {
-                                Action::Transfer {
-                                    upload,
-                                    sources,
-                                    target,
-                                } => Some((upload, sources, target)),
-                                _ => None,
-                            },
-                            |el, (upload, sources, target)| {
-                                let destination = if *upload {
-                                    sources[0].parent().unwrap_or(target)
-                                } else {
-                                    target
-                                };
-                                el.child(div().truncate().text_color(rgb(MUTED)).child(format!(
-                                    "{}  {}",
-                                    if *upload {
-                                        crate::tr::common::SOURCE.get()
-                                    } else {
-                                        crate::tr::common::TO.get()
-                                    },
-                                    destination.display()
-                                )))
-                                .child(
-                                    div()
-                                        .text_color(rgb(MUTED))
-                                        .child(crate::tr::remote::selected(&sources.len())),
-                                )
-                                .child(
-                                    div()
-                                        .px_3()
-                                        .py_2()
-                                        .bg(rgb(BASE))
-                                        .flex()
-                                        .flex_col()
-                                        .children(sources.iter().take(5).map(|p| {
-                                            div().truncate().child(
-                                                p.file_name()
-                                                    .unwrap_or_default()
-                                                    .to_string_lossy()
-                                                    .into_owned(),
-                                            )
-                                        }))
-                                        .when(sources.len() > 5, |row| {
-                                            row.child(div().text_color(rgb(MUTED)).child(
-                                                crate::tr::remote::more(&(sources.len() - 5)),
-                                            ))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(MUTED))
-                                        .whitespace_normal()
-                                        .child(crate::tr::remote::KEEP_EXISTING_NOTICE.get()),
-                                )
-                            },
-                        )
-                        .map(|el| match &dialog.action {
-                            Action::Trash(plan) => el.child(plan.details()),
-                            Action::Permissions(target) => el.child(self.permission_grid(
-                                target,
-                                busy || dialog.error.is_some(),
-                                cx,
-                            )),
-                            _ => el,
-                        })
-                        .when(dialog.action.input() && !reconnect, |el| {
-                            el.child(div().text_color(rgb(MUTED)).child(hint)).child(
+                        },
+                    )
+                    .when_some(
+                        match &dialog.action {
+                            Action::Transfer(copy) => Some(copy),
+                            _ => None,
+                        },
+                        |el, copy| {
+                            let sources = &copy.sources;
+                            el.child(paths::transfer(
+                                &copy.local,
+                                &copy.remote,
+                                &copy.authority,
+                                copy.upload,
+                            ))
+                            .child(
                                 div()
-                                    .h(px(30.))
-                                    .border_1()
-                                    .border_color(rgb(if busy { LINE } else { LINK }))
-                                    .when(!busy, |row| row.child(self.remote.input.clone()))
-                                    .when(busy, |row| {
-                                        row.px_2()
-                                            .truncate()
-                                            .child(self.remote.input.read(cx).text())
-                                    }),
-                            )
-                        })
-                        .when(matches!(dialog.action, Action::Connect), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.))
                                     .text_color(rgb(MUTED))
-                                    .child(crate::tr::remote::ADDRESS_PLACEHOLDER.get()),
+                                    .child(crate::tr::remote::selected(&sources.len())),
+                            )
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .bg(rgb(BASE))
+                                    .flex()
+                                    .flex_col()
+                                    .children(sources.iter().take(5).enumerate().map(|(i, p)| {
+                                        let name =
+                                            std::path::Path::new(p.file_name().unwrap_or_default());
+                                        paths::label(("remote-source", i), clean(name), 68)
+                                    }))
+                                    .when(sources.len() > 5, |row| {
+                                        row.child(
+                                            div().text_color(rgb(MUTED)).child(
+                                                crate::tr::remote::more(&(sources.len() - 5)),
+                                            ),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
-                                    .line_height(px(18.))
-                                    .text_color(rgb(0xb1c3cd))
+                                    .text_color(rgb(MUTED))
                                     .whitespace_normal()
-                                    .child(crate::tr::remote::CONNECTION_REQUIREMENTS.get()),
+                                    .child(crate::tr::remote::KEEP_EXISTING_NOTICE.get()),
                             )
-                        })
-                        .when_some(dialog.error.clone(), |el, error| {
-                            el.child(
-                                div()
-                                    .whitespace_normal()
-                                    .max_h(px(100.))
-                                    .overflow_hidden()
-                                    .text_color(rgb(0xe9a395))
-                                    .child(error),
-                            )
-                        })
-                        .when(reconnect, |el| {
-                            el.child(
-                                div()
-                                    .whitespace_normal()
-                                    .text_color(rgb(LINK))
-                                    .child(crate::tr::remote::RECONNECT_NOTICE.get()),
-                            )
-                        })
-                        .when_some(self.remote.job.as_ref(), |el, job| {
-                            let (status, fraction) =
-                                job.status(matches!(dialog.action, Action::Transfer { .. }));
-                            el.child(div().text_color(rgb(LINK)).child(status))
-                                .when_some(fraction, |el, fraction| {
-                                    el.child(
-                                        div().h(px(3.)).bg(rgb(LINE)).child(
-                                            div().h_full().w(relative(fraction)).bg(rgb(LINK)),
-                                        ),
-                                    )
-                                })
-                        }),
-                );
+                        },
+                    )
+                    .map(|el| match &dialog.action {
+                        Action::Trash(plan) => el.child(plan.details()),
+                        Action::Permissions(target) => el.child(self.permission_grid(
+                            target,
+                            busy || dialog.error.is_some(),
+                            cx,
+                        )),
+                        _ => el,
+                    })
+                    .when(dialog.action.input() && !reconnect, |el| {
+                        el.child(div().text_color(rgb(MUTED)).child(hint)).child(
+                            div()
+                                .h(px(30.))
+                                .border_1()
+                                .border_color(rgb(if busy { LINE } else { LINK }))
+                                .when(!busy, |row| row.child(self.remote.input.clone()))
+                                .when(busy, |row| {
+                                    row.px_2()
+                                        .truncate()
+                                        .child(self.remote.input.read(cx).text())
+                                }),
+                        )
+                    })
+                    .when(matches!(dialog.action, Action::Connect), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(crate::tr::remote::ADDRESS_PLACEHOLDER.get()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(18.))
+                                .text_color(rgb(0xb1c3cd))
+                                .whitespace_normal()
+                                .child(crate::tr::remote::CONNECTION_REQUIREMENTS.get()),
+                        )
+                    })
+                    .when_some(dialog.error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .whitespace_normal()
+                                .max_h(px(100.))
+                                .overflow_hidden()
+                                .text_color(rgb(0xe9a395))
+                                .child(error),
+                        )
+                    })
+                    .when(reconnect, |el| {
+                        el.child(
+                            div()
+                                .whitespace_normal()
+                                .text_color(rgb(LINK))
+                                .child(crate::tr::remote::RECONNECT_NOTICE.get()),
+                        )
+                    })
+                    .when_some(self.remote.job.as_ref(), |el, job| {
+                        let (status, fraction) = job.status();
+                        el.child(div().text_color(rgb(LINK)).child(status))
+                            .when_some(fraction, |el, fraction| {
+                                el.child(
+                                    div()
+                                        .h(px(3.))
+                                        .bg(rgb(LINE))
+                                        .child(div().h_full().w(relative(fraction)).bg(rgb(LINK))),
+                                )
+                            })
+                    }),
+            );
         content = content.child(
             div()
                 .flex()

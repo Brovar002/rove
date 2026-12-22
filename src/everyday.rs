@@ -131,7 +131,7 @@ impl Rove {
             || self
                 .operation_queue
                 .iter()
-                .any(|op| op.cut == Some(paste.generation))
+                .any(|op| op.cut() == Some(paste.generation))
         {
             self.status = Some(crate::tr::clipboard::MOVE_ALREADY_QUEUED.get().into());
             return;
@@ -149,18 +149,20 @@ impl Rove {
         } else {
             OperationKind::PasteCopy
         };
-        self.operation_queue.push_back(QueuedOperation {
-            expected,
-            request: OperationRequest {
-                kind,
-                archive: None,
-                source_ids: paste.cut,
-                sources,
-                destination,
-            },
-            cut: cut.then_some(paste.generation),
-        });
-        self.start_next_operation(cx);
+        self.enqueue(
+            crate::transfers::Work::Local(QueuedOperation {
+                expected,
+                request: OperationRequest {
+                    kind,
+                    archive: None,
+                    source_ids: paste.cut,
+                    sources,
+                    destination,
+                },
+                cut: cut.then_some(paste.generation),
+            }),
+            cx,
+        );
     }
 
     pub fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -496,7 +498,9 @@ impl Rove {
     }
 
     pub fn restore_list_focus(&self, window: &mut Window, cx: &Context<Self>) {
-        if let Some(settings) = &self.preferences {
+        if let Some(focus) = &self.transfers.focus {
+            focus.focus(window);
+        } else if let Some(settings) = &self.preferences {
             settings.focus.focus(window);
         } else if let Some(git) = &self.git_screen {
             git.read(cx).focus_handle.focus(window);
