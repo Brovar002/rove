@@ -59,6 +59,10 @@ The [file manager guide](guide.md) uses macOS labels. On Linux, Command generall
 | --- | --- |
 | Switch panes, mark items | Tab, Space |
 | View or edit | F3, F4 |
+| [Find duplicates](guide.md#find-duplicates) / review / move reviewed copies to Trash | Alt+F7 then Alt+D / F8 / Ctrl+Enter |
+| [Batch rename](guide.md#rename-templates-and-file-fields) / insert field / toggle regex | Ctrl+Shift+R / Ctrl+J / Ctrl+E |
+| [Organize files](guide.md#organize-files) / choose a rule / review | Ctrl+Shift+O / Alt+1 through Alt+4 / Ctrl+Enter |
+| Save or load a preset inside either tool | Ctrl+S or Ctrl+P |
 | Copy, move, create folder, Trash | F5, F6, F7, F8 |
 | Quick open, command palette, settings | Ctrl+P, Ctrl+K, Ctrl+, |
 | Go to a folder, filter, refresh | Ctrl+L, Ctrl+F, Ctrl+R |

@@ -210,6 +210,26 @@ pub fn compact_path(path: &Path, home: Option<&Path>) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Protect the entry itself as well as ancestors. In a linked Git
+/// worktree, .git is a regular file, not a directory.
+pub(crate) fn protected_entry(name: &std::ffi::OsStr) -> bool {
+    let raw = name.as_encoded_bytes();
+    [
+        b".git".as_slice(),
+        b".Trash",
+        b".Trashes",
+        b"Trash",
+        b".hg",
+        b".svn",
+    ]
+    .iter()
+    .any(|name| raw.eq_ignore_ascii_case(name))
+        || [b".rove-".as_slice(), b".Trash-"].iter().any(|prefix| {
+            raw.get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        })
+}
+
 pub(crate) fn classify(path: &Path, is_dir: bool) -> FileKind {
     if is_dir {
         return FileKind::Directory;
@@ -230,12 +250,14 @@ pub(crate) fn classify(path: &Path, is_dir: bool) -> FileKind {
         }
         "txt" | "md" | "markdown" | "rst" | "pdf" | "rtf" | "doc" | "docx" | "odt" | "pages"
         | "csv" | "tsv" | "xls" | "xlsx" | "ods" | "numbers" | "key" | "ppt" | "pptx" | "log"
-        | "epub" => FileKind::Document,
+        | "epub" | "odp" => FileKind::Document,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "heic" | "heif" | "avif" | "tif"
-        | "tiff" | "bmp" | "ico" | "icns" | "psd" | "raw" => FileKind::Image,
+        | "tiff" | "bmp" | "ico" | "icns" | "psd" | "raw" | "dng" | "jpe" | "jfif" | "cr2"
+        | "nef" | "arw" => FileKind::Image,
         "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "tgz" | "zst" | "iso" | "dmg"
         | "tbz" | "tbz2" | "txz" | "pkg" => FileKind::Archive,
-        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "aiff" | "opus" => FileKind::Audio,
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "aiff" | "opus" | "aif" | "wma"
+        | "alac" => FileKind::Audio,
         "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "mpeg" | "mpg" => FileKind::Video,
         _ => FileKind::Other,
     }
@@ -247,6 +269,20 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn organizer_extensions_use_the_same_categories_as_the_file_panels() {
+        for (name, kind) in [
+            ("Photo.jFIF", FileKind::Image),
+            ("DSC0123.NEF", FileKind::Image),
+            ("Camera.DnG", FileKind::Image),
+            ("Song.AIF", FileKind::Audio),
+            ("Mix.alac", FileKind::Audio),
+            ("Slides.odp", FileKind::Document),
+        ] {
+            assert_eq!(classify(Path::new(name), false), kind);
+        }
+    }
 
     struct TestDirectory(PathBuf);
 

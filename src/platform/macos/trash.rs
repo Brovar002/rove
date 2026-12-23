@@ -5,6 +5,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn recycle(path: &Path) -> io::Result<Option<PathBuf>> {
+    recycle_guarded(path, || Ok(()))
+}
+
+pub(crate) fn recycle_guarded(
+    path: &Path,
+    before_move: impl Fn() -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
     objc2::rc::autoreleasepool(|_| {
         let url = NSURL::from_file_path(path).ok_or_else(|| {
             io::Error::new(
@@ -13,6 +20,7 @@ pub(crate) fn recycle(path: &Path) -> io::Result<Option<PathBuf>> {
             )
         })?;
         let mut result = None;
+        before_move()?;
         NSFileManager::defaultManager()
             .trashItemAtURL_resultingItemURL_error(&url, Some(&mut result))
             .map_err(|e| io::Error::other(e.to_string()))?;

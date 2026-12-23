@@ -215,6 +215,15 @@ impl Options {
                 },
             );
         }
+        if local && !single {
+            rows.add(
+                1,
+                Organize,
+                Icon::Folder,
+                crate::tr::organize::TITLE.get(),
+                hotkey!(shift, "O"),
+            );
+        }
         if single && self.here == Remote && !self.symlink {
             rows.add(
                 1,
@@ -306,6 +315,7 @@ impl Row {
             (true, false, false, false, "r") => Choice::Run(Command::Refresh),
             (true, false, false, false, "i") => Choice::Run(Command::Permissions),
             (true, false, false, true, "r") => Choice::Run(Command::BulkRename),
+            (true, false, false, true, "o") => Choice::Run(Command::Organize),
             (true, false, false, true, ".") => Choice::Run(Command::ToggleHidden),
             (true, true, false, false, "a") => Choice::ClearMarks,
             (false, false, true, false, "q") => Choice::Run(Command::SideView),

@@ -66,6 +66,7 @@ Some Mac keyboards require `Fn` for function keys. You can also click the functi
 
 ## Work in context
 
+- **Sort local files.** [Find exact duplicates](docs/guide.md#find-duplicates), use `F2` to [rename marked files](docs/guide.md#rename-templates-and-file-fields) or press `⌘⇧O` to [organize them into folders](docs/guide.md#organize-files). These actions run locally, including when reading photo dates.
 - **Compare two trees.** Inspect content differences with `⌘⇧D`. Review a one-way sync with `⌘⇧Y` between local folders or [over SFTP](docs/guide.md#sync-with-an-sftp-folder). Browse and extract [ZIP and TAR archives](docs/guide.md#archives) from the same panes.
 - **Edit on a server.** Save an [SFTP profile](docs/guide.md#sftp), open a UTF-8 file with `F4` and save with `⌘S`. Rove keeps the previous version on the server. After a disconnect, review the destination before retrying.
 - **Stay in the repository.** Review [Git changes](docs/guide.md#local-git) by hunk, inspect history and resolve conflicts. Record [panel macros](docs/guide.md#custom-commands-and-macros) or run a command in the [active folder](docs/guide.md#command-line-and-terminal).

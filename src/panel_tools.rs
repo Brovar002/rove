@@ -5,7 +5,9 @@ use crate::{
     archive::{Archive, Extraction},
     bulk::{BulkEvent, BulkRename},
     compare::{CompareEvent, FolderCompare},
+    duplicates::{DuplicateEvent, Duplicates},
     operations::OperationKind,
+    organize::{OrganizeEvent, Organizer},
 };
 use gpui::{AppContext as _, ClipboardItem, Context, Entity, ScrollStrategy, Subscription, Window};
 use std::path::{Path, PathBuf};
@@ -37,6 +39,8 @@ impl ArchiveView {
 #[derive(Default)]
 pub(crate) struct PanelTools {
     pub bulk: Option<Entity<BulkRename>>,
+    pub duplicates: Option<Entity<Duplicates>>,
+    pub organizer: Option<Entity<Organizer>>,
     pub compare: Option<Entity<FolderCompare>>,
     subscription: Option<Subscription>,
     pub preview: Option<Extraction>,
@@ -52,17 +56,174 @@ impl PanelTools {
             cancel.store(true, Ordering::Release);
         }
     }
+    pub fn panel_open(&self) -> bool {
+        self.bulk.is_some()
+            || self.compare.is_some()
+            || self.organizer.is_some()
+            || self.duplicates.is_some()
+    }
+
+    pub fn applying(&self, cx: &gpui::App) -> bool {
+        self.bulk
+            .as_ref()
+            .is_some_and(|view| view.read(cx).is_applying())
+            || self
+                .compare
+                .as_ref()
+                .is_some_and(|view| view.read(cx).is_applying())
+            || self
+                .organizer
+                .as_ref()
+                .is_some_and(|view| view.read(cx).is_applying())
+            || self
+                .duplicates
+                .as_ref()
+                .is_some_and(|view| view.read(cx).is_applying())
+    }
+
     pub fn clear(&mut self) {
         self.bulk = None;
+        self.duplicates = None;
+        self.organizer = None;
         self.compare = None;
         self.subscription = None;
     }
 }
 
+// Do not expand an empty or directory-only marked set to an entire folder.
+// A panel filter limits unmarked input, and panel order defines numbering.
+fn organize_entries(tab: &crate::app::Tab) -> Vec<crate::files::FileEntry> {
+    tab.visible
+        .iter()
+        .map(|&i| &tab.entries[i])
+        .filter(|entry| {
+            !entry.is_dir
+                && !entry.is_symlink
+                && (tab.selection.is_empty() || tab.selection.contains(&entry.path))
+        })
+        .cloned()
+        .collect()
+}
+
 impl Rove {
-    pub fn open_bulk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.operation_job.is_some() {
+    fn local_tool_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        let tab = self.panes[self.active].tab();
+        if self.operation_job.is_some()
+            || !self.operation_queue.is_empty()
+            || self.ai.writing()
+            || self.undo.busy()
+        {
             self.status = Some(crate::tr::common::FILE_OPERATION_BUSY.get().into());
+        } else if tab.remote.is_some()
+            || tab.archive.is_some()
+            || tab.directory_id.is_none()
+            || tab.loading
+            || tab.error.is_some()
+        {
+            self.status = Some(crate::tr::file_tools::OPEN_FOLDER.get().into());
+        } else {
+            return true;
+        }
+        cx.notify();
+        false
+    }
+
+    pub(crate) fn open_duplicates(
+        &mut self,
+        hidden: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local_tool_ready(cx) {
+            return;
+        }
+        let root = self.panes[self.active].tab().path.clone();
+        let view = cx.new(|cx| Duplicates::new(root, hidden, cx));
+        self.tools.subscription =
+            Some(
+                cx.subscribe_in(&view, window, |this, _, event, w, cx| match event {
+                    DuplicateEvent::Changed(batch) => {
+                        this.undo.push(batch.take());
+                        for i in 0..2 {
+                            let tab = this.panes[i].tab();
+                            if tab.archive.is_none() && tab.remote.is_none() {
+                                this.reload(i, cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                    DuplicateEvent::Close => this.close_foreground(w, cx),
+                    DuplicateEvent::Preview(path) => this.preview_path(path.clone(), None, w, cx),
+                    DuplicateEvent::Reveal(path) => {
+                        if let Some(parent) = path.parent() {
+                            this.close_foreground(w, cx);
+                            if !this.show_hidden
+                                && path
+                                    .file_name()
+                                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+                            {
+                                this.show_hidden = true;
+                                this.reload(1 - this.active, cx);
+                            }
+                            this.navigate_at(
+                                this.active,
+                                parent.to_owned(),
+                                true,
+                                Some(path.clone()),
+                                cx,
+                            );
+                        }
+                    }
+                }),
+            );
+        self.search = None;
+        self.search_subscription = None;
+        view.read(cx).focus_handle.focus(window);
+        self.tools.duplicates = Some(view);
+        cx.notify();
+    }
+
+    pub(crate) fn open_organizer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.local_tool_ready(cx) {
+            return;
+        }
+        let tab = self.panes[self.active].tab();
+        let entries = organize_entries(tab);
+        if entries.is_empty() {
+            self.status = Some(crate::tr::file_tools::NO_FILES.get().into());
+            cx.notify();
+            return;
+        }
+        let root = tab.path.clone();
+        let presets = self.places.organize_presets.clone();
+        let view = cx.new(|cx| Organizer::new(entries, root, presets, cx));
+        self.tools.subscription = Some(cx.subscribe_in(&view, window, |this, _, event, w, cx| {
+            match event {
+                OrganizeEvent::Presets(presets) => {
+                    this.places.organize_presets = presets.clone();
+                    this.remember_session(w);
+                    return;
+                }
+                OrganizeEvent::Close => {}
+                OrganizeEvent::Applied(changes, undo) => {
+                    if let Some(batch) = undo.take() {
+                        this.undo.organized(batch);
+                    }
+                    this.reflect_file_moves(changes, cx);
+                    this.status = Some(crate::tr::file_tools::moved(&changes.len()));
+                }
+            }
+            this.tools.clear();
+            this.focus.focus(w);
+            cx.notify();
+        }));
+        view.read(cx).focus_prompt(window, cx);
+        self.tools.organizer = Some(view);
+        cx.notify();
+    }
+
+    pub fn open_bulk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.local_tool_ready(cx) {
             return;
         }
         let tab = self.panes[self.active].tab();
@@ -80,7 +241,8 @@ impl Rove {
             self.status = Some(crate::tr::panels::BATCH_RENAME_HINT.get().into());
             return;
         }
-        let bulk = cx.new(|cx| BulkRename::new(entries, cx));
+        let presets = self.places.rename_presets.clone();
+        let bulk = cx.new(|cx| BulkRename::new(entries, presets, cx));
         self.tools.subscription =
             Some(
                 cx.subscribe_in(&bulk, window, |this, _, event, window, cx| {
@@ -89,7 +251,15 @@ impl Rove {
                             this.reload(0, cx);
                             this.reload(1, cx);
                         }
-                        BulkEvent::Applied(changes) => {
+                        BulkEvent::Presets(presets) => {
+                            this.places.rename_presets = presets.clone();
+                            this.remember_session(window);
+                            return;
+                        }
+                        BulkEvent::Applied(changes, undo) => {
+                            if let Some(batch) = undo.take() {
+                                this.undo.renamed(batch);
+                            }
                             this.reflect_renames(changes, cx);
                             this.status = Some(crate::tr::panels::renamed(&changes.len()));
                         }
@@ -517,5 +687,41 @@ impl Rove {
             _ => self.status = Some(crate::tr::panels::EXTRACT_HINT.get().into()),
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::organize_entries;
+    use crate::{app::Tab, files, sftp::tests::Fixture};
+
+    #[test]
+    fn organization_honors_marks_filter_and_order_without_collecting_links_or_folders() {
+        let f = Fixture::new();
+        let root = f.0.join("local");
+        for name in ["one.txt", "two.txt", "private.jpg"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let folder = root.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(root.join("one.txt"), root.join("link")).unwrap();
+        let mut tab = Tab::new(1, root.clone());
+        tab.replace_entries(files::read_directory(&root, false).unwrap());
+        assert_eq!(organize_entries(&tab).len(), 3);
+        tab.selection.insert(folder);
+        assert!(organize_entries(&tab).is_empty());
+        tab.selection.insert(root.join("two.txt"));
+        assert_eq!(organize_entries(&tab)[0].name, "two.txt");
+        tab.selection.clear();
+        tab.visible
+            .retain(|&i| tab.entries[i].name.ends_with(".txt"));
+        tab.visible.reverse();
+        assert_eq!(
+            organize_entries(&tab)
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            ["two.txt", "one.txt"]
+        );
     }
 }

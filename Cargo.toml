@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+kamadak-exif = "0.6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"

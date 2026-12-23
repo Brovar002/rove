@@ -250,6 +250,26 @@ impl OperationJob {
     ) -> io::Result<Self> {
         Self::start_guarded(request, expected, Arc::new(trash::recycle))
     }
+    /// Duplicate cleanup must compare the retained file again immediately
+    /// before recycling a marked copy. Keep the normal Trash and undo journal.
+    pub(crate) fn start_checked_trash(
+        request: OperationRequest,
+        check: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
+        before_move: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        if request.kind != OperationKind::Trash {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Self::start_guarded(
+            request,
+            None,
+            Arc::new(move |path| {
+                check(path)?;
+                trash::recycle_guarded(path, || before_move(path))
+            }),
+        )
+    }
+
     pub(crate) fn take_undo(&self) -> journal::Batch {
         std::mem::take(&mut self.shared.lock().journal)
     }

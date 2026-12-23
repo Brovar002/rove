@@ -69,6 +69,8 @@ actions!(
         EditFile,
         RenameFile,
         RenameMany,
+        FindDuplicates,
+        OrganizeFiles,
         CompareFolders,
         SyncFolders,
         ConnectSftp,
@@ -124,10 +126,10 @@ pub(crate) const TAB_KEYS: [&str; 9] = [
 
 pub fn init(cx: &mut App) {
     let manager = Some(
-        "Rove && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveCompare && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
+        "Rove && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
     );
     let files = Some(
-        "Rove && !RoveTextInput && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveCompare && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
+        "Rove && !RoveTextInput && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
     );
     // Restrict numbered slots to the file panes. Agents owns ⌘1…⌘4 and
     // the PTY, text fields and modal windows keep their own bindings.
@@ -155,6 +157,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f2", FunctionKey(0), manager),
         KeyBinding::new("secondary-shift-r", RenameMany, files),
         KeyBinding::new("ctrl-m", RenameMany, files),
+        KeyBinding::new("secondary-shift-o", OrganizeFiles, files),
         KeyBinding::new("secondary-shift-d", CompareFolders, files),
         KeyBinding::new("secondary-shift-y", SyncFolders, files),
         KeyBinding::new("secondary-shift-s", ConnectSftp, files),
@@ -196,12 +199,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(
             "ctrl-`",
             OpenTerminal,
-            Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveCompare && !RoveRemote && !RoveGit"),
+            Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit"),
         ),
         KeyBinding::new(
             "secondary-shift-t",
             OpenTerminal,
-            Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveCompare && !RoveRemote && !RoveGit"),
+            Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit"),
         ),
         KeyBinding::new(crate::keymap::TERMINAL_CLOSE, CloseTerminal, Some("RoveTerminal")),
         KeyBinding::new("ctrl-tab", NextTerminal, Some("RoveTerminal")),
@@ -279,7 +282,9 @@ pub(crate) fn update_menus(cx: &mut App) {
                 MenuItem::action(crate::tr::panels::EDIT.get(), EditFile),
                 MenuItem::action(crate::tr::panels::RENAME_MENU.get(), RenameFile),
                 MenuItem::action(crate::tr::panels::BATCH_RENAME.get(), RenameMany),
+                MenuItem::action(crate::tr::organize::TITLE.get(), OrganizeFiles),
                 MenuItem::action(crate::tr::panels::SEARCH_MENU.get(), FindFiles),
+                MenuItem::action(crate::tr::duplicates::TITLE.get(), FindDuplicates),
                 MenuItem::action(crate::tr::panels::COMPARE_FOLDERS.get(), CompareFolders),
                 MenuItem::action(crate::tr::panels::SYNC_FOLDERS_MENU.get(), SyncFolders),
                 MenuItem::separator(),
@@ -406,6 +411,23 @@ mod tests {
                 .collect();
             assert_eq!(selected, [message.get()]);
         }
+    }
+
+    #[test]
+    fn local_file_tools_are_discoverable_in_both_languages_without_new_function_keys() {
+        use super::{Command, command_list};
+        let keys = crate::shortcuts::Shortcuts::default();
+        for (command, label) in [
+            (Command::Organize, crate::tr::organize::TITLE),
+            (Command::Duplicates, crate::tr::duplicates::TITLE),
+            (Command::BulkRename, crate::tr::common::BATCH_RENAME),
+        ] {
+            for name in label.variants() {
+                assert!(command_list(name, &keys, false).any(|(c, _, _)| c == command));
+                assert!(!command_list(name, &keys, true).any(|(c, _, _)| c == command));
+            }
+        }
+        assert!(command_list("F2", &keys, false).any(|(c, _, _)| c == Command::Rename));
     }
 
     #[test]
@@ -1059,6 +1081,8 @@ pub(crate) enum Command {
     Edit,
     Rename,
     BulkRename,
+    Organize,
+    Duplicates,
     Compare,
     Sync,
     Connect,
@@ -1176,6 +1200,12 @@ fn command_list(
             crate::tr::common::BATCH_RENAME,
             hotkey!(shift, "R"),
         ),
+        (
+            Command::Organize,
+            crate::tr::organize::TITLE,
+            hotkey!(shift, "O"),
+        ),
+        (Command::Duplicates, crate::tr::duplicates::TITLE, ""),
         (
             Command::Compare,
             crate::tr::panels::COMPARE_FOLDERS,
@@ -1310,6 +1340,14 @@ fn command_list(
     // A user who switched languages can still find the command using
     // either spelling. Only the active language is displayed.
     .filter_map(move |(command, message, fallback)| {
+        if remote
+            && matches!(
+                command,
+                Command::Organize | Command::Duplicates | Command::BulkRename
+            )
+        {
+            return None;
+        }
         let hint = keys.hint(command, fallback);
         let matches = query.is_empty()
             || (!hint.is_empty() && key_search(hint) == shortcut)
@@ -2230,6 +2268,8 @@ impl Rove {
                 self.open_bulk(window, cx)
             }
             Command::BulkRename => self.open_bulk(window, cx),
+            Command::Duplicates => self.open_duplicates(self.show_hidden, window, cx),
+            Command::Organize => self.open_organizer(window, cx),
             Command::Compare | Command::Sync => {
                 self.open_compare(matches!(command, Command::Sync), window, cx)
             }

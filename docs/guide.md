@@ -64,6 +64,28 @@ Press the Search button, `⌘⇧F` or `⌥F7` to search the active folder and it
 
 Each field accepts up to 4,096 bytes. Search returns up to 10,000 results and descends up to 128 levels. It skips symbolic links and special files. During a content search, a zero byte in a block read from a file marks it as binary.
 
+### Find duplicates
+
+Open a local folder, press `⌥F7` and choose **Duplicates** (`⌥D`). You can also search the command palette for **Find duplicates**. The scan starts in the active folder and includes its subfolders, independent of any marks or name filter in the pane. No index is built in the background.
+
+The left pane groups identical files by potential savings. The right pane shows the paths in the current group. Nothing starts marked for removal.
+
+| Key | Action |
+| --- | --- |
+| `Tab` or `←` / `→` | Switch between groups and files |
+| `↑` / `↓` | Move the cursor |
+| `F3` / `Enter` | Preview a file / reveal it in the file manager |
+| `K` | Keep the current copy |
+| `Space` | Toggle an individual mark while keeping at least one file in the group |
+| `⌘A` | Mark extra copies in all groups or clear the marks |
+| `F8` | Review the pairs of paths side by side |
+| `⌘Enter` in the review | Move only the reviewed copies to the system Trash |
+| `⌥H` / `⌘R` | Include or exclude hidden files / rescan |
+
+Rove checks size, streams SHA-256 for possible matches and compares bytes. It checks the files again before moving a copy to the Trash. Different encodings of the same photo stay separate. Identical contents can still serve different purposes, particularly in project folders. Inspect the paths before confirming.
+
+The scan skips symbolic links, files with multiple hard links, other mounted devices and protected folders such as Git metadata and Trash. The scan has limits of 250,000 entries, 96 directory levels and 64 MiB of stored paths. Check the skipped and limit indicators. Extra bytes are a logical estimate. Hard disk use also depends on compression, shared storage and when you empty the Trash.
+
 ### Preview and viewer
 
 `Ctrl Q` temporarily replaces the opposite pane with a preview. Move the cursor to inspect text, images, binary data or the first 128 entries in a folder. `Esc` or `Ctrl Q` restores the pane. `F3` opens the full viewer.
@@ -127,13 +149,13 @@ Recovery covers retained files, not a replay of every user action. A completed s
 **Disk errors.** When a transfer runs out of space, hits a disk quota or loses its destination, Rove stops that batch. Check which items already completed before retrying. Cross-volume moves compare ordinary file bytes and symlink targets before recycling the source. This extra read can take time. If verification fails, Rove keeps the source.
 
 
-The result and any available `⌘Z` action appear below the panes. The session keeps up to 32 operations. Undo covers local copy, paste, move, single rename, folder creation, archive creation and archive extraction. Undoing a copy moves the copy to the Trash.
+Press `⌘Z` in a file pane to undo the last available local operation. The session keeps up to 32 operations and 16,384 individual actions in total. Undo covers local copy, paste, move, single and batch rename, file organization, folder creation, archive creation and archive extraction. Undoing a copy moves the copy to the Trash.
 
-Rove can restore deleted or replaced items when macOS returns an accessible Trash path. If an item has changed or its name is occupied, undo can stop. You can also restore items from the Trash in Finder, dragging them back if needed.
+Rove can restore deleted or replaced items, including duplicates, when the system returns an accessible Trash path. If an item has changed or its name is occupied, undo can stop. You can also restore items from the Trash in Finder, dragging them back if needed.
 
 A cancelled batch can still have undoable changes. If a batch replaces the same destination twice, Rove cannot reliably undo both versions. It clears undo history so that pressing `⌘Z` cannot reverse an unrelated earlier command. Use **Keep both** to preserve both versions.
 
-Batch rename, SFTP, folder sync and agent edits have separate behavior and do not enter this undo history. See [sync backups](#compare-and-sync) and [agent recovery](agents.md#review-and-apply-changes).
+SFTP, folder sync and agent edits have separate behavior and do not enter this undo history. See [sync backups](#compare-and-sync) and [agent recovery](agents.md#review-and-apply-changes).
 
 ### Clipboard and drag and drop
 
@@ -150,6 +172,32 @@ Drag a row or marked group to a local pane, folder or `..` row. Check the destin
 Mark several items and press `F2` to batch rename. `⌘⇧R` or `Ctrl M` opens the pattern editor directly. `{name}` means the name without its final extension, `{ext}` includes the leading dot, and `{n}` numbers items in pane order. For example, `Photo-{n:03}{ext}` produces `Photo-001.jpg`, `Photo-002.jpg` and so on.
 
 Set a replacement string, starting number and digit width. `⌘I` cycles case modes, `⌘R` resets the fields and `Tab` moves between them. Check the preview and press `⌘Enter` to apply. Conflicts block the operation. On failure Rove attempts to restore the original names without overwriting other files.
+
+### Rename templates and file fields
+
+Press `⌘J` in batch rename to insert a field. For example, `{date}_{time}_{n:03}{ext}` produces `2024-02-29_131512_001.jpg`. Press `⌘E` to enable regular expressions for the **Find** field. Matching runs on the filename stem. For example, use `^IMG_(\d+)$` and `Frame-$1` with `{name}{ext}` to rename `IMG_2001.png` to `Frame-2001.png`. Named groups use `${name}` and `$$` inserts a literal dollar sign.
+
+| Field | Value |
+| --- | --- |
+| `{name}`, `{ext}`, `{n:03}` | Original stem, extension with its dot, counter in pane order |
+| `{date}`, `{time}` | Capture date and time as `YYYY-MM-DD` and `HHMMSS` |
+| `{year}`, `{month}`, `{day}` | Four-digit year, two-digit month and day |
+| `{modified}`, `{created}` | File modification date and creation date when available |
+| `{camera}` | Camera model from EXIF, with unsafe separators replaced |
+| `{width}`, `{height}`, `{size}` | Pixel dimensions when available and file size in bytes |
+
+Date fields prefer EXIF `DateTimeOriginal` as recorded by the camera. If it is unavailable or invalid, Rove uses the file modification time in the local time zone. Metadata reads are bounded. Missing required fields such as the camera model are flagged in the preview. Rove reads metadata locally and leaves image contents untouched.
+
+### Organize files
+
+Use `⌘⇧O` in a local folder. With marks, the preview uses only the marked files. Without marks, it uses the visible files, including the current filter. Folders and symlinks are skipped. This operation is limited to the current directory and its destination subfolders.
+
+1. Choose **Downloads** (`⌥1`) to group by category, **Photos** (`⌥2`) for year and month, **Documents** (`⌥3`) or **Music** (`⌥4`) for groups by extension.
+2. Edit the mask or relative path if needed. For example, `*.jpg, *.png` and `{year}/{month}/{name}{ext}` keep the original filenames. `{kind}` uses a category in the active language, and `{type}` uses the uppercase extension. A slash separates folders. The last part sets the filename.
+3. Review the destination tree. The photo preset marks dates taken from file modification time. Click a folder heading to toggle its files or press `Space` on a row. Conflicting rows are blocked. Existing files are never replaced.
+4. Press `⌘Enter` to review the selection and `Enter` to move it. `Esc` backs out of confirmation. After a successful move, `⌘Z` in the pane reverses the batch and removes empty folders created by that operation.
+
+Both batch rename and file organization use `⌘S` to save settings and `⌘P` to load them. Each tool stores up to 32 named presets in the local session. Select a saved preset and press `Delete` or `⌫` to review removal. These commands do not call AI services. Each batch can include up to 16,384 items.
 
 ## Archives
 
@@ -341,7 +389,9 @@ These are the default file pane bindings. `⌘` means Command, `⌥` means Optio
 | `⌘C` / `⌘X` / `⌘V` | Copy / cut / paste files |
 | `⌘⇧C` | Copy a path |
 | `F2` / `Shift F6` | Rename an item or a marked group |
-| `⌘⇧R` / `Ctrl M` | Open batch rename |
+| `⌘⇧R` / `Ctrl M` | Open [batch rename](#rename-templates-and-file-fields) |
+| `⌘⇧O` | [Organize files](#organize-files) in the active folder |
+| `⌥F7` then `⌥D` | [Find duplicates](#find-duplicates) |
 | `Ctrl Q` | Preview in the opposite pane |
 | `F3` / `F4` | Open the viewer / editor |
 | `F5` | Copy to the other pane, transfer over SFTP or extract from an archive |

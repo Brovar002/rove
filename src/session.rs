@@ -29,6 +29,21 @@ pub struct SessionState {
     pub terminal_height: Option<f32>,
 }
 
+// Discard an unreadable preset independently. A future field or damaged
+// entry must not reset the rest of the user's saved tabs and preferences.
+fn read_presets<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 impl Default for Places {
     fn default() -> Self {
         Self {
@@ -43,6 +58,8 @@ impl Default for Places {
             favorites: Vec::new(),
             workspaces: Vec::new(),
             sftp_profiles: Vec::new(),
+            rename_presets: Vec::new(),
+            organize_presets: Vec::new(),
         }
     }
 }
@@ -60,6 +77,16 @@ pub struct Places {
     pub flows: Vec<crate::pipeline::Template>,
     pub favorites: Vec<Bookmark>,
     pub workspaces: Vec<Workspace>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "read_presets"
+    )]
+    pub(crate) rename_presets: Vec<crate::bulk::Preset>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "read_presets"
+    )]
+    pub(crate) organize_presets: Vec<crate::organize::Preset>,
     #[serde(deserialize_with = "crate::remote::profiles::read_profiles")]
     pub(crate) sftp_profiles: Vec<crate::remote::profiles::Profile>,
 }
@@ -179,6 +206,20 @@ impl SessionState {
     pub fn validate(&mut self) {
         self.version = VERSION;
         self.places.automation.validate();
+        self.places
+            .rename_presets
+            .truncate(crate::bulk::MAX_PRESETS);
+        self.places
+            .organize_presets
+            .truncate(crate::organize::MAX_PRESETS);
+        let mut names = std::collections::HashSet::new();
+        self.places
+            .rename_presets
+            .retain(|p| p.valid() && names.insert(p.name.to_lowercase()));
+        names.clear();
+        self.places
+            .organize_presets
+            .retain(|p| p.valid() && names.insert(p.name.to_lowercase()));
         self.active_pane = self.active_pane.min(1);
         self.places
             .flows
@@ -542,6 +583,30 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn malformed_templates_do_not_reset_the_session_or_replace_a_good_rule() {
+        let good =
+            serde_json::json!({"name":"Receipts","pattern":"Invoices/{name}{ext}","mask":"*.pdf"});
+        let mut state:SessionState=serde_json::from_value(serde_json::json!({
+            "version":1,"active_pane":1,
+            "places":{"organize_presets":[{},good,{"name":"receipts","pattern":"Other/{name}{ext}","mask":"*"},{"name":"Escape","pattern":"../new","mask":"*"}],
+            "rename_presets":[{"name":"broken","settings":{"pattern":false}}] }
+        })).unwrap();
+        state.validate();
+        assert_eq!(state.active_pane, 1);
+        assert!(state.places.rename_presets.is_empty());
+        assert_eq!(state.places.organize_presets.len(), 1);
+        assert_eq!(
+            state.places.organize_presets[0].pattern,
+            "Invoices/{name}{ext}"
+        );
+        let json = serde_json::to_value(state).unwrap();
+        assert_eq!(
+            json["places"]["organize_presets"],
+            serde_json::json!([good])
+        );
+    }
 
     #[test]
     fn visual_preferences_preserve_legacy_tabs_and_round_trip() {

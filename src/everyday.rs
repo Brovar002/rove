@@ -285,6 +285,44 @@ impl Rove {
         );
     }
 
+    /// Organization only moves regular files. Do not remap their former
+    /// parent directories or leave an invisible selection in a different folder.
+    pub(crate) fn reflect_file_moves(
+        &mut self,
+        pairs: &[(PathBuf, PathBuf)],
+        cx: &mut Context<Self>,
+    ) {
+        let moved: std::collections::HashMap<_, _> = pairs
+            .iter()
+            .map(|(from, to)| (from.as_path(), to.as_path()))
+            .collect();
+        if moved.keys().any(|from| self.file_clipboard.is_cut(from)) {
+            self.file_clipboard.cancel_cut();
+        }
+        for pane in &mut self.panes {
+            for tab in &mut pane.tabs {
+                if tab.remote.is_none() && tab.archive.is_none() {
+                    tab.selection.retain(|p| !moved.contains_key(p.as_path()));
+                }
+            }
+        }
+        for i in 0..2 {
+            let tab = self.panes[i].tab();
+            if tab.remote.is_some() || tab.archive.is_some() {
+                continue;
+            }
+            let last = tab
+                .current_entry()
+                .and_then(|item| moved.get(item.path.as_path()))
+                .copied();
+            let reveal = last
+                .and_then(|to| to.strip_prefix(&tab.path).ok())
+                .and_then(|relative| relative.components().next())
+                .map(|name| tab.path.join(name));
+            self.reload_at(i, reveal, cx);
+        }
+    }
+
     /// Resolve from original names exactly once. Swaps and cycles never cascade.
     pub fn reflect_renames(&mut self, changes: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
         let Some(parent) = changes.first().and_then(|(old, _)| old.parent()) else {
@@ -387,6 +425,9 @@ impl Rove {
                     }
                     match event {
                         SearchEvent::Close => this.close_foreground(window, cx),
+                        SearchEvent::Duplicates(hidden) => {
+                            this.open_duplicates(*hidden, window, cx);
+                        }
                         SearchEvent::Preview(path, offset) => {
                             this.preview_path(path.clone(), *offset, window, cx)
                         }
@@ -508,6 +549,10 @@ impl Rove {
             editor.read(cx).focus_handle.focus(window);
         } else if let Some(viewer) = &self.viewer {
             viewer.read(cx).focus_handle.focus(window);
+        } else if let Some(view) = &self.tools.duplicates {
+            view.read(cx).focus_handle.focus(window);
+        } else if let Some(view) = &self.tools.organizer {
+            view.read(cx).focus_prompt(window, cx);
         } else if let Some(compare) = &self.tools.compare {
             compare.read(cx).focus_handle.focus(window);
         } else if let Some(bulk) = &self.tools.bulk {
@@ -537,12 +582,7 @@ impl Rove {
             self.dismiss_remote(window, cx);
             return;
         }
-        if self
-            .tools
-            .compare
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_applying())
-        {
+        if self.tools.applying(cx) {
             return;
         }
         if let Some(editor) = &self.editor {
@@ -555,15 +595,7 @@ impl Rove {
         } else if self.tools.busy() {
             self.tools.cancel();
             return;
-        } else if self.tools.compare.is_some() || self.tools.bulk.is_some() {
-            if self
-                .tools
-                .bulk
-                .as_ref()
-                .is_some_and(|bulk| bulk.read(cx).is_applying())
-            {
-                return;
-            }
+        } else if self.tools.panel_open() {
             self.tools.clear();
         } else if self.search.take().is_some() {
             self.search_subscription = None;

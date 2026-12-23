@@ -28,6 +28,7 @@ actions!(
     rove_search,
     [
         CloseSearch,
+        FindCopies,
         NextField,
         PreviousField,
         StartSearch,
@@ -51,6 +52,7 @@ pub fn init(cx: &mut App) {
     let results = Some("RoveSearch && !RoveTextInput");
     cx.bind_keys([
         KeyBinding::new("escape", CloseSearch, search),
+        KeyBinding::new("alt-d", FindCopies, search),
         KeyBinding::new("secondary-w", CloseSearch, search),
         KeyBinding::new("tab", NextField, search),
         KeyBinding::new("shift-tab", PreviousField, search),
@@ -73,6 +75,7 @@ pub fn init(cx: &mut App) {
 #[derive(Clone, Debug)]
 pub enum SearchEvent {
     Close,
+    Duplicates(bool),
     Reveal(PathBuf),
     Preview(PathBuf, Option<u64>),
     Edit(PathBuf, usize),
@@ -360,6 +363,16 @@ impl FileSearch {
                     .truncate()
                     .text_color(rgb(MUTED))
                     .child(self.root.display().to_string()),
+            )
+            .child(
+                action(
+                    "search-duplicates",
+                    crate::tr::file_tools::DUPLICATES_HINT.get(),
+                    false,
+                )
+                .on_click(
+                    cx.listener(|view, _, _, cx| cx.emit(SearchEvent::Duplicates(view.hidden))),
+                ),
             )
             .child(
                 action("search-close", crate::tr::common::CLOSE_HINT.get(), false)
@@ -707,6 +720,9 @@ impl Render for FileSearch {
             .line_height(px(ROW))
             .text_color(rgb(TEXT))
             .key_context("RoveSearch")
+            .on_action(cx.listener(|view, _: &FindCopies, _, cx| {
+                cx.emit(SearchEvent::Duplicates(view.hidden))
+            }))
             .track_focus(&self.focus_handle)
             // macOS may route a menu equivalent directly to the file-panel action.
             .on_action(cx.listener(|view, _: &crate::app::Preview, _, cx| view.open(false, cx)))

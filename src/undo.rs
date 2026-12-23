@@ -1,7 +1,7 @@
 //! Window-level history of successful local jobs. One command reverses a whole
 //! batch. Never serialize Trash locations or keep open file descriptors here.
 use crate::app::Rove;
-use crate::operations::journal::{Batch, MAX_ACTIONS};
+use crate::operations::journal::{Batch, MAX_ACTIONS, Report};
 use gpui::{Context, Window};
 use std::collections::VecDeque;
 use std::sync::{
@@ -9,9 +9,46 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+// Group transactions retain their own rollback logic. In particular a
+// two-name swap cannot be undone by independent filesystem renames.
+enum Entry {
+    Files(Batch),
+    Rename(crate::bulk::Undo),
+    Organize(crate::organize::Undo),
+}
+
+impl Entry {
+    fn len(&self) -> usize {
+        match self {
+            Self::Files(x) => x.len(),
+            Self::Rename(x) => x.len(),
+            Self::Organize(x) => x.len(),
+        }
+    }
+
+    fn apply(&mut self, cancel: &AtomicBool) -> Report {
+        let result = match self {
+            Self::Files(batch) => return batch.apply(cancel),
+            Self::Rename(x) => x.apply(cancel),
+            Self::Organize(x) => x.apply(cancel),
+        };
+        match result {
+            Ok(moved) => Report {
+                count: moved.len(),
+                moved,
+                error: None,
+            },
+            Err(reason) => Report {
+                error: Some(std::io::Error::other(reason)),
+                ..Report::default()
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct History {
-    stack: VecDeque<Batch>,
+    stack: VecDeque<Entry>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -29,10 +66,24 @@ impl History {
     pub fn push(&mut self, batch: Batch) {
         if batch.unavailable() {
             self.stack.clear();
-        } else if batch.len() > 0 {
-            self.stack.push_back(batch);
+        } else {
+            self.record(Entry::Files(batch));
+        }
+    }
+
+    pub fn renamed(&mut self, undo: crate::bulk::Undo) {
+        self.record(Entry::Rename(undo));
+    }
+
+    pub fn organized(&mut self, undo: crate::organize::Undo) {
+        self.record(Entry::Organize(undo));
+    }
+
+    fn record(&mut self, entry: Entry) {
+        if entry.len() > 0 {
+            self.stack.push_back(entry);
             while self.stack.len() > 32
-                || self.stack.iter().map(Batch::len).sum::<usize>() > MAX_ACTIONS
+                || self.stack.iter().map(Entry::len).sum::<usize>() > MAX_ACTIONS
             {
                 self.stack.pop_front();
             }
@@ -73,7 +124,8 @@ impl Rove {
             let (report, batch) = work.await;
             let _ = view.update(cx, |this, cx| {
                 this.undo.cancel = None;
-                this.undo.push(batch);
+                let organized = matches!(batch, Entry::Organize(_));
+                this.undo.record(batch);
                 if this.quitting {
                     return;
                 }
@@ -85,6 +137,8 @@ impl Rove {
                             this.reload(pane, cx);
                         }
                     }
+                } else if organized {
+                    this.reflect_file_moves(&report.moved, cx);
                 } else {
                     this.reflect_renames(&report.moved, cx);
                 }

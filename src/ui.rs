@@ -1342,6 +1342,12 @@ impl Render for Rove {
             .on_action(cx.listener(|this, _: &DisconnectSftp, window, cx| {
                 this.execute(Command::Disconnect, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &FindDuplicates, window, cx| {
+                this.execute(Command::Duplicates, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OrganizeFiles, window, cx| {
+                this.execute(Command::Organize, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &RenameMany, window, cx| {
                 this.execute(Command::BulkRename, window, cx)
             }))
@@ -1690,6 +1696,26 @@ impl Render for Rove {
                         .occlude()
                         .bg(rgb(BASE))
                         .child(screen),
+                )
+            })
+            .when_some(self.tools.duplicates.clone(), |view, duplicates| {
+                view.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgb(BASE))
+                        .child(duplicates),
+                )
+            })
+            .when_some(self.tools.organizer.clone(), |view, organizer| {
+                view.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgb(BASE))
+                        .child(organizer),
                 )
             })
             .when_some(self.tools.bulk.clone(), |view, bulk| {

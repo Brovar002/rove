@@ -122,6 +122,7 @@ fn single_group_and_remote_capabilities_are_kept_separate() {
     assert!(!has(local, Command::Edit));
     local.scope = Scope::Marked;
     assert!(has(local, Command::BulkRename));
+    assert!(has(local, Command::Organize));
     assert!(!has(local, Choice::OpenOther) && !has(local, Command::Open));
     assert!(!has(local, Command::CopyPath));
     let mut remote = menu(Remote, Local);
@@ -137,6 +138,7 @@ fn single_group_and_remote_capabilities_are_kept_separate() {
     remote.symlink = false;
     assert!(has(remote, Command::Permissions));
     remote.scope = Scope::Marked;
+    assert!(!has(remote, Command::Organize));
     assert!(!has(remote, Command::Permissions));
     assert!(menu(Remote, Local).rows().iter().any(|row| row.choice
         == Choice::Run(Command::Permissions)

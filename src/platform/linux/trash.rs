@@ -170,14 +170,22 @@ fn owner_marker(item: (u64, u64), info: &File) -> io::Result<String> {
 }
 
 pub(crate) fn recycle(path: &Path) -> io::Result<Option<PathBuf>> {
+    recycle_guarded(path, || Ok(()))
+}
+
+pub(crate) fn recycle_guarded(
+    path: &Path,
+    before_move: impl Fn() -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| crate::platform::paths::user_home().map(|home| home.join(".local/share")))
         .ok_or_else(invalid)?;
-    recycle_in(path, &data).map(Some)
+    recycle_checked(path, &data, before_move).map(Some)
 }
 
+#[cfg(test)]
 fn recycle_in(path: &Path, data: &Path) -> io::Result<PathBuf> {
     recycle_checked(path, data, || Ok(()))
 }
@@ -373,6 +381,25 @@ mod tests {
         fs::rename(copy, &receipt).unwrap();
         forget(&recycled, (st.dev(), st.ino()));
         assert!(receipt.exists());
+    }
+
+    #[test]
+    fn cancelled_duplicate_cleanup_discards_receipt_and_leaves_the_copy() {
+        let f = Fixture::new();
+        let source = f.0.join("last-copy");
+        let keep = f.0.join("keeper");
+        fs::write(&source, b"contents").unwrap();
+        fs::copy(&source, &keep).unwrap();
+        let receipt = f.data().join("Trash/info/last-copy.trashinfo");
+        let result = recycle_checked(&source, &f.data(), || {
+            assert!(receipt.is_file());
+            fs::remove_file(&keep)?;
+            fs::metadata(&keep).map(|_| ())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(source).unwrap(), b"contents");
+        assert!(!receipt.exists());
+        assert!(!f.data().join("Trash/files/last-copy").exists());
     }
 
     #[test]

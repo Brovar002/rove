@@ -113,8 +113,7 @@ impl Rove {
             || self.editor.is_some()
             || self.search.is_some()
             || self.tools.busy()
-            || self.tools.bulk.is_some()
-            || self.tools.compare.is_some()
+            || self.tools.panel_open()
             || self.has_conflict()
     }
 
@@ -927,6 +926,12 @@ impl Rove {
         if let Some(compare) = &self.tools.compare {
             compare.read(cx).cancel_sync();
         }
+        if let Some(view) = &self.tools.duplicates {
+            view.read(cx).cancel();
+        }
+        if let Some(view) = &self.tools.organizer {
+            view.read(cx).cancel();
+        }
         self.tools.cancel();
         let ai_clients = self.ai.stop_for_quit();
         self.operation_queue.clear();
@@ -959,16 +964,7 @@ impl Rove {
                             .as_ref()
                             .is_some_and(|screen| screen.read(cx).writing())
                         || this.remote.busy()
-                        || this
-                            .tools
-                            .compare
-                            .as_ref()
-                            .is_some_and(|view| view.read(cx).is_applying())
-                        || this
-                            .tools
-                            .bulk
-                            .as_ref()
-                            .is_some_and(|bulk| bulk.read(cx).is_applying())
+                        || this.tools.applying(cx)
                         || this.ai.applying()
                         || this.rename.as_ref().is_some_and(|draft| draft.saving)
                 })

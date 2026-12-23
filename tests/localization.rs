@@ -24,10 +24,24 @@ fn language_switch_updates_existing_labels_and_formats_named_fields() {
         assert_eq!(label.get(), messages["agents"]["refresh_diff"]);
         assert_eq!(Language::Ru.native_name(), ru["language"]["russian"]);
         assert_eq!(Language::En.native_name(), en["language"]["english"]);
+        let field_hint = messages["bulk"]["unknown_field"].as_str().unwrap();
+        let shortcut = if cfg!(target_os = "linux") {
+            "Ctrl+J"
+        } else {
+            "⌘J"
+        };
         assert_eq!(
             tr::bulk::UNKNOWN_FIELD.get(),
-            messages["bulk"]["unknown_field"]
+            field_hint.replace("⌘J", shortcut)
         );
+        assert!(tr::bulk::UNKNOWN_FIELD.get().contains(shortcut));
+        assert!(tr::rename_tools::FIELDS.get().contains(shortcut));
+        for (group, title) in [
+            ("duplicates", tr::duplicates::TITLE),
+            ("organize", tr::organize::TITLE),
+        ] {
+            assert_eq!(title.get(), messages[group]["title"]);
+        }
         assert_eq!(
             tr::operations::additional_errors(&23),
             messages["operations"]["additional_errors"]
