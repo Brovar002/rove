@@ -2616,7 +2616,7 @@ mod tests {
         fs::write(&target, b"payload").unwrap();
         symlink(&target, &path).unwrap();
         let mut tab = crate::app::Tab::new(0, dir.clone());
-        tab.entries = crate::files::read_directory(&dir, false).unwrap();
+        tab.entries = crate::files::read_directory(&dir, false).unwrap().into();
         tab.visible.push(0);
         tab.cursor = Some(0);
         let sources = vec![path.clone()];

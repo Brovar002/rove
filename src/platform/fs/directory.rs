@@ -23,6 +23,13 @@ pub(crate) fn for_each_name(
     directory: &File,
     mut visit: impl FnMut(&OsStr) -> io::Result<()>,
 ) -> io::Result<()> {
+    for_each_entry(directory, |name, _| visit(name))
+}
+
+pub(crate) fn for_each_entry(
+    directory: &File,
+    mut visit: impl FnMut(&OsStr, bool) -> io::Result<()>,
+) -> io::Result<()> {
     // Reopen "." instead of duplicating the descriptor. A duplicate would share
     // its stream offset and could make the next scan look empty.
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
@@ -56,7 +63,9 @@ pub(crate) fn for_each_name(
         // SAFETY: the NUL-terminated name is borrowed only until the next read.
         let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
         if !matches!(bytes, b"." | b"..") {
-            visit(OsStr::from_bytes(bytes))?;
+            // SAFETY: the stream cannot advance before the visitor returns.
+            let is_dir = unsafe { (*entry).d_type == libc::DT_DIR };
+            visit(OsStr::from_bytes(bytes), is_dir)?;
         }
     }
 }

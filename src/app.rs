@@ -1,4 +1,7 @@
 mod history;
+mod performance;
+mod projection;
+mod reconcile;
 use crate::everyday::RenameDraft;
 use crate::files::{self, FileEntry};
 use crate::input::{InputEvent, TextInput};
@@ -643,7 +646,7 @@ mod tests {
         tab.filter = "ITEM".into();
         tab.rebuild();
         assert_eq!(tab.visible[0], 255);
-        let mut changed = tab.entries.clone();
+        let mut changed = tab.entries.as_ref().clone();
         changed[0].size = 512;
         tab.install_entries(changed, true);
         assert_eq!(tab.visible[0], 0);
@@ -655,7 +658,7 @@ mod tests {
         tab.rebuild();
         assert_eq!(&tab.visible[..3], &[1, 256, 2]);
         assert_eq!(tab.counts.selected_bytes, 255);
-        let mut changed = tab.entries.clone();
+        let mut changed = tab.entries.as_ref().clone();
         changed.pop();
         tab.install_entries(changed, true);
         assert_eq!(tab.visible.len(), 256);
@@ -692,7 +695,11 @@ pub(crate) struct Tab {
     pub path: PathBuf,
     history: Vec<history::Visit>,
     pub history_position: usize,
-    pub entries: Vec<FileEntry>,
+    pub entries: Arc<Vec<FileEntry>>,
+    read_cancel: projection::Cancellation,
+    projection: projection::Cancellation,
+    pending_anchor: Option<usize>,
+    last_query: String,
     pub counts: crate::metrics::Counts,
     pub directory_id: Option<crate::operations::volume::Id>,
     pub slow_read: bool,
@@ -701,7 +708,7 @@ pub(crate) struct Tab {
     // Preserve the full sorted order across edits to the filter. A refresh
     // invalidates it even when the replacement has the same length.
     sort_key: Option<(Sort, bool, u64)>,
-    unfiltered: Vec<usize>,
+    unfiltered: Arc<Vec<usize>>,
     pub visible: Vec<usize>,
     pub cursor: Option<usize>,
     pub selection: HashSet<PathBuf>,
@@ -725,13 +732,17 @@ impl Tab {
             history: vec![history::Visit::new(path.clone())],
             path,
             history_position: 0,
-            entries: Vec::new(),
+            entries: Default::default(),
+            read_cancel: Default::default(),
+            projection: Default::default(),
+            pending_anchor: None,
+            last_query: String::new(),
             counts: Default::default(),
             directory_id: None,
             slow_read: false,
             ordered: false,
             sort_key: None,
-            unfiltered: Vec::new(),
+            unfiltered: Default::default(),
             git: Default::default(),
             visible: Vec::new(),
             cursor: None,
@@ -752,8 +763,12 @@ impl Tab {
         self.git.clear();
         self.ordered = false;
         self.sort_key = None;
-        self.entries = Vec::new();
-        self.unfiltered = Vec::new();
+        self.read_cancel.cancel();
+        self.projection.cancel();
+        self.pending_anchor = None;
+        self.last_query.clear();
+        self.entries = Default::default();
+        self.unfiltered = Default::default();
         self.visible = Vec::new();
         self.counts = Default::default();
         self.selection = HashSet::new();
@@ -822,13 +837,17 @@ impl Tab {
         self.ordered && self.selection.len() <= self.entries.len() / 128
     }
 
-    fn sort_indices(&self, order: &mut [usize]) {
-        let entries = &self.entries;
-        let descending = self.descending;
+    fn sort_indices(
+        entries: &[FileEntry],
+        ordered: bool,
+        sort: Sort,
+        descending: bool,
+        order: &mut [usize],
+    ) {
         // A stable sort by size or time already breaks ties by name when
         // the local listing starts in name order.
-        if self.ordered {
-            match self.sort {
+        if ordered {
+            match sort {
                 Sort::Size => {
                     return order.sort_by_cached_key(|&i| {
                         let entry = &entries[i];
@@ -852,7 +871,7 @@ impl Tab {
             }
         }
         let names: Vec<_> = entries.iter().map(|e| files::folded(&e.name)).collect();
-        let extensions: Vec<_> = if self.sort == Sort::Extension {
+        let extensions: Vec<_> = if sort == Sort::Extension {
             names
                 .iter()
                 .map(|name| Path::new(&**name).extension().unwrap_or_default())
@@ -863,7 +882,7 @@ impl Tab {
         order.sort_by(|&i, &j| {
             let a = &entries[i];
             let b = &entries[j];
-            let value = match self.sort {
+            let value = match sort {
                 Sort::Name => names[i].cmp(&names[j]),
                 Sort::Extension if a.is_dir && b.is_dir => names[i].cmp(&names[j]),
                 Sort::Extension => extensions[i].cmp(extensions[j]),
@@ -879,17 +898,31 @@ impl Tab {
     }
 
     fn rebuild(&mut self) {
+        self.projection.cancel();
+        let pending = self.pending_anchor.take();
         self.range = None;
-        let parent_selected = self.cursor.is_none()
+        let parent_selected = pending.is_none()
+            && self.cursor.is_none()
             && (self.archive.is_some() || self.remote.is_some() || self.path.parent().is_some())
             && self.filter.is_empty();
-        let current = self.cursor.and_then(|i| self.visible.get(i)).copied();
+        let current = self
+            .cursor
+            .and_then(|i| self.visible.get(i))
+            .copied()
+            .or(pending);
         let query = self.filter.to_lowercase();
         let n = self.entries.len();
         let key = (self.sort, self.descending, self.revision);
         let matches = |e: &FileEntry| files::folded(&e.name).contains(&query);
-        if self.ordered && self.sort == Sort::Name && !self.descending {
-            self.unfiltered = Vec::new();
+        if self.sort_key == Some(key)
+            && !self.last_query.is_empty()
+            && query.starts_with(&self.last_query)
+            && self.visible.len() < n / 4
+        {
+            // Extending a selective query cannot introduce new matches.
+            self.visible.retain(|&i| matches(&self.entries[i]));
+        } else if self.ordered && self.sort == Sort::Name && !self.descending {
+            self.unfiltered = Default::default();
             self.visible.clear();
             if query.is_empty() {
                 self.visible.extend(0..n);
@@ -903,14 +936,20 @@ impl Tab {
                 );
             }
         } else {
-            let mut order = std::mem::take(&mut self.unfiltered);
+            let mut order = Arc::unwrap_or_clone(std::mem::take(&mut self.unfiltered));
             if self.sort_key != Some(key) || order.len() != n {
                 if self.sort_key == Some(key) && self.visible.len() == n {
                     order = std::mem::take(&mut self.visible);
                 } else {
                     order.clear();
                     order.extend(0..n);
-                    self.sort_indices(&mut order);
+                    Self::sort_indices(
+                        &self.entries,
+                        self.ordered,
+                        self.sort,
+                        self.descending,
+                        &mut order,
+                    );
                 }
             }
             if query.is_empty() {
@@ -922,14 +961,15 @@ impl Tab {
                 self.visible.clear();
                 self.visible
                     .extend(order.iter().copied().filter(|&i| hits[i]));
-                self.unfiltered = order;
+                self.unfiltered = Arc::new(order);
             }
         }
         self.sort_key = Some(key);
+        self.last_query = query;
         self.cursor = current
             .and_then(|i| self.visible.iter().position(|&index| index == i))
             .or_else(|| (!parent_selected && !self.visible.is_empty()).then_some(0));
-        self.recount();
+        self.recount_visible();
     }
 
     pub(crate) fn replace_entries(&mut self, entries: Vec<FileEntry>) {
@@ -937,81 +977,41 @@ impl Tab {
     }
 
     fn install_entries(&mut self, entries: Vec<FileEntry>, ordered: bool) {
-        if self.entries == entries {
+        if *self.entries == entries && self.ordered == ordered {
             return;
         }
+        self.install_new(Arc::new(entries), ordered, None);
+    }
+
+    fn install_new(
+        &mut self,
+        entries: Arc<Vec<FileEntry>>,
+        ordered: bool,
+        prepared: Option<projection::Prepared>,
+    ) {
+        self.projection.cancel();
         // Capture at completion so a pending refresh preserves the user's latest cursor.
-        let current = self.current_entry().map(|entry| entry.path.clone());
-        // A single cursor or mark should not require hashing the entire
-        // directory. Fall back to the full identity checks on a missing path.
-        let all_present = ordered
-            && self.selection.len() <= entries.len() / 128
-            && current
-                .iter()
-                .chain(self.selection.iter())
-                .all(|p| Self::find_ordered(&entries, p).is_some());
-        let mut renamed = std::collections::HashMap::new();
-        if !all_present {
-            let existing: HashSet<_> = if current.is_some() || !self.selection.is_empty() {
-                entries.iter().map(|entry| entry.path.as_path()).collect()
-            } else {
-                HashSet::new()
-            };
-            // Follow a renamed object only when its inode is unambiguous. Hard links
-            // must not silently transfer a selection to an unrelated directory entry.
-            if current
-                .as_ref()
-                .is_some_and(|path| !existing.contains(path.as_path()))
-                || self
-                    .selection
-                    .iter()
-                    .any(|path| !existing.contains(path.as_path()))
-            {
-                let old_paths: HashSet<_> = self.entries.iter().map(|e| e.path.as_path()).collect();
-                let mut previously_seen = HashSet::new();
-                let mut ids = std::collections::HashMap::new();
-                for entry in &entries {
-                    if let Some(id) = entry.identity {
-                        ids.entry(id)
-                            .and_modify(|candidate| *candidate = None)
-                            .or_insert(Some(&entry.path));
-                    }
-                }
-                for id in self.entries.iter().filter_map(|e| e.identity) {
-                    if !previously_seen.insert(id) {
-                        ids.remove(&id);
-                    }
-                }
-                for old in &self.entries {
-                    if !existing.contains(old.path.as_path())
-                        && let Some(id) = old.identity
-                        && let Some(Some(path)) = ids.get(&id)
-                        && !old_paths.contains(path.as_path())
-                    {
-                        renamed.insert(old.path.clone(), (*path).clone());
-                    }
-                }
-            }
-            self.selection = self
-                .selection
-                .drain()
-                .filter_map(|path| {
-                    if existing.contains(path.as_path()) {
-                        Some(path)
-                    } else {
-                        renamed.get(&path).cloned()
-                    }
-                })
-                .collect();
-        }
+        let current = self
+            .current_entry()
+            .or_else(|| self.pending_anchor.and_then(|i| self.entries.get(i)))
+            .map(|entry| entry.path.clone());
+        self.pending_anchor = None;
+        let current = self
+            .reconcile(current.as_deref(), &entries, ordered)
+            .or(current);
         self.sort_key = None;
         self.ordered = ordered;
         self.entries = entries;
         self.visible.clear();
         self.cursor = None;
-        self.rebuild();
+        if let Some(index) = prepared.filter(|rows| rows.fits(self)) {
+            index.install(self, None);
+        } else {
+            self.rebuild();
+        }
+        self.recount_selected();
         if let Some(path) = current {
-            let path = renamed.get(&path).unwrap_or(&path);
+            let path = &path;
             let destination = if ordered {
                 Self::find_ordered(&self.entries, path)
                     .and_then(|i| self.visible.iter().position(|&index| index == i))
@@ -1364,6 +1364,9 @@ fn command_list(
 }
 
 pub(crate) struct Rove {
+    probe: Option<performance::Probe>,
+    pub(crate) row_labels: crate::ui::RowLabels,
+
     pub automation: automation::Automation,
     pub file_menu: Option<crate::ui::file_menu::FileMenu>,
     pub recovery: crate::recovery_ui::Recovery,
@@ -1616,8 +1619,10 @@ impl Rove {
                             let tab = this.panes[index].tab_mut();
                             tab.filter = value.clone();
                             tab.clear_selection();
-                            tab.rebuild();
                             tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            if !this.project_large_tab(index, true, cx) {
+                                this.panes[index].tab_mut().rebuild();
+                            }
                         }
                         InputEvent::Submitted(_) => this.focus.focus(window),
                         InputEvent::Cancelled => this.escape(window, cx),
@@ -1673,6 +1678,9 @@ impl Rove {
             },
         ));
         let mut this = Self {
+            probe: performance::Probe::from_env(),
+            row_labels: Default::default(),
+
             automation: Default::default(),
             file_menu: None,
             recovery: Default::default(),
@@ -1852,22 +1860,68 @@ impl Rove {
             .detach();
         }
         let retained = self.recovery.visible_name(id, &path);
+        let interrupted_projection = tab.projecting();
+        tab.projection.cancel();
+        let cancel = tab.read_cancel.renew();
+        let view_cancel = cancel.clone();
+        let view = projection::View::of(tab);
+        let previous = tab.entries.clone();
+        let pending = interrupted_projection
+            || !tab.ordered
+            || tab.sort_key.is_none()
+            || tab
+                .sort_key
+                .is_some_and(|(s, d, _)| s != tab.sort || d != tab.descending);
         let task = cx.background_executor().spawn(async move {
             let path = std::fs::canonicalize(&path)?;
             let id = crate::operations::volume::identity(&path)?;
-            let entries = match retained.as_deref() {
-                Some(name) => files::read_directory_including(&path, show_hidden, Some(name))?,
-                None => files::read_directory(&path, show_hidden)?,
+            let entries = files::read_directory_interruptible(
+                &path,
+                show_hidden,
+                retained.as_deref(),
+                &cancel,
+            )?;
+            let changed = *previous != entries;
+            let entries = if changed { Arc::new(entries) } else { previous };
+            let prepared = if (changed || pending) && entries.len() >= projection::LARGE {
+                view.build(&entries, Arc::default(), None, &cancel)
+            } else {
+                None
             };
             if crate::operations::volume::identity(&path)? != id {
                 return Err(std::io::Error::other(
                     crate::tr::operations::DESTINATION_REPLACED.get(),
                 ));
             }
-            Ok::<_, std::io::Error>((path, entries, id))
+            Ok::<_, std::io::Error>((path, entries, id, prepared))
         });
         cx.spawn(async move |entity, cx| {
-            let result = task.await;
+            let mut result = task.await;
+            // A filter or sort can change while a filesystem read is in flight.
+            // Recompute on the worker, never synchronously sort a stale million-row result.
+            while let Ok((_, entries, _, Some(rows))) = &result {
+                let Ok(Some(latest)) = entity.update(cx, |this, _| {
+                    this.panes
+                        .iter()
+                        .flat_map(|p| &p.tabs)
+                        .find(|t| t.id == id && t.revision == revision)
+                        .and_then(|tab| (!rows.fits(tab)).then(|| projection::View::of(tab)))
+                }) else {
+                    break;
+                };
+                let source = entries.clone();
+                let flag = view_cancel.clone();
+                let refreshed = cx
+                    .background_executor()
+                    .spawn(async move { latest.build(&source, Arc::default(), None, &flag) })
+                    .await;
+                if refreshed.is_none() {
+                    return;
+                }
+                if let Ok((_, _, _, rows)) = &mut result {
+                    *rows = refreshed;
+                }
+            }
             let _ = entity.update(cx, |this, cx| {
                 let tab = this
                     .panes
@@ -1880,11 +1934,24 @@ impl Rove {
                 tab.loading = false;
                 tab.slow_read = false;
                 match result {
-                    Ok((path, entries, directory_id)) => {
+                    Ok((path, entries, directory_id, prepared)) => {
                         tab.directory_id = Some(directory_id);
                         tab.path = path.clone();
                         tab.history[tab.history_position].path = path;
-                        tab.install_entries(entries, true);
+                        if pending || !Arc::ptr_eq(&entries, &tab.entries) || prepared.is_some() {
+                            // Drop large path/name allocations on a worker, not during a frame.
+                            let retired = (tab.entries.len() >= projection::LARGE)
+                                .then(|| tab.entries.clone());
+                            tab.install_new(entries, true, prepared);
+                            if let Some(old) = retired {
+                                cx.background_executor()
+                                    .spawn(async move { drop(old) })
+                                    .detach();
+                            }
+                        }
+                        if interrupted_projection && let Some(row) = tab.cursor {
+                            tab.scroll.scroll_to_item(row, ScrollStrategy::Center);
+                        }
                         if let Some(target) = reveal.as_ref().or(remembered.as_ref()) {
                             if let Some(row) = tab.row_for_path(target) {
                                 tab.cursor = Some(row);

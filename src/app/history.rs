@@ -17,8 +17,10 @@ impl Tab {
     fn save_position(&mut self) {
         if self.archive.is_none() && self.remote.is_none() && !self.loading && self.error.is_none()
         {
-            self.history[self.history_position].cursor =
-                self.current_entry().map(|e| e.path.clone());
+            self.history[self.history_position].cursor = self
+                .current_entry()
+                .or_else(|| self.pending_anchor.and_then(|i| self.entries.get(i)))
+                .map(|e| e.path.clone());
         }
     }
 

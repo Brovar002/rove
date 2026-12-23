@@ -14,14 +14,18 @@ fn file_bytes(entry: &FileEntry) -> u64 {
     if entry.is_dir { 0 } else { entry.size }
 }
 
+// Do not retain a giant empty hash table after deselection. Even a single
+// sparse mark would make HashSet::iter walk the previous allocation.
+const REUSABLE_MARKS: usize = 4096;
+
 impl Tab {
-    /// Called after rebuilding the visible indices, including after a refresh
-    /// that might have resized or renamed an already marked file.
-    pub(crate) fn recount(&mut self) {
-        let mut counts = Counts::default();
+    /// Filtering changes the visible totals but does not touch the marks.
+    pub(crate) fn recount_visible(&mut self) {
+        let mut dirs = 0usize;
+        let mut bytes = 0u64;
         let mut add = |entry: &FileEntry| {
-            counts.dirs += usize::from(entry.is_dir);
-            counts.bytes = counts.bytes.saturating_add(file_bytes(entry));
+            dirs += usize::from(entry.is_dir);
+            bytes = bytes.saturating_add(file_bytes(entry));
         };
         if self.visible.len() == self.entries.len() {
             // Read sequentially even when sorted by date or size.
@@ -31,7 +35,24 @@ impl Tab {
                 add(&self.entries[i]);
             }
         }
-        counts.files = self.visible.len() - counts.dirs;
+        self.counts.dirs = dirs;
+        self.counts.files = self.visible.len() - dirs;
+        self.counts.bytes = bytes;
+    }
+
+    /// A refresh may have resized or renamed even a filtered-out item.
+    #[cfg(test)]
+    pub(crate) fn recount(&mut self) {
+        self.recount_visible();
+        self.recount_selected();
+    }
+
+    pub(crate) fn recount_selected(&mut self) {
+        let mut counts = Counts {
+            selected_bytes: 0,
+            selected_files: 0,
+            ..self.counts
+        };
         if !self.selection.is_empty() {
             // A filtered-out mark still participates in file operations.
             let mut mark = |e: &FileEntry| {
@@ -44,7 +65,7 @@ impl Tab {
                     .filter_map(|path| self.listed_entry(path))
                     .for_each(mark);
             } else {
-                for entry in &self.entries {
+                for entry in self.entries.iter() {
                     if self.selection.contains(&entry.path) {
                         mark(entry);
                     }
@@ -54,8 +75,17 @@ impl Tab {
         self.counts = counts;
     }
 
+    fn reset_marks(&mut self, next_len: usize) {
+        if self.selection.capacity() > REUSABLE_MARKS.max(next_len.saturating_mul(4)) {
+            self.selection = Default::default();
+        } else {
+            self.selection.clear();
+        }
+        self.selection.reserve(next_len);
+    }
+
     pub(crate) fn clear_selection(&mut self) {
-        self.selection.clear();
+        self.reset_marks(0);
         self.counts.selected_bytes = 0;
         self.counts.selected_files = 0;
     }
@@ -79,9 +109,11 @@ impl Tab {
         let entry = &self.entries[index];
         if !self.selection.remove(&entry.path) {
             self.mark_row(row);
+        } else if self.selection.is_empty() {
+            self.clear_selection();
         } else if self.counts.selected_bytes == u64::MAX {
             // Saturation lost information. Recover the exact remainder.
-            self.recount();
+            self.recount_selected();
         } else {
             self.counts.selected_bytes -= file_bytes(entry);
             self.counts.selected_files -= usize::from(!entry.is_dir);
@@ -89,8 +121,7 @@ impl Tab {
     }
 
     pub(crate) fn mark_visible(&mut self) {
-        self.selection.clear();
-        self.selection.reserve(self.visible.len());
+        self.reset_marks(self.visible.len());
         self.selection
             .extend(self.visible.iter().map(|&i| self.entries[i].path.clone()));
         self.counts.selected_bytes = self.counts.bytes;
@@ -155,6 +186,46 @@ mod tests {
         tab.clear_selection();
         assert_eq!(tab.counts.selected_bytes, 0);
         assert_eq!(tab.counts.bytes, 37);
+    }
+
+    #[test]
+    fn changing_the_filter_keeps_all_marks_and_matches_a_full_recount() {
+        let mut tab = Tab::new(1, "/test".into());
+        tab.replace_entries(vec![
+            entry("a", 10, false),
+            entry("b", 20, false),
+            entry("folder", 4096, true),
+        ]);
+        tab.mark_visible();
+        for visible in [vec![2], vec![0, 2], vec![1], vec![], vec![2, 1, 0]] {
+            tab.visible = visible;
+            tab.recount_visible();
+            let filtered = tab.counts;
+            assert_eq!(filtered.selected_files, 2);
+            assert_eq!(filtered.selected_bytes, 30);
+            tab.recount();
+            assert_eq!(tab.counts, filtered);
+        }
+    }
+
+    #[test]
+    fn sparse_marks_do_not_keep_an_oversized_table_after_clear_or_filter() {
+        let mut tab = Tab::new(1, "/test".into());
+        tab.replace_entries(vec![entry("file", 42, false)]);
+        tab.selection.reserve(REUSABLE_MARKS * 2);
+        tab.mark_row(0);
+        tab.clear_selection();
+        assert_eq!(tab.selection.capacity(), 0);
+        tab.selection.reserve(REUSABLE_MARKS * 2);
+        tab.mark_visible();
+        assert!(tab.selection.capacity() <= REUSABLE_MARKS);
+        assert_eq!(tab.selection.len(), 1);
+        assert_eq!(tab.counts.selected_bytes, 42);
+        tab.selection.reserve(REUSABLE_MARKS * 2);
+        tab.toggle_row(0);
+        assert_eq!(tab.selection.capacity(), 0);
+        assert_eq!(tab.counts.selected_files, 0);
+        assert_eq!(tab.counts.selected_bytes, 0);
     }
 
     #[test]

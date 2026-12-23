@@ -180,7 +180,11 @@ impl Rove {
             return;
         }
         let tab = self.panes[pane].tab();
-        if tab.loading || tab.dirty || tab.remote.as_ref().is_some_and(|r| r.listing) {
+        if tab.loading
+            || tab.projecting()
+            || tab.dirty
+            || tab.remote.as_ref().is_some_and(|r| r.listing)
+        {
             return;
         }
         if let Hit::Row(index) = hit

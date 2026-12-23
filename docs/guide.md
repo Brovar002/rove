@@ -12,7 +12,7 @@ Press `Tab` to switch panes. Use `Enter` to open a folder or launch a file in it
 
 - **Paths.** Click an ancestor in the path to jump there. Click the current folder name or press `⌘L` to select the whole path for replacement. Going up selects the folder you left. Back and Forward remember the cursor in each local folder for that visit. Each tab keeps its own history.
 - **Tabs.** `⌘T` opens a tab and `⌘W` closes it. Each pane numbers its own tabs. Use `⌘1`–`⌘9` for the first nine or `Ctrl Tab` and `Ctrl Shift Tab` to cycle through all of them.
-- **Filter.** Press `⌘F` or click the filter icon next to the path. Clear the query and press `Esc` to hide the field. Moving focus leaves the field in place.
+- **Filter.** Press `⌘F` or click the filter icon next to the path. Clear the query and press `Esc` to hide the field. Moving focus leaves the field in place. In a large local folder, you can continue typing while Rove prepares the matching rows. Wait for the list before opening a file.
 - **Sort.** Click a column heading to sort. Click again to reverse the order. The available keys are name, extension, size and modification date.
 - **Status.** The bottom of each pane shows folder and file counts and total file size. Marking items switches the total to the marked files. If you only mark folders, the size disappears because Rove does not count their contents recursively.
 - **Permissions.** The status line shows the current name and, when space allows, Unix permissions. Hover for an explanation of owner, group and other permissions. Symlinks show the link's own mode. This indicator is hidden in archives and SFTP panes.

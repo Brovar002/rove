@@ -18,6 +18,20 @@ jobs:
   lint:
     uses: ./.github/workflows/rust-lint.yml
 
+  # Keep the two outputs distinct. A reusable matrix job exposes only
+  # the last successful set of outputs to its caller.
+  linux_aarch64:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    uses: ./.github/workflows/linux-build.yml
+    with:
+      arch: aarch64
+
+  linux_x86_64:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    uses: ./.github/workflows/linux-build.yml
+    with:
+      arch: x86_64
+
   verify:
     needs: lint
     runs-on: macos-15
@@ -137,25 +151,47 @@ jobs:
             dist/SHA256SUMS
 
   sign:
-    needs: verify
+    needs: [verify, linux_aarch64, linux_x86_64]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     environment: macos-release
     runs-on: macos-15
     timeout-minutes: 110
     outputs:
       artifact: ${{ steps.packages.outputs.artifact-id }}
+      manifest: ${{ steps.finalized.outputs.manifest }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Match the tag checkout and the verified application
+      - name: Check both Linux builds and the signing input before using credentials
+        id: preflight
         env:
           APP_ARTIFACT: ${{ needs.verify.outputs.application }}
           BUILD_COMMIT: ${{ needs.verify.outputs.commit }}
+          AARCH64_ARTIFACT: ${{ needs.linux_aarch64.outputs.artifact }}
+          AARCH64_COMMIT: ${{ needs.linux_aarch64.outputs.commit }}
+          AARCH64_MANIFEST: ${{ needs.linux_aarch64.outputs.manifest }}
+          X86_64_ARTIFACT: ${{ needs.linux_x86_64.outputs.artifact }}
+          X86_64_COMMIT: ${{ needs.linux_x86_64.outputs.commit }}
+          X86_64_MANIFEST: ${{ needs.linux_x86_64.outputs.manifest }}
         run: |
-          [[ "$APP_ARTIFACT" =~ ^[0-9]+$ ]]
-          [[ "$(git rev-parse HEAD)" == "$BUILD_COMMIT" ]]
+          reject_release() { echo "$1" >&2; exit 1; }
+          # A push may refer to an annotated tag. Compare commit objects.
+          event_commit=$(git rev-parse --verify "$GITHUB_SHA^{commit}")
+          [[ "$(git rev-parse HEAD)" == "$BUILD_COMMIT" && "$BUILD_COMMIT" == "$event_commit" ]] ||
+            reject_release "The signing checkout differs from the verified commit."
+          [[ "$AARCH64_COMMIT" == "$BUILD_COMMIT" && "$X86_64_COMMIT" == "$BUILD_COMMIT" ]] ||
+            reject_release "A Linux build is from a different commit."
+          for id in "$APP_ARTIFACT" "$AARCH64_ARTIFACT" "$X86_64_ARTIFACT"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || reject_release "Missing or invalid build artifact."
+          done
+          [[ "$APP_ARTIFACT" != "$AARCH64_ARTIFACT" && "$APP_ARTIFACT" != "$X86_64_ARTIFACT" &&
+             "$AARCH64_ARTIFACT" != "$X86_64_ARTIFACT" ]] ||
+            reject_release "Expected three independent build artifacts."
+          [[ "$AARCH64_MANIFEST" =~ ^[a-f0-9]{64}$ && "$X86_64_MANIFEST" =~ ^[a-f0-9]{64}$ &&
+             "$AARCH64_MANIFEST" != "$X86_64_MANIFEST" ]] ||
+            reject_release "Missing or invalid Linux build checksums."
 
       - uses: actions/setup-python@v6
         with:
@@ -198,10 +234,13 @@ jobs:
         run: python3 -I -S scripts/sign_macos.py notarize
 
       - name: Staple the ticket, check Gatekeeper and checksum final assets
+        id: finalized
         run: |
           python3 scripts/sign_macos.py finalize
           cd dist
           shasum -a 256 -c SHA256SUMS
+          manifest=$(shasum -a 256 SHA256SUMS | cut -d ' ' -f1)
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
 
       - name: Save notarized release packages
         id: packages
@@ -217,7 +256,7 @@ jobs:
             dist/SHA256SUMS
 
   publish:
-    needs: [verify, sign]
+    needs: [verify, linux_aarch64, linux_x86_64, sign]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -225,24 +264,46 @@ jobs:
       contents: write
     steps:
       # No checkout or execution of downloaded project code in this job.
-      - name: Require the notarized artifact
+      - name: Require all three tested artifacts
+        id: inputs
         env:
           RELEASE_ARTIFACT: ${{ needs.sign.outputs.artifact }}
-        run: '[[ "$RELEASE_ARTIFACT" =~ ^[0-9]+$ ]]'
+          AARCH64_ARTIFACT: ${{ needs.linux_aarch64.outputs.artifact }}
+          X86_64_ARTIFACT: ${{ needs.linux_x86_64.outputs.artifact }}
+        run: |
+          for id in "$RELEASE_ARTIFACT" "$AARCH64_ARTIFACT" "$X86_64_ARTIFACT"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || exit 1
+          done
+          [[ "$RELEASE_ARTIFACT" != "$AARCH64_ARTIFACT" && "$RELEASE_ARTIFACT" != "$X86_64_ARTIFACT" ]] || exit 1
+          [[ "$AARCH64_ARTIFACT" != "$X86_64_ARTIFACT" ]] || exit 1
 
       - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.sign.outputs.artifact }}
           merge-multiple: true
-          path: packages
+          path: macos
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.linux_aarch64.outputs.artifact }}
+          merge-multiple: true
+          path: aarch64
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.linux_x86_64.outputs.artifact }}
+          merge-multiple: true
+          path: x86_64
 
       - name: Validate release files and extract notes
         id: assets
         env:
           VERIFIED_CHANGELOG: ${{ needs.verify.outputs.changelog }}
-        working-directory: packages
+          MACOS_MANIFEST: ${{ needs.sign.outputs.manifest }}
+          AARCH64_MANIFEST: ${{ needs.linux_aarch64.outputs.manifest }}
+          X86_64_MANIFEST: ${{ needs.linux_x86_64.outputs.manifest }}
         run: |
-          python3 -I - <<'PY'
+          python3 -I -S - <<'PY'
           import hashlib
           import os
           import re
@@ -254,19 +315,31 @@ jobs:
               raise SystemExit("Invalid version tag")
           stem = "Rove-" + tag[1:]
           source = stem + "-source.zip"
-          files = {f.name for f in Path.cwd().iterdir()}
-          if not any(files == {source, stem + "-macos-" + arch + ".dmg", "SHA256SUMS"}
-                     for arch in ("arm64", "x86_64")):
-              raise SystemExit("Unexpected release files")
-          if any(f.is_symlink() or not f.is_file() for f in Path.cwd().iterdir()):
-              raise SystemExit("Expected regular files")
+          expected = {
+              "macos": [source, stem + "-macos-arm64.dmg"],
+              "aarch64": [stem + "-linux-aarch64.tar.gz"],
+              "x86_64": [stem + "-linux-x86_64.tar.gz"],
+          }
           checksums = []
-          for name in sorted(files - {"SHA256SUMS"}):
-              with open(name, "rb") as file:
-                  checksums.append(hashlib.file_digest(file, "sha256").hexdigest() + "  " + name)
-          if sorted(Path("SHA256SUMS").read_text().splitlines()) != sorted(checksums):
-              raise SystemExit("Release checksum mismatch")
-          with zipfile.ZipFile(source) as archive:
+          for platform, names in expected.items():
+              directory = Path(platform)
+              if directory.is_symlink() or not directory.is_dir():
+                  raise SystemExit("Missing release artifact")
+              if {f.name for f in directory.iterdir()} != {*names, "SHA256SUMS"}:
+                  raise SystemExit("Unexpected release files")
+              if any(f.is_symlink() or not f.is_file() or not f.stat().st_size for f in directory.iterdir()):
+                  raise SystemExit("Expected non-empty regular files")
+              manifest = (directory / "SHA256SUMS").read_bytes()
+              if hashlib.sha256(manifest).hexdigest() != os.environ[platform.upper() + "_MANIFEST"]:
+                  raise SystemExit("Release checksum list differs from the tested build")
+              actual = []
+              for name in names:
+                  with (directory / name).open("rb") as file:
+                      actual.append(hashlib.file_digest(file, "sha256").hexdigest() + "  " + name)
+              if sorted(manifest.decode("utf-8").splitlines()) != sorted(actual):
+                  raise SystemExit("Release checksum mismatch")
+              checksums.extend(actual)
+          with zipfile.ZipFile(Path("macos") / source) as archive:
               name = stem + "/CHANGELOG.md"
               if archive.namelist().count(name) != 1:
                   raise SystemExit("Expected one CHANGELOG.md in the source package")
@@ -288,6 +361,12 @@ jobs:
           base = os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"] + "/blob/" + tag
           body = notes.strip().replace("](docs/", "](" + base + "/docs/")
           (Path(os.environ["RUNNER_TEMP"]) / "notes.md").write_text(body + "\n")
+          output = Path("packages")
+          output.mkdir()
+          for platform, names in expected.items():
+              for name in names:
+                  (Path(platform) / name).replace(output / name)
+          (output / "SHA256SUMS").write_text("\n".join(checksums) + "\n", encoding="utf-8")
           PY
 
       - name: Publish GitHub Release
@@ -317,11 +396,13 @@ jobs:
             echo "Release $tag is already published. Leaving its assets untouched."
             exit 0
           fi
+          stem="Rove-${tag#v}"
           flags=()
           if [[ "$tag" == *-* ]]; then flags+=(--prerelease --latest=false); fi
           if ! gh release create "$tag" --repo "$repo" --verify-tag --title "Rove ${tag#v}" \
             --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}" \
-            Rove-*-macos-*.dmg Rove-*-source.zip SHA256SUMS >/dev/null 2>&1; then
+            "$stem-macos-arm64.dmg" "$stem-linux-aarch64.tar.gz" "$stem-linux-x86_64.tar.gz" \
+            "$stem-source.zip" SHA256SUMS >/dev/null 2>&1; then
             echo "GitHub release creation failed. Check the release and repository permissions." >&2
             exit 1
           fi

@@ -306,7 +306,7 @@ fn large_selections_capture_cached_identities_by_path_and_reject_missing_rows() 
         })
         .collect::<Vec<_>>();
     let mut tab = crate::app::Tab::new(0, dir.clone());
-    tab.entries = crate::files::read_directory(&dir, false).unwrap();
+    tab.entries = crate::files::read_directory(&dir, false).unwrap().into();
     let original = recorded_ids(&paths);
     fs::rename(&paths[0], f.path("earlier")).unwrap();
     fs::write(&paths[0], "replacement").unwrap();
@@ -314,7 +314,7 @@ fn large_selections_capture_cached_identities_by_path_and_reject_missing_rows() 
         crate::workflow::selected_ids(&tab, &paths).unwrap(),
         original
     );
-    tab.entries.pop();
+    std::sync::Arc::make_mut(&mut tab.entries).pop();
     assert!(crate::workflow::selected_ids(&tab, &paths).is_err());
 }
 

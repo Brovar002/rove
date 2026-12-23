@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.0-alpha · 2026-12-23
+
+Rove now brings the same keyboard-driven, two-pane file manager to Apple Silicon Macs and 64-bit Linux desktops.
+
+### Choose a download
+
+- **macOS on Apple Silicon** — open `Rove-0.2.0-alpha-macos-arm64.dmg` and drag Rove into Applications.
+- **Linux on Intel or AMD** — extract `Rove-0.2.0-alpha-linux-x86_64.tar.gz`.
+- **Linux on ARM64** — extract `Rove-0.2.0-alpha-linux-aarch64.tar.gz`.
+
+On Linux, keep `share/` next to `bin/` and start `bin/rove`. See the [Linux guide](docs/linux.md) for graphics drivers, runtime packages and shortcuts. The source ZIP and `SHA256SUMS` accompany all three builds.
+
+### Everyday file work
+
+- Load large folders using native metadata readers. Large local lists can be sorted and filtered in the background. Typing another query discards obsolete results.
+- Open **F12** to manage transfers. Review one-way sync plans between two folders or between a folder and an SFTP server. File replacements start unchecked.
+- Open an SSH terminal in the active server folder. Check multiline pastes before they reach a local or remote shell.
+- Find exact duplicates, organize files using local metadata and rename batches with reusable templates. These tools run locally without an AI account.
+
+### Recovery and review
+
+- Recover interrupted batch renames, including cycles. Undo stays tied to the operation shown in the activity strip.
+- Review which files an agent can access before its first run. Results restored from history require a fresh selection of edits.
+- Inspect staged Git submodule changes and stage a single removed file without adding its replacement directory.
+
+### Before using the alpha
+
+Keep backups of important files. A verified SFTP download reads the source twice. Saving a remote file still uses two separate renames, so an interruption can leave the destination temporarily absent. See [remote recovery](docs/guide.md#work-with-remote-files).
+
 ## 0.1.1-alpha · 2026-12-18
 
 This release focuses on installing Rove on Apple Silicon Macs. It keeps the file manager features and settings from 0.1.0-alpha.

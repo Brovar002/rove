@@ -216,18 +216,40 @@ pub(super) fn init(cx: &mut App) {
 }
 
 fn ready(tab: &Tab) -> bool {
-    tab.archive.is_none() && tab.remote.is_none() && !tab.loading && tab.error.is_none()
+    tab.archive.is_none()
+        && tab.remote.is_none()
+        && !tab.loading
+        && !tab.projecting()
+        && tab.error.is_none()
 }
 
 impl Rove {
     pub(crate) fn panel_step(&mut self, step: Step, w: &mut Window, cx: &mut Context<Self>) {
         self.automation.playing = None;
+        let tab = self.panes[self.active].tab_mut();
+        if tab.projecting() && !matches!(step, Step::OtherPane | Step::Sort(..)) {
+            // Keep rapid keyboard commands deterministic against the new rows.
+            tab.rebuild();
+        }
         if let Some(steps) = &mut self.automation.recording {
             if steps.len() < MAX_STEPS {
                 steps.push(step);
             } else {
                 self.automation.recording = None;
                 self.status = Some(text::RECORDING_LIMIT.get().into());
+            }
+        }
+        // Recorded steps stay synchronous during playback. Interactive
+        // sorting can project a snapshot without blocking the next frame.
+        if self.automation.recording.is_none()
+            && let Step::Sort(sort, descending) = step
+        {
+            let tab = self.panes[self.active].tab_mut();
+            tab.sort = sort;
+            tab.descending = descending;
+            if self.project_large_tab(self.active, false, cx) {
+                self.focus.focus(w);
+                return;
             }
         }
         self.apply_step(step, w, cx);

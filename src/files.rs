@@ -3,6 +3,7 @@ use std::io;
 use std::num::NonZeroU16;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,8 +79,57 @@ pub(crate) fn read_directory_including(
     show_hidden: bool,
     extra: Option<&std::ffi::OsStr>,
 ) -> io::Result<Vec<FileEntry>> {
+    read_directory_interruptible(path, show_hidden, extra, &AtomicBool::new(false))
+}
+
+pub(crate) fn read_directory_interruptible(
+    path: &Path,
+    show_hidden: bool,
+    extra: Option<&std::ffi::OsStr>,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<FileEntry>> {
+    let check = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    let mut entries = match crate::platform::listing::read(path, show_hidden, extra, cancel) {
+        Ok(entries) => entries,
+        Err(error) => {
+            check()?;
+            // Remote mounts and older filesystems may not implement bulk
+            // attributes. Restart from the beginning with a fresh stream.
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+            ) {
+                return Err(error);
+            }
+            read_portable(path, show_hidden, extra, cancel)?
+        }
+    };
+    check()?;
+    order_entries(&mut entries);
+    check()?;
+    Ok(entries)
+}
+
+fn read_portable(
+    path: &Path,
+    show_hidden: bool,
+    extra: Option<&std::ffi::OsStr>,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<FileEntry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let entry = entry?;
         let filename = entry.file_name();
         if !show_hidden
@@ -109,13 +159,12 @@ pub(crate) fn read_directory_including(
         let step = entries.len().div_ceil(4);
         std::thread::scope(|scope| {
             for chunk in entries.chunks_mut(step) {
-                scope.spawn(|| fill_metadata(chunk));
+                scope.spawn(|| fill_metadata(chunk, cancel));
             }
         });
     } else {
-        fill_metadata(&mut entries);
+        fill_metadata(&mut entries, cancel);
     }
-    order_entries(&mut entries);
     Ok(entries)
 }
 
@@ -145,40 +194,52 @@ fn order_entries(entries: &mut [FileEntry]) {
                 .cmp(&entries[b.2].path.file_name())
         })
     });
-    let mut order: Vec<_> = keys.into_iter().map(|(_, _, i)| i).collect();
-    // A previous swap moved the original occupant of each earlier slot.
-    // Follow those moves to find the next entry without cloning its contents.
-    for i in 0..order.len() {
-        let mut source = order[i];
-        while source < i {
-            source = order[source];
+    // A sorted stream needs no permutation. Otherwise invert the sorted
+    // positions once and move each record to its final slot in a cycle.
+    if keys.iter().enumerate().all(|(i, key)| i == key.2) {
+        return;
+    }
+    let mut destinations = vec![0; entries.len()];
+    for (to, (_, _, from)) in keys.into_iter().enumerate() {
+        destinations[from] = to;
+    }
+    for i in 0..destinations.len() {
+        while destinations[i] != i {
+            let to = destinations[i];
+            entries.swap(i, to);
+            destinations.swap(i, to);
         }
-        order[i] = source;
-        entries.swap(i, source);
     }
 }
 
-fn fill_metadata(entries: &mut [FileEntry]) {
-    for entry in entries {
-        let path = &entry.path;
-        let Ok(link) = fs::symlink_metadata(path) else {
-            entry.kind = classify(path, entry.is_dir);
-            continue;
-        };
-        entry.is_symlink = link.is_symlink();
-        let target = if entry.is_symlink {
-            fs::metadata(path).ok()
-        } else {
-            None
-        };
-        let metadata = target.as_ref().unwrap_or(&link);
-        entry.identity = Some((link.dev(), link.ino()));
-        entry.mode = NonZeroU16::new(link.mode() as u16);
-        entry.is_dir = metadata.is_dir();
-        entry.kind = classify(path, entry.is_dir);
-        entry.size = metadata.len();
-        entry.modified = metadata.modified().ok();
+fn fill_metadata(entries: &mut [FileEntry], cancel: &AtomicBool) {
+    for e in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        populate_metadata(e);
     }
+}
+
+pub(crate) fn populate_metadata(entry: &mut FileEntry) {
+    let path = &entry.path;
+    let Ok(link) = fs::symlink_metadata(path) else {
+        entry.kind = classify(path, entry.is_dir);
+        return;
+    };
+    entry.is_symlink = link.is_symlink();
+    let target = if entry.is_symlink {
+        fs::metadata(path).ok()
+    } else {
+        None
+    };
+    let metadata = target.as_ref().unwrap_or(&link);
+    entry.identity = Some((link.dev(), link.ino()));
+    entry.mode = NonZeroU16::new(link.mode() as u16);
+    entry.is_dir = metadata.is_dir();
+    entry.kind = classify(path, entry.is_dir);
+    entry.size = metadata.len();
+    entry.modified = metadata.modified().ok();
 }
 
 /// Uses decimal units, matching the storage sizes shown by macOS.
@@ -465,6 +526,48 @@ mod tests {
         assert_eq!(
             compact_path(Path::new("/Users/riverbank/Code"), Some(home)),
             "/Users/riverbank/Code"
+        );
+    }
+
+    #[test]
+    fn optimized_listing_matches_reference_across_names_and_metadata() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let fixture = TestDirectory::new();
+        let d = &fixture.0;
+        fs::create_dir(d.join("📁")).unwrap();
+        fs::write(d.join("same"), b"A").unwrap();
+        fs::write(d.join("Тест.JpG"), b"data").unwrap();
+        fs::write(d.join(".secret"), b"hidden").unwrap();
+        // APFS rejects invalid UTF-8 before an entry can be created.
+        if let Err(error) = fs::write(d.join(std::ffi::OsStr::from_bytes(b"bad-\xFF")), b"raw") {
+            assert!(
+                cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EILSEQ),
+                "{error}"
+            );
+        }
+        fs::hard_link(d.join("same"), d.join("hard")).unwrap();
+        symlink("same", d.join("alias")).unwrap();
+        symlink("📁", d.join("folder-alias")).unwrap();
+        symlink("gone", d.join("broken")).unwrap();
+        let flag = AtomicBool::new(false);
+        for (hidden, extra) in [
+            (true, None),
+            (false, None),
+            (false, Some(std::ffi::OsStr::new(".secret"))),
+        ] {
+            let mut reference = read_portable(d, hidden, extra, &flag).unwrap();
+            order_entries(&mut reference);
+            assert_eq!(
+                read_directory_interruptible(d, hidden, extra, &flag).unwrap(),
+                reference
+            );
+        }
+        flag.store(true, Ordering::Relaxed);
+        assert_eq!(
+            read_directory_interruptible(d, true, None, &flag)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
         );
     }
 

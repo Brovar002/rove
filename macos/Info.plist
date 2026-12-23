@@ -17,13 +17,13 @@
     <key>CFBundleIconFile</key>
     <string>Rove.icns</string>
     <key>CFBundleGetInfoString</key>
-    <string>Rove 0.1.1-alpha</string>
+    <string>Rove 0.2.0-alpha</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.1</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

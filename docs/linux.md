@@ -1,6 +1,6 @@
 # Rove for Linux
 
-Rove uses the same Rust application and GPUI interface on Linux and macOS. This preview targets 64-bit Linux with glibc, X11 or Wayland and a Vulkan-capable graphics stack. The macOS DMG is separate. Linux previews are available from a source build or a manual run of the [Linux workflow](../.github/workflows/linux.yml).
+Rove uses the same Rust application and GPUI interface on Linux and macOS. This preview targets 64-bit Linux with glibc, X11 or Wayland and a Vulkan-capable graphics stack. Starting with 0.2.0-alpha, the [release workflow](releasing.md) publishes both Linux archives alongside the macOS DMG on [GitHub Releases](https://github.com/Brovar002/rove/releases). You can also build from source or run the [Linux workflow](../.github/workflows/linux.yml) manually.
 
 ![Rove running on Debian with two marked files, Git status and a Bash terminal](images/linux.png)
 
@@ -10,8 +10,8 @@ Use `x86_64` for Intel and AMD PCs or `aarch64` for 64-bit ARM. Check your machi
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf Rove-0.1.1-alpha-linux-x86_64.tar.gz
-./Rove-0.1.1-alpha-linux-x86_64/bin/rove "$HOME" "$HOME/Downloads"
+tar -xzf Rove-0.2.0-alpha-linux-x86_64.tar.gz
+./Rove-0.2.0-alpha-linux-x86_64/bin/rove "$HOME" "$HOME/Downloads"
 ```
 
 Keep `share/` beside `bin/`. Rove verifies the bundled Git exclusions before invoking Git. The Linux preview targets **glibc 2.36 or later** on both architectures. Check with `getconf GNU_LIBC_VERSION`. Rove also needs a desktop session, the shared libraries below and a working Vulkan driver. On older distributions, build locally against the installed system libraries.
@@ -49,7 +49,7 @@ For a portable archive, run `./scripts/build-linux.sh --archive` on Debian 12. I
 
 ### Preview compatibility
 
-The Linux workflow checks x86-64 and ARM64. Tag pushes and manual runs also launch each archive under X11 and Weston, check the rendered window, copy a file with a Unicode name, read its URI from a separate process and undo the copy. The Linux workflow uses the official `rust:1-bookworm` container to link against Debian 12. The packager reads the ELF version requirements with GNU `readelf` and rejects archives that import glibc symbols newer than 2.36, even for an externally supplied `--binary`. If a newer build host produces an incompatible binary, use a Debian 12 build environment for the archive. Local builds and `--install` can still use the host libraries.
+The Linux workflow checks x86-64 and ARM64. Tag pushes and manual runs also launch each archive under X11 and Weston, check the rendered window, copy two distinct files including a Unicode name, read its URI from a separate process and undo both copies before testing a right-to-left sync. The Linux workflow uses the official `rust:1-bookworm` container to link against Debian 12. The packager reads the ELF version requirements with GNU `readelf` and rejects archives that import glibc symbols newer than 2.36, even for an externally supplied `--binary`. If a newer build host produces an incompatible binary, use a Debian 12 build environment for the archive. Local builds and `--install` can still use the host libraries.
 
 GPUI 0.2.2 pulls in an older xattr crate that still uses the Linux ENOATTR alias. Keep the compatible libc version pinned until that dependency is updated.
 

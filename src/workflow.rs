@@ -48,7 +48,7 @@ pub(crate) fn selected_ids(tab: &Tab, paths: &[PathBuf]) -> Result<SourceIds, &'
     } else {
         // Avoid repeated case folding and binary searches for large batches.
         let selected: std::collections::HashSet<_> = paths.iter().collect();
-        for entry in &tab.entries {
+        for entry in tab.entries.iter() {
             if selected.contains(&entry.path) {
                 ids.insert(entry.path.clone(), entry.identity.ok_or(bad)?);
             }
@@ -86,6 +86,72 @@ fn resolve_destination(input: &str, initial: Option<&Path>, base: &Path, home: &
         return home.join(path);
     }
     base.join(input)
+}
+
+/// Keep the same native path order regardless of the visible sort or filter.
+fn selection_paths(tab: &Tab) -> Vec<PathBuf> {
+    if tab.selection.is_empty() {
+        tab.current_entry()
+            .map(|entry| vec![entry.path.clone()])
+            .unwrap_or_default()
+    } else {
+        let mut paths: Vec<_> = tab.selection.iter().cloned().collect();
+        // Marks are unique. A stable sort only adds scratch space.
+        paths.sort_unstable();
+        paths
+    }
+}
+
+fn operation_sources(tab: &Tab, kind: OperationKind) -> Result<Vec<PathBuf>, String> {
+    if kind == OperationKind::CreateDirectory {
+        return Ok(Vec::new());
+    }
+    // Reject oversized jobs before cloning and sorting a very large selection.
+    // The operation worker checks the limit again before changing any files.
+    if tab.archive.is_none() {
+        crate::operations::check_action_count(kind, tab.selection.len())
+            .map_err(|error| error.to_string())?;
+    }
+    let sources = selection_paths(tab);
+    if sources.is_empty() {
+        return Err(crate::tr::workflow::SELECTION_REQUIRED.get().into());
+    }
+    Ok(sources)
+}
+
+impl From<Sort> for SavedSort {
+    fn from(sort: Sort) -> Self {
+        match sort {
+            Sort::Name => Self::Name,
+            Sort::Extension => Self::Extension,
+            Sort::Size => Self::Size,
+            Sort::Modified => Self::Modified,
+        }
+    }
+}
+
+fn tabs_match(saved: &PaneState, tabs: &[Tab], active_tab: usize) -> bool {
+    saved.active_tab == active_tab
+        && saved.tabs.len() == tabs.len()
+        && saved.tabs.iter().zip(tabs).all(|(stored, tab)| {
+            stored.path == tab.path
+                && stored.sort == tab.sort.into()
+                && stored.descending == tab.descending
+        })
+}
+
+fn snapshot_tabs(tabs: &[Tab], active_tab: usize) -> PaneState {
+    PaneState {
+        tabs: tabs
+            .iter()
+            .map(|tab| TabState {
+                path: tab.path.clone(),
+                sort: tab.sort.into(),
+                descending: tab.descending,
+            })
+            .collect(),
+        active_tab,
+    }
 }
 
 fn reusable_shell(launch: TerminalLaunch, exit: Option<crate::terminal::TerminalExit>) -> bool {
@@ -128,16 +194,7 @@ impl Rove {
             .is_some_and(|snapshot| snapshot.conflict.is_some())
     }
     pub fn selected_paths(&self) -> Vec<PathBuf> {
-        let tab = self.panes[self.active].tab();
-        if tab.selection.is_empty() {
-            tab.current_entry()
-                .map(|entry| vec![entry.path.clone()])
-                .unwrap_or_default()
-        } else {
-            let mut paths: Vec<_> = tab.selection.iter().cloned().collect();
-            paths.sort();
-            paths
-        }
+        selection_paths(self.panes[self.active].tab())
     }
 
     pub fn begin_operation(
@@ -153,16 +210,14 @@ impl Rove {
         {
             return;
         }
-        let sources = if matches!(kind, OperationKind::CreateDirectory) {
-            Vec::new()
-        } else {
-            self.selected_paths()
+        let sources = match operation_sources(self.panes[self.active].tab(), kind) {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
         };
-        if !matches!(kind, OperationKind::CreateDirectory) && sources.is_empty() {
-            self.status = Some(crate::tr::workflow::SELECTION_REQUIRED.get().into());
-            cx.notify();
-            return;
-        }
         self.commands_open = false;
         self.operation_error = None;
         let base = self.panes[self.active].tab().path.clone();
@@ -172,13 +227,6 @@ impl Rove {
             .as_ref()
             .map(|view| view.index.clone());
         if archive.is_some() && kind != OperationKind::Copy {
-            return;
-        }
-        if archive.is_none()
-            && let Err(error) = crate::operations::check_action_count(kind, sources.len())
-        {
-            self.status = Some(error.to_string());
-            cx.notify();
             return;
         }
         let source_ids = if archive.is_none() && !matches!(kind, OperationKind::CreateDirectory) {
@@ -885,27 +933,13 @@ impl Rove {
                 height: f32::from(bounds.size.height),
             };
         }
-        let panes = std::array::from_fn(|index| PaneState {
-            tabs: self.panes[index]
-                .tabs
-                .iter()
-                .map(|tab| TabState {
-                    path: tab.path.clone(),
-                    sort: match tab.sort {
-                        Sort::Name => SavedSort::Name,
-                        Sort::Extension => SavedSort::Extension,
-                        Sort::Size => SavedSort::Size,
-                        Sort::Modified => SavedSort::Modified,
-                    },
-                    descending: tab.descending,
-                })
-                .collect(),
-            active_tab: self.panes[index].active_tab,
-        });
-        // Saved workspaces may contain hundreds of paths. Avoid cloning them
-        // for cursor motion, terminal frames and background progress updates.
+        // This runs on every redraw, including cursor motion and terminal
+        // frames. Only allocate a snapshot when persisted state has changed.
         let unchanged = self.last_session.as_ref().is_some_and(|s| {
-            s.panes == panes
+            s.panes
+                .iter()
+                .zip(&self.panes)
+                .all(|(saved, pane)| tabs_match(saved, &pane.tabs, pane.active_tab))
                 && s.active_pane == self.active
                 && s.show_hidden == self.show_hidden
                 && s.window == self.window_state
@@ -916,7 +950,10 @@ impl Rove {
             let state = SessionState {
                 version: 1,
                 places: self.places.clone(),
-                panes,
+                panes: std::array::from_fn(|index| {
+                    let pane = &self.panes[index];
+                    snapshot_tabs(&pane.tabs, pane.active_tab)
+                }),
                 active_pane: self.active,
                 show_hidden: self.show_hidden,
                 window: self.window_state.clone(),
@@ -1071,6 +1108,52 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn tab_snapshot_tracks_only_persistent_fields_and_native_paths() {
+        let native = PathBuf::from(OsString::from_vec(b"/raw/\xff".to_vec()));
+        let mut tabs = [Tab::new(1, native.clone()), Tab::new(2, "/tmp".into())];
+        let saved = snapshot_tabs(&tabs, 1);
+        assert!(tabs_match(&saved, &tabs, 1));
+        tabs[0].filter = "visible".into();
+        tabs[0].cursor = Some(0);
+        tabs[0].selection.insert(native.join("a"));
+        assert!(tabs_match(&saved, &tabs, 1));
+        assert!(!tabs_match(&saved, &tabs, 0));
+        assert!(!tabs_match(&saved, &tabs[..1], 1));
+        tabs[0].path = PathBuf::from(native.to_string_lossy().as_ref());
+        assert!(!tabs_match(&saved, &tabs, 1));
+        tabs[0].path = native;
+        tabs[0].descending = true;
+        assert!(!tabs_match(&saved, &tabs, 1));
+        tabs[0].descending = false;
+        for sort in [Sort::Size, Sort::Modified, Sort::Extension] {
+            tabs[0].sort = sort;
+            assert!(!tabs_match(&saved, &tabs, 1));
+            assert!(tabs_match(&snapshot_tabs(&tabs, 1), &tabs, 1));
+        }
+    }
+
+    #[test]
+    fn bulk_operation_checks_the_mark_count_before_building_the_dialog() {
+        let mut tab = Tab::new(1, "/test".into());
+        assert!(operation_sources(&tab, OperationKind::Trash).is_err());
+        let marks = &mut tab.selection;
+        marks.extend(
+            (0..=crate::operations::journal::MAX_ACTIONS)
+                .map(|i| PathBuf::from(format!("/test/{i}"))),
+        );
+        assert!(operation_sources(&tab, OperationKind::Move).is_err());
+        assert!(
+            operation_sources(&tab, OperationKind::CreateDirectory)
+                .unwrap()
+                .is_empty()
+        );
+        tab.selection.remove(Path::new("/test/0"));
+        let accepted = operation_sources(&tab, OperationKind::Copy).unwrap();
+        assert_eq!(accepted.len(), crate::operations::journal::MAX_ACTIONS);
+        assert!(accepted.windows(2).all(|w| w[0] < w[1]));
+    }
 
     #[test]
     fn terminal_toggle_reuses_only_live_shells() {

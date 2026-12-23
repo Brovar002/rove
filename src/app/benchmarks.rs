@@ -85,13 +85,33 @@ fn directory_throughput() {
         tab.cursor = Some(count / 2);
         tab.mark_row(count / 2);
         let marked = tab.current_entry().unwrap().path.clone();
-        let mut changed = tab.entries.clone();
+        let mut changed = tab.entries.as_ref().clone();
         changed[0].size += 1;
         let (_, refresh) = measure(|| tab.install_entries(changed, true));
         assert_eq!(tab.current_entry().unwrap().path, marked);
         assert!(tab.selection.contains(&marked));
-        let unchanged = tab.entries.clone();
+        let unchanged = tab.entries.as_ref().clone();
         let (_, same) = measure(|| tab.install_entries(unchanged, true));
+        // Time the handoff independently of sorting and deferred disposal.
+        let mut updated = tab.entries.as_ref().clone();
+        updated[0].size += 1;
+        let updated = std::sync::Arc::new(updated);
+        let old = tab.entries.clone();
+        let (prepared, worker) = measure(|| {
+            super::projection::View::of(&tab)
+                .build(
+                    &updated,
+                    Default::default(),
+                    None,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .unwrap()
+        });
+        let (_, handoff) = measure(|| tab.install_new(updated, true, Some(prepared)));
+        assert_eq!(tab.current_entry().unwrap().path, marked);
+        assert!(tab.selection.contains(&marked));
+        drop(old);
+        eprintln!("{count} projected refresh, ms: worker={worker:.2} handoff={handoff:.3}");
         eprintln!(
             "{count} files, ms: read={read:.2} install={install:.2} size_sort={sort:.2} filter={filter:.2} narrow={narrow:.2} clear={clear:.2} changed={refresh:.2} unchanged={same:.2}"
         );

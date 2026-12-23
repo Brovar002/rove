@@ -401,7 +401,7 @@ impl Rove {
                         continue;
                     }
                     tab.archive = None;
-                    tab.entries.clear();
+                    tab.entries = Default::default();
                     tab.counts = Default::default();
                     tab.visible.clear();
                     tab.cursor = None;
@@ -414,7 +414,13 @@ impl Rove {
                 }
                 if previous != tab.path {
                     tab.revision += 1;
+                } else if tab.path != parent {
+                    // Avoid copying unrelated tabs held by a pending reader.
+                    continue;
                 }
+                // Reflected names can make the next read byte-for-byte equal
+                // even though the old filter and column order are now wrong.
+                tab.invalidate_order();
                 if j == pane.active_tab
                     && let Some(entry) = tab.current_entry()
                     && let Some(target) = changes.get(entry.path.as_path())
@@ -429,7 +435,7 @@ impl Rove {
                         path
                     })
                     .collect();
-                for entry in &mut tab.entries {
+                for entry in std::sync::Arc::make_mut(&mut tab.entries) {
                     if let Some(target) = changes.get(entry.path.as_path()) {
                         entry.name = target
                             .file_name()

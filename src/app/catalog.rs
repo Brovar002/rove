@@ -39,6 +39,7 @@ impl Rove {
         let other = self.panes[1 - self.active].tab();
         let ready = |tab: &Tab| {
             !tab.loading
+                && !tab.projecting()
                 && !tab.dirty
                 && tab.error.is_none()
                 && !tab

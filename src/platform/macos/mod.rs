@@ -5,6 +5,7 @@ pub(crate) mod clipboard;
 pub(crate) mod copy;
 pub(crate) mod drag;
 pub(super) mod fs;
+pub(crate) mod listing;
 pub(super) mod paths;
 pub(crate) mod process;
 pub(crate) mod trash;

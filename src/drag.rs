@@ -11,6 +11,7 @@ use gpui::{
 use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Default)]
 pub(crate) struct LocalDrag {
@@ -91,8 +92,9 @@ fn prepare(
     if sources.is_empty() || !valid(destination) {
         return Err(bad_path);
     }
-    let mut seen = HashSet::new();
-    let mut paths = Vec::new();
+    let capacity = sources.len().min(crate::operations::journal::MAX_ACTIONS);
+    let mut seen = HashSet::with_capacity(capacity);
+    let mut paths = Vec::with_capacity(capacity);
     for path in sources {
         if !valid(path) || path.file_name().is_none() {
             return Err(bad_path);
@@ -101,6 +103,9 @@ fn prepare(
             return Err(crate::tr::drag::INVALID_DESTINATION.get());
         }
         if seen.insert(path) {
+            if seen.len() > crate::operations::journal::MAX_ACTIONS {
+                return Err(crate::tr::file_fixes::TOO_MANY.get());
+            }
             paths.push(path.clone())
         }
     }
@@ -164,7 +169,9 @@ impl Rove {
         }
         let tab = self.panes[pane].tab();
         let entry = &tab.entries[tab.visible[row]];
-        let path = entry.path.clone();
+        // The drag source and both drop targets on a folder share one
+        // immutable native path. Never derive it from a truncated label.
+        let path: Rc<Path> = Rc::from(entry.path.as_path());
         let tab_id = tab.id;
         let element = if entry.is_dir && !entry.is_symlink {
             self.drop_zone(element, pane, Some(path.clone()), cx)
@@ -187,7 +194,11 @@ impl Rove {
                         let paths = selected(&path, &tab.selection);
                         // Shift may be pressed after dragging starts. Capture
                         // the original rows while they are still visible.
-                        if let Ok(ids) = crate::workflow::selected_ids(tab, &paths) {
+                        // Large groups can still be handed off to Finder, but
+                        // Rove cannot journal a local drop of this size.
+                        if paths.len() <= crate::operations::journal::MAX_ACTIONS
+                            && let Ok(ids) = crate::workflow::selected_ids(tab, &paths)
+                        {
                             let _ = drag.source_ids.set(ids);
                         }
                         paths
@@ -222,7 +233,7 @@ impl Rove {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         if let Some(parent) = self.panes[pane].tab().path.parent() {
-            self.drop_zone(element, pane, Some(parent.to_owned()), cx)
+            self.drop_zone(element, pane, Some(Rc::from(parent)), cx)
         } else {
             element
         }
@@ -232,7 +243,7 @@ impl Rove {
         &self,
         element: Stateful<Div>,
         pane: usize,
-        folder: Option<PathBuf>,
+        folder: Option<Rc<Path>>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         if !self.local_drag_allowed(pane) {
@@ -252,6 +263,11 @@ impl Rove {
             .drag_over::<ExternalPaths>(move |s, _, _, _| style(s))
             .on_drop(cx.listener(move |this, drag: &LocalDrag, window, cx| {
                 if let Some(paths) = drag.files.get() {
+                    if paths.len() > crate::operations::journal::MAX_ACTIONS {
+                        this.status = Some(crate::tr::file_fixes::TOO_MANY.get().into());
+                        cx.notify();
+                        return;
+                    }
                     let source_ids = if window.modifiers().shift {
                         let Some(ids) = drag.source_ids.get() else {
                             this.status =
@@ -340,6 +356,22 @@ mod tests {
             .is_err()
         );
         assert!(prepare(&[], dir, None).is_err());
+    }
+
+    #[test]
+    fn a_drop_counts_unique_paths_and_stops_before_creating_an_oversized_draft() {
+        let limit = crate::operations::journal::MAX_ACTIONS;
+        let mut paths: Vec<_> = (0..limit)
+            .map(|i| PathBuf::from(format!("/from/item-{i}")))
+            .collect();
+        paths.push(paths[0].clone());
+        let target = Path::new("/to");
+        assert_eq!(prepare(&paths, target, None).unwrap().sources.len(), limit);
+        paths.push("/from/extra".into());
+        assert_eq!(
+            prepare(&paths, target, None).err(),
+            Some(crate::tr::file_fixes::TOO_MANY.get())
+        );
     }
 
     #[test]

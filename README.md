@@ -4,7 +4,7 @@
 <h1 align="center">Rove</h1>
 <p align="center">
   <strong>A keyboard-driven, two-pane file manager for macOS and Linux</strong><br>
-  Rust · GPUI · English and Russian · 0.1.1-alpha
+  Rust · GPUI · English and Russian · 0.2.0-alpha
 </p>
 <p align="center">
   <a href="#try-rove">Get started</a> ·
@@ -18,19 +18,21 @@
 
 Rove borrows the two-pane layout and function keys of Far Manager. Keep your project on the left and a local folder or SFTP server on the right. Mark files with **Space**, press **F5** to copy them, or open a terminal in the active directory. Each pane remembers its own tabs, sort order and path history.
 
-**First alpha.** Try file operations on copies before using Rove with important data. Rove is [source-available](LICENSE). You can use it at home and at work. The Commons Clause restricts selling Rove.
+**Alpha software.** Try file operations on copies before using Rove with important data. Rove is [source-available](LICENSE). You can use it at home and at work. The Commons Clause restricts selling Rove.
 
 ## Try Rove
 
-### Linux preview
+Choose the archive for your machine on [GitHub Releases](https://github.com/Brovar002/rove/releases). Pre-release builds are listed by version.
 
-Rove runs on Wayland and X11. See the [Linux guide](docs/linux.md) for runtime packages, Linux shortcuts, installation and current limits. With the build dependencies in place, run `cargo run --release --locked` or install for the current user with `./scripts/build-linux.sh --install`. Linux builds are separate from the signed macOS release.
+| System | File for 0.2.0-alpha | Start Rove |
+| --- | --- | --- |
+| macOS · Apple Silicon | `Rove-0.2.0-alpha-macos-arm64.dmg` | Open **Rove Installer** and drag Rove into Applications. |
+| Linux · Intel or AMD | `Rove-0.2.0-alpha-linux-x86_64.tar.gz` | Extract the archive and run `bin/rove`. |
+| Linux · ARM64 | `Rove-0.2.0-alpha-linux-aarch64.tar.gz` | Extract the archive and run `bin/rove`. |
 
-### macOS disk image
+On **macOS**, quit an existing copy before replacing it. The [release workflow](docs/signing.md) requires Developer ID signatures and Apple notarization before publication. Local previews use ad hoc signatures.
 
-Download **Rove-0.1.1-alpha-macos-arm64.dmg** from [GitHub Releases](https://github.com/Brovar002/rove/releases). Open **Rove Installer** and drag **Rove** to **Applications**. To upgrade, quit Rove first and replace the old app. macOS may ask you to confirm the first launch.
-
-Starting with 0.1.1-alpha, the [release workflow](docs/signing.md) requires Developer ID signatures and Apple notarization before publishing. The original 0.1.0-alpha download and local previews use ad hoc signatures.
+On **Linux**, keep `share/` beside `bin/`. Rove supports Wayland and X11 with Vulkan and glibc 2.36 or later. See the [Linux guide](docs/linux.md) for packages, shortcuts and installation from source. Use `SHA256SUMS` to check a downloaded archive.
 
 ### Build on macOS
 
@@ -91,9 +93,9 @@ cargo clippy --locked --release --all-targets --no-deps -- -D warnings
 - [Performance and reliability](docs/performance.md) covers opt-in tests, directory benchmarks and memory measurements.
 - [Translating Rove](docs/localization.md) explains the English and Russian catalogs and compile-time checks.
 - [Rust lint](.github/workflows/rust-lint.yml) runs rustfmt and Clippy. You can also run it independently from the Actions tab.
-- [Packaging for macOS](docs/releasing.md) covers the app, disk image, checksums and tag-triggered GitHub Releases.
+- [Packaging Rove](docs/releasing.md) covers all three binaries, the source ZIP, checksums and tag-triggered GitHub Releases.
 - [Native services](docs/platform.md) maps application features to the platform code and explains the filesystem guarantees.
-- [Linux CI](.github/workflows/linux.yml) builds and tests the preview. [Linux packaging](docs/linux.md#build-and-install) covers local installs and portable archives.
+- [Linux CI](.github/workflows/linux.yml) builds and tests both Linux architectures. [Linux packaging](docs/linux.md#build-and-install) covers local installs and portable archives.
 
 ## License
 

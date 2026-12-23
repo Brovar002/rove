@@ -8,6 +8,7 @@ mod backend;
 #[path = "macos/mod.rs"]
 mod backend;
 
+pub(crate) use backend::listing;
 pub(crate) mod fs;
 pub(crate) mod paths;
 pub(crate) mod unix;

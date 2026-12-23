@@ -1,8 +1,32 @@
 # Performance and reliability
 
+## 0.2.0-alpha · Large folders
+
+The [reader](../src/files.rs) requests metadata in batches on macOS and looks up individual names relative to an open directory on Linux. If native enumeration fails on an unsupported filesystem, Rove restarts the scan with the portable reader. Changing folders cancels obsolete reads. For local folders with at least 32,768 items, interactive sorting, filtering and preparation of refreshed rows can run off the UI thread. A result must still match the tab, revision, entry snapshot and current query to be displayed.
+
+### Directory read times
+
+These measurements compare commit `6e38005` with the 0.2.0-alpha candidate. Both readers used the same temporary directory of empty files. The harness warmed each implementation once, alternated their execution order, checked the ordered names and metadata after each pass and excluded fixture creation and removal. Values are median milliseconds, previous → candidate. The timing includes reading metadata and ordering names. It excludes drawing the list.
+
+| Local environment | 10,000 files · 8 passes | 100,000 · 6 passes | 1,000,000 · 4 passes |
+| --- | ---: | ---: | ---: |
+| Apple Silicon · APFS | 9.03 → 8.84 | 163.24 → 129.29 | 7,348 → 4,232 |
+| Debian 12 · ARM64 | 5.58 → 5.05 | 63.14 → 56.82 | 1,088 → 1,089 |
+| Debian 12 · emulated x86-64 | 6.85 → 5.91 | 80.04 → 69.13 | 1,439 → 1,346 |
+
+At one million files the APFS median fell by about 42%. The ARM64 Linux result was effectively unchanged. Linux ran inside a local container with an overlay filesystem. The x86-64 numbers include CPU emulation. Separate runs with different fixtures varied substantially, especially during concurrent builds. Use these results to compare implementations on the same host only.
+
+### Time spent updating the panel
+
+The opt-in directory test also times a refresh of a million entries sorted by size with the cursor on a marked row. In a single run, preparing the indices and totals took 50 ms on macOS, 54 ms on Linux ARM64 and 69 ms on emulated x86-64. Installing the prepared result took 0.15, 0.18 and 0.17 ms respectively. The installation timing excludes reading the directory, preparing and dropping the old snapshot, GPUI layout and GPU presentation. The complete workload still allocates two listings during a refresh.
+
+The [row label cache](../src/ui/labels.rs) keeps at most 128 slots per panel. To measure only the CPU work of preparing 64 visible labels, run `cargo test --locked --release --bin rove row_label_throughput -- --ignored --nocapture`. Compare this microbenchmark with the [GUI workload](#repeating-a-release-measurement) before drawing conclusions about scroll smoothness.
+
+## Earlier macOS measurements
+
 Measurements from a local Apple Silicon Mac with 14 logical CPUs, macOS 27.2.1, APFS, Rust 1.100.1 and the release profile. These are development measurements from December 2026. Other file systems, encryption, metadata, open applications and cache state can change the results.
 
-## Directory workload
+### Directory workload
 
 The [opt-in benchmark](../src/app/benchmarks.rs) creates a private temporary directory and fills it with empty files. It exercises Rove's directory reader and tab model. The fixture removes its own directory on drop. Start small. One million files require substantial space and time to create and remove.
 
@@ -32,7 +56,7 @@ In the first complete runs, directory reads took 17.57 → 18.47 ms, 178.63 → 
 
 A second local harness ran both readers against the same directory after warming the cache. It alternated implementations and kept the four-worker default. Median times were 15.14 → 14.05 ms and 161.68 → 151.43 ms over four passes, and 6.31 → 5.26 s over three passes at one million files. That last result ranged from 5.96 to 8.62 s before and 5.16 to 6.79 s after. Reading metadata remains the main delay. Eight workers did worse at the largest size.
 
-## Launch, scrolling and memory
+### Launch, scrolling and memory
 
 A temporary instrumented build ran with isolated home, session and task directories, 2,049 entries on the left and 40 on the right. The launch timer ran from spawning a fresh process to a next-frame callback after both listings were populated. The first launch was 343 ms and the next three were 222, 218 and 211 ms. The OS caches were left intact. A first launch after a reboot can take longer.
 
@@ -59,7 +83,25 @@ python3 scripts/measure-macos.py --blocks 4 --leaks
 python3 scripts/measure-macos.py --blocks 3 --leaks-each
 ```
 
-The [macOS measurement script](../scripts/measure-macos.py) launches a temporary copy of the release app with a separate bundle identifier, home, session and agent task directories. It starts with 2,048 files in one pane and 40 in the other. Each block creates or removes eight files per pane every half second for 60 batches. CPU percentages use one logical core as the denominator. The two idle samples last 15 seconds each. Keep the window visible for comparisons, since macOS may reduce work for an obscured window.
+## Repeating a release measurement
+
+Use the [macOS script](../scripts/measure-macos.py) with an app bundle or the [Linux script](../scripts/measure-linux.py) with the extracted executable. Both create private test folders, a separate home and a fresh Rove session for every launch. The test reuses the same fixture and OS caches across launches. Launching the benchmark does not require an account or a connection.
+
+```sh
+python3 scripts/measure-macos.py --bundle dist/Rove.app --entries 10000 --runs 3 --quick --frames 120 --json
+python3 scripts/measure-linux.py --binary target/release/rove --display x11 --entries 10000 --runs 3 --quick --frames 120 --json
+python3 scripts/measure-linux.py --binary target/release/rove --display wayland --entries 10000 --runs 3 --quick --frames 120 --json
+```
+
+On Linux run as an ordinary user with `dbus-daemon`, Vulkan and fonts, plus `xvfb` and `openbox` on both backends. Wayland also requires `weston` to provide a nested compositor on the virtual X11 display. The script starts its own display and D-Bus session. On macOS keep the test window visible. The script gives the temporary app a separate bundle identifier and an ad hoc signature.
+
+- `--ready-marker` measures wall time from spawning Rove to the next frame callback after both listings load. `--frames 120` enables the marker and requests scroll intervals before idle. These callbacks measure application timing and exclude any later GPU presentation delay. Omit both flags on older builds without markers. Those runs use a fixed warmup and report no startup timing.
+- `--quick` uses two-second idle samples before and after a burst of eight batches spaced 250 ms apart. The standard workload starts with 2,048 and 40 files. Each of six blocks alternates creation and removal of eight files per pane every half second for 60 batches, with 15-second idle samples before and after all blocks. `--blocks 0` skips file changes.
+- `--json` returns the individual runs and the median for each metric. CPU is a percentage of one logical core. RSS and the macOS physical footprint are in MiB at the end of each phase. Linux samples the Rove process alone. Virtual desktops and CPU emulation affect these measurements. Compare runs using the same display backend, machine and workload.
+
+### Historical macOS workload
+
+The following measurements used the original macOS workload.
 
 | Four-block run | CPU | RSS | Physical footprint |
 | --- | ---: | ---: | ---: |

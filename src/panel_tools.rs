@@ -483,7 +483,7 @@ impl Rove {
             .filter_input
             .update(cx, |input, cx| input.set_text("", cx));
         let tab = state.tab_mut();
-        tab.entries.clear();
+        tab.entries = Default::default();
         tab.counts = Default::default();
         tab.visible.clear();
         tab.clear_selection();

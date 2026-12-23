@@ -50,12 +50,12 @@ Alternatively use **Add environment secret** in the GitHub UI. The certificate v
 ## What happens on a release tag
 
 1. The build job verifies the version, tests the code and builds the application. It transfers the exact bundle as a one-day Actions artifact by ID. The intermediate artifact uses an ad hoc signature.
-2. On a fresh hosted Mac, the signing job checks the tag checkout against the tested commit, restores the executable bit and checks the binary digest, resources, architecture and bundle layout.
+2. Both Linux builds must pass their tests and report the same commit as the Mac build. On a fresh hosted Mac, the signing job checks the tag checkout against the tested commit, restores the executable bit and checks the binary digest, resources, architecture and bundle layout.
 3. The [signing script](../scripts/sign_macos.py) imports the identity into a temporary keychain, signs the app with Hardened Runtime and a secure timestamp, then removes the keychain. Disk image creation runs without signing credentials. A fresh temporary keychain signs the finished DMG.
 4. Only the notarization step receives the app-specific password. It submits the signed DMG using [Apple notarytool](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) and waits up to 90 minutes for an explicit `Accepted` result. Apple processes the application inside the image.
-5. The final step attaches and validates the ticket, checks the DMG and mounted application with Gatekeeper, verifies the installer layout and computes `SHA256SUMS` over the final bytes. The publish job uses only this final artifact. It is the only job with repository write permission.
+5. The final step attaches and validates the ticket, checks the DMG and mounted application with Gatekeeper, verifies the installer layout and computes `SHA256SUMS` over the final bytes. The publish job combines this verified artifact with the two tested Linux archives and writes the shared checksums. It is the only job with repository write permission.
 
-A missing secret, a mismatched identity or a failed check stops publication. There is no unsigned fallback. The workflow never replaces assets on an existing release. Prepare a **new version** as described in [Packaging Rove](releasing.md) for the first signed release. Re-running an older workflow uses that run's original commit.
+A missing secret, a mismatched identity or a failed check stops publication. There is no unsigned fallback. The workflow never replaces assets on an existing release. Prepare a **new version** as described in [Packaging Rove](releasing.md) for a new release. Re-running an older workflow uses that run's original commit.
 
 ## Diagnose a failed release
 

@@ -792,7 +792,7 @@ impl Rove {
         let tab = side.tab_mut();
         if reset {
             tab.revision += 1;
-            tab.entries.clear();
+            tab.entries = Default::default();
             tab.counts = Default::default();
             tab.visible.clear();
             tab.clear_selection();

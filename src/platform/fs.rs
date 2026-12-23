@@ -17,6 +17,8 @@ pub(crate) use at::{
 };
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "linux")]
+pub(crate) use directory::for_each_entry;
 pub(crate) use directory::for_each_name;
 
 // Match std::os::unix::fs::MetadataExt for descriptor-relative stat results.

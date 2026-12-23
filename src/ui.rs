@@ -1,13 +1,13 @@
 mod chrome;
+mod labels;
+pub(crate) use labels::RowLabels;
 pub(crate) mod file_menu;
 pub(crate) mod navigation;
 use crate::app::*;
 use crate::files;
 use crate::icons::{Icon, icon};
 use crate::theme::rgb;
-use chrono::{DateTime, Datelike, Local, Timelike};
 use gpui::{prelude::*, *};
-use std::borrow::Cow;
 use std::path::Path;
 
 const BASE: u32 = 0x101419;
@@ -27,7 +27,7 @@ const EXT_WIDTH: f32 = 58.0;
 const SIZE_WIDTH: f32 = 82.;
 const DATE_WIDTH: f32 = 122.;
 
-struct NameHint(String);
+struct NameHint(SharedString);
 impl Render for NameHint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -76,7 +76,8 @@ fn button(id: impl Into<ElementId>, glyph: Icon, hint: &'static str) -> Stateful
         .child(icon(glyph, rgb(MUTED).into()))
 }
 
-fn detail_cell(width: f32, text: String, color: u32) -> Div {
+fn detail_cell(width: f32, text: impl Into<SharedString>, color: u32) -> Div {
+    let text: SharedString = text.into();
     div()
         .w(px(width))
         .flex_none()
@@ -605,7 +606,7 @@ impl Rove {
             .child(detail_cell(EXT_WIDTH, String::new(), color))
             .child(detail_cell(
                 SIZE_WIDTH,
-                crate::tr::common::PARENT_TAG.get().into(),
+                crate::tr::common::PARENT_TAG.get(),
                 color,
             ))
             .child(detail_cell(DATE_WIDTH, String::new(), color))
@@ -623,7 +624,7 @@ impl Rove {
     }
 
     fn file_row(
-        &self,
+        &mut self,
         pane: usize,
         row: usize,
         panel_width: f32,
@@ -661,22 +662,6 @@ impl Rove {
         } else {
             MUTED
         };
-        let path = Path::new(&entry.name);
-        let extension = if entry.is_dir {
-            None
-        } else {
-            path.extension().and_then(|value| value.to_str())
-        };
-        let stem = extension
-            .and_then(|_| path.file_stem()?.to_str())
-            .unwrap_or(&entry.name);
-        let mut name = Cow::Borrowed(stem);
-        if entry.is_dir && !self.places.icons {
-            name.to_mut().push('/');
-        }
-        if entry.is_symlink {
-            name.to_mut().push('@');
-        }
         let badge = if tab.archive.is_none() && tab.remote.is_none() {
             tab.git.badge(&entry.path)
         } else {
@@ -689,22 +674,13 @@ impl Rove {
             - DATE_WIDTH
             - 10.
             - if badge.is_some() { 21. } else { 0. };
-        let display = navigation::fit_name(&name, (name_width / 7.35) as usize);
-        let ext = navigation::fit_name(extension.unwrap_or_default(), 6);
-        let date = entry
-            .modified
-            .map(|time| {
-                let time = DateTime::<Local>::from(time);
-                format!(
-                    "{:02}.{:02}.{:02} {:02}:{:02}",
-                    time.day(),
-                    time.month(),
-                    time.year().rem_euclid(100),
-                    time.hour(),
-                    time.minute()
-                )
-            })
-            .unwrap_or_else(|| "—".into());
+        let labels = self.row_labels.get(
+            pane,
+            row,
+            entry,
+            (name_width / 7.35) as usize,
+            self.places.icons,
+        );
         div()
             .id(("file", row * 2 + pane))
             .w_full()
@@ -766,16 +742,12 @@ impl Rove {
                             .truncate()
                             .when(cut, |el| el.opacity(0.6))
                             .id(("name", row))
-                            .when(
-                                display != name || ext != extension.unwrap_or_default(),
-                                |v| {
-                                    let full_name = entry.name.clone();
-                                    v.tooltip(move |_, cx| {
-                                        cx.new(|_| NameHint(full_name.clone())).into()
-                                    })
-                                },
-                            )
-                            .child(display),
+                            .when_some(labels.hint, |v, full_name| {
+                                v.tooltip(move |_, cx| {
+                                    cx.new(|_| NameHint(full_name.clone())).into()
+                                })
+                            })
+                            .child(labels.name),
                     )
                     .when_some(badge, |row, (code, tone)| {
                         row.child(
@@ -788,21 +760,17 @@ impl Rove {
                         )
                     }),
             )
-            .child(detail_cell(EXT_WIDTH, ext, details_color))
+            .child(detail_cell(EXT_WIDTH, labels.extension, details_color))
             .child(detail_cell(
                 SIZE_WIDTH,
-                if entry.is_dir {
-                    crate::tr::common::DIRECTORY_TAG.get().into()
-                } else {
-                    files::human_size(entry.size)
-                },
+                labels.size,
                 if entry.is_dir && !active_cursor && !marked {
                     DIRECTORY
                 } else {
                     details_color
                 },
             ))
-            .child(detail_cell(DATE_WIDTH, date, details_color))
+            .child(detail_cell(DATE_WIDTH, labels.date, details_color))
             .map(|el| self.drag_row(el, pane, row, cx))
             .map(|el| self.with_file_menu(el, pane, file_menu::Hit::Row(row), cx))
             .on_click(cx.listener(move |this, event, window, cx| {
@@ -851,7 +819,7 @@ impl Rove {
                     if tab.loading && tab.slow_read && tab.remote.is_none() && tab.archive.is_none()
                     {
                         crate::tr::panels::AWAITING_FOLDER_ACCESS.get()
-                    } else if tab.loading {
+                    } else if tab.loading || tab.projecting() {
                         crate::tr::panels::READING_FOLDER.get()
                     } else if tab.filter.is_empty() {
                         crate::tr::panels::EMPTY_FOLDER.get()
@@ -1209,6 +1177,8 @@ impl Rove {
 
 impl Render for Rove {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_benchmark_frame(window, cx);
+        self.row_labels.begin_frame(std::time::Instant::now());
         let panel_width = (f32::from(window.viewport_size().width) - 24.) / 2. - 2.;
         self.observe_panels(cx);
         self.update_peek(cx);
