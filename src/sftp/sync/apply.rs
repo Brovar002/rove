@@ -37,6 +37,8 @@ impl Plan {
         }
         self.select_dependencies(&mut flags);
         let mut progress = Progress::default();
+        let source = if self.upload { LOCAL } else { REMOTE };
+        let dest = 1 - source;
         for (i, item) in self.items.iter().enumerate() {
             if flags[i] {
                 if self
@@ -50,10 +52,20 @@ impl Plan {
                     return Err(invalid(text::INVALID_SELECTION.get()));
                 }
                 progress.total = progress.total.checked_add(item.bytes).ok_or_else(limit)?;
+                // Check the source, staged copy and installed copy. Replacements
+                // also check the existing destination and its moved backup.
+                let old = match self.index.entries[&item.path][dest].map(|r| r.meta.node) {
+                    Some(Node::File(n)) => n,
+                    _ => 0,
+                };
+                progress.verify_total = item
+                    .bytes
+                    .checked_mul(3)
+                    .and_then(|bytes| bytes.checked_add(old.checked_mul(2)?))
+                    .and_then(|bytes| progress.verify_total.checked_add(bytes))
+                    .ok_or_else(limit)?;
             }
         }
-        let source = if self.upload { LOCAL } else { REMOTE };
-        let dest = 1 - source;
         let roots = [
             Directory::open(&self.local, false, cx)?,
             Directory::open(&self.remote, true, cx)?,
@@ -100,13 +112,16 @@ impl Plan {
                     update(progress);
                 }
             }
-            progress.publishing = true;
-            update(progress);
             for (i, on) in flags.iter().enumerate() {
                 if *on {
                     check(cancel)?;
-                    tx.publish(i, cx)?;
+                    tx.publish(i, cx, |phase, bytes| {
+                        progress.phase = phase;
+                        progress.verified += bytes;
+                        update(progress);
+                    })?;
                     progress.applied += 1;
+                    progress.phase = Phase::Publish;
                     update(progress);
                 }
             }
@@ -249,7 +264,13 @@ impl Transaction<'_> {
         } else {
             let stage = self.stage_parent(&item.path, true, cx)?;
             let temp = self.pending_name(i)?;
+            let existing = if self.dest == LOCAL && pair[LOCAL].is_some() {
+                Some(self.parent(LOCAL, &item.path, cx)?)
+            } else {
+                None
+            };
             let content = Content {
+                original_parent: existing.as_ref(),
                 parent: &parent,
                 name,
                 source,
@@ -261,7 +282,13 @@ impl Transaction<'_> {
         Ok(())
     }
 
-    fn publish(&mut self, i: usize, cx: Connection<'_>) -> io::Result<()> {
+    fn publish(
+        &mut self,
+        i: usize,
+        cx: Connection<'_>,
+        mut report: impl FnMut(Phase, u64),
+    ) -> io::Result<()> {
+        report(Phase::Verify, 0);
         let item = &self.plan.items[i];
         let pair = self.plan.index.entries[&item.path];
         let name = leaf(&item.path)?;
@@ -272,6 +299,8 @@ impl Transaction<'_> {
             if from.lookup(name, cx)? != Some(source.meta) {
                 return Err(stale(&item.path));
             }
+            report(Phase::Publish, 0);
+            check(cx.cancel)?;
             let meta = to.mkdir(name, cx.cleanup())?;
             self.created.insert(item.path.clone(), meta);
             self.committed.push(Change::Directory(i));
@@ -280,10 +309,11 @@ impl Transaction<'_> {
         let stage = self.stage_parent(&item.path, false, cx)?;
         let temp = self.pending_name(i)?;
         let revision = self.pending[&i];
-        from.verify_file(name, source, false, cx)?;
-        stage.verify_file(&temp, revision, false, cx)?;
+        from.verify_progress(name, source, false, cx, |n| report(Phase::Verify, n))?;
+        stage.verify_progress(&temp, revision, false, cx, |n| report(Phase::Verify, n))?;
         if let Some(old) = pair[self.dest] {
-            to.verify_file(name, old, false, cx)?;
+            to.verify_progress(name, old, false, cx, |n| report(Phase::Verify, n))?;
+            report(Phase::Publish, 0);
             check(cx.cancel)?;
             // Never interrupt the two renames: a cancellation between them
             // could otherwise strand a previously visible file in the backup.
@@ -304,14 +334,17 @@ impl Transaction<'_> {
                 self.pending.remove(&i);
                 self.committed.push(Change::Install(i, revision));
             }
-            stage.verify_file(name, old, true, commit)?;
+            report(Phase::Verify, 0);
+            stage.verify_progress(name, old, true, cx, |n| report(Phase::Verify, n))?;
         } else {
+            report(Phase::Publish, 0);
             check(cx.cancel)?;
             stage.rename(&temp, &to, name, false, cx.cleanup())?;
             self.pending.remove(&i);
             self.committed.push(Change::Install(i, revision));
+            report(Phase::Verify, 0);
         }
-        to.verify_file(name, revision, true, cx.cleanup())
+        to.verify_progress(name, revision, true, cx, |n| report(Phase::Verify, n))
     }
 
     fn rollback(&mut self, cx: Connection<'_>) -> bool {

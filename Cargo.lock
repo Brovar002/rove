@@ -4508,6 +4508,7 @@ dependencies = [
  "objc2-foundation",
  "percent-encoding",
  "portable-pty",
+ "raw-window-handle",
  "regex",
  "rustix 1.1.6",
  "serde",
@@ -4517,6 +4518,7 @@ dependencies = [
  "similar",
  "unicode-segmentation",
  "unicode-width",
+ "wayland-client",
 ]
 
 [[package]]

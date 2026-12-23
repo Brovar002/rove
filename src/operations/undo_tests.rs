@@ -29,10 +29,17 @@ fn stress_transfer_and_restore_nested_tree() {
         }
         assert_clean(dir);
     };
-    let copy = f.start(OperationKind::Copy, vec![source.clone()], destination.clone());
+    let copy = f.start(
+        OperationKind::Copy,
+        vec![source.clone()],
+        destination.clone(),
+    );
     let result = finished(&copy);
     assert!(result.errors.is_empty(), "{result:?}");
-    assert_eq!(result.completed_bytes, files.iter().map(|(_, d)| d.len() as u64).sum::<u64>());
+    assert_eq!(
+        result.completed_bytes,
+        files.iter().map(|(_, d)| d.len() as u64).sum::<u64>()
+    );
     let copied = destination.join("source");
     verify(&copied);
     let relocate = f.start(OperationKind::Move, vec![copied.clone()], moved.clone());
@@ -195,7 +202,7 @@ fn undo_rolls_back_replacement_if_recycling_fails() {
     wait_for(&job, |s| s.conflict.is_some());
     job.resolve(ConflictChoice::Replace);
     assert!(finished(&job).errors.is_empty());
-    let failure: TrashHandler = Arc::new(|_| Err(io::Error::other("no trash")));
+    let failure: TrashHandler = Arc::new(|_, _| Err(io::Error::other("no trash")));
     let mut batch = job.take_undo();
     let report = batch.apply_with(&AtomicBool::new(false), &failure);
     assert!(report.error.is_some());
@@ -246,19 +253,20 @@ fn replacing_an_earlier_publication_does_not_offer_an_impossible_undo() {
         let older = f.start(OperationKind::CreateDirectory, vec![], f.path("older"));
         assert!(finished(&older).can_undo);
         let mut history = crate::undo::History::default();
-        history.push(older.take_undo());
+        history.push(older.take_undo(),true).unwrap();
         assert!(history.available());
 
         let job = f.start(kind, vec![first, second], dest.clone());
         wait_for(&job, |s| s.conflict.is_some());
         job.resolve(ConflictChoice::Replace);
         let result = finished(&job);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.errors,[crate::tr::file_fixes::UNDO_MISSING.get()]);
         assert!(!result.can_undo);
         let batch = job.take_undo();
         assert!(batch.unavailable());
-        history.push(batch);
-        assert!(!history.available());
+        assert!(history.push(batch,true).is_err());
+        assert!(history.available());
+        assert!(history.activity_id().is_none());
         assert!(f.path("older").exists());
         assert_eq!(fs::read(dest.join("item")).unwrap(), b"second");
         assert_eq!(fs::read(f.path("trash/item")).unwrap(), b"first");
@@ -280,7 +288,7 @@ fn replacing_a_case_alias_also_disables_undo_on_insensitive_volumes() {
     wait_for(&job, |s| s.conflict.is_some());
     job.resolve(ConflictChoice::Replace);
     let result = finished(&job);
-    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.errors,[crate::tr::file_fixes::UNDO_MISSING.get()]);
     assert!(!result.can_undo);
     assert_eq!(fs::read(dest.join("STUFF")).unwrap(), b"replacement");
     assert_eq!(fs::read(f.path("trash/stuff")).unwrap(), b"initial");
@@ -321,15 +329,21 @@ fn failed_trash_that_swaps_the_held_item_cannot_undo_a_successful_restore() {
     job.resolve(ConflictChoice::Replace);
     assert!(finished(&job).errors.is_empty());
     let saved = f.path("other");
-    let failure: TrashHandler = Arc::new(move |held| {
+    let failure: TrashHandler = Arc::new(move |held, _| {
         fs::rename(held, &saved)?;
         fs::write(held, b"unrelated")?;
         Err(io::Error::other("simulated failure after rename"))
     });
-    let report = job.take_undo().apply_with(&AtomicBool::new(false), &failure);
+    let report = job
+        .take_undo()
+        .apply_with(&AtomicBool::new(false), &failure);
     assert!(report.error.is_some());
     assert_eq!(fs::read(dest.join("item")).unwrap(), b"old");
     assert_eq!(fs::read(f.path("other")).unwrap(), b"new");
-    let dir = fs::read_dir(&dest).unwrap().flatten().find(|e| e.path().is_dir()).unwrap();
+    let dir = fs::read_dir(&dest)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().is_dir())
+        .unwrap();
     assert_eq!(fs::read(dir.path().join("item")).unwrap(), b"unrelated");
 }

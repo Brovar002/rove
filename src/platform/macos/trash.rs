@@ -4,12 +4,14 @@ use objc2_foundation::{NSFileManager, NSURL};
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn recycle(path: &Path) -> io::Result<Option<PathBuf>> {
-    recycle_guarded(path, || Ok(()))
+pub(crate) fn recycle(path: &Path, original: &Path) -> io::Result<Option<PathBuf>> {
+    recycle_guarded(path, original, || Ok(()))
 }
 
 pub(crate) fn recycle_guarded(
     path: &Path,
+    // NSFileManager owns the put-back metadata and accepts only the physical URL.
+    _original: &Path,
     before_move: impl Fn() -> io::Result<()>,
 ) -> io::Result<Option<PathBuf>> {
     objc2::rc::autoreleasepool(|_| {

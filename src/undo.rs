@@ -49,6 +49,8 @@ impl Entry {
 #[derive(Default)]
 pub(crate) struct History {
     stack: VecDeque<Entry>,
+    revision: u64,
+    activity: Option<u64>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -63,12 +65,24 @@ impl History {
         }
     }
 
-    pub fn push(&mut self, batch: Batch) {
+    /// Only the completed queue job may own the action in the activity strip.
+    /// A captured button also has to match after a new operation is recorded.
+    pub fn activity_id(&self) -> Option<u64> {
+        self.activity
+            .filter(|id| *id == self.revision && self.available())
+    }
+
+    pub fn push(&mut self, batch: Batch, activity: bool) -> Result<(), &'static str> {
         if batch.unavailable() {
-            self.stack.clear();
-        } else {
-            self.record(Entry::Files(batch));
+            self.activity = None;
+            return Err(crate::tr::file_fixes::UNDO_MISSING.get());
         }
+        let recorded = batch.len() > 0;
+        self.record(Entry::Files(batch));
+        if activity {
+            self.activity = recorded.then_some(self.revision);
+        }
+        Ok(())
     }
 
     pub fn renamed(&mut self, undo: crate::bulk::Undo) {
@@ -81,6 +95,8 @@ impl History {
 
     fn record(&mut self, entry: Entry) {
         if entry.len() > 0 {
+            self.revision = self.revision.wrapping_add(1);
+            self.activity = None;
             self.stack.push_back(entry);
             while self.stack.len() > 32
                 || self.stack.iter().map(Entry::len).sum::<usize>() > MAX_ACTIONS
@@ -111,6 +127,7 @@ impl Rove {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        self.undo.activity = None;
         self.undo.cancel = Some(cancel.clone());
         self.status = Some(crate::tr::undo::CHECKING_CHANGES.get().into());
         self.operation_errors.clear();
@@ -158,5 +175,34 @@ impl Rove {
         })
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    #[test]
+    fn activity_belongs_to_the_job_not_the_last_command() {
+        let dir = std::env::temp_dir().join(format!("rove-undo-activity-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let rename = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "test").unwrap();
+            let m = path.metadata().unwrap();
+            Batch::renamed(&dir.join("old"), &path, (m.dev(), m.ino()))
+        };
+        let mut history = History::default();
+        history.push(rename("a"), true).unwrap();
+        let old = history.activity_id().unwrap();
+        history.push(rename("b"), false).unwrap();
+        assert_eq!(history.activity_id(), None);
+        history.push(rename("c"), true).unwrap();
+        assert_ne!(history.activity_id().unwrap(), old);
+        let invalid = Batch::renamed(&dir.join("old"), &dir.join("missing"), (0, 0));
+        assert!(history.push(invalid, true).is_err());
+        assert_eq!(history.stack.len(), 3);
+        assert!(history.activity_id().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

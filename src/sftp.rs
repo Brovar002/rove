@@ -87,6 +87,21 @@ pub(crate) struct RenameSource {
     modified: u32,
 }
 
+#[derive(Debug)]
+pub(crate) struct Unconfirmed;
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::tr::transport_fixes::UNCONFIRMED.get())
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+fn unconfirmed() -> io::Error {
+    io::Error::other(Unconfirmed)
+}
+
 fn stale() -> io::Error {
     io::Error::other(crate::tr::remote_trash::STALE.get())
 }
@@ -313,6 +328,10 @@ impl Sftp {
         Ok(Self(Arc::new(Mutex::new(wire))))
     }
 
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn is_connected(&self) -> bool {
         match self.0.try_lock() {
             Ok(mut wire) => wire.alive(),
@@ -393,7 +412,18 @@ impl Sftp {
 
     pub(crate) fn mkdir(&self, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
         remote_entry(path)?;
-        self.lock(cancel)?.mkdir(path, cancel)
+        let parent = path.parent().ok_or_else(stale)?;
+        let mut wire = self.lock(cancel)?;
+        wire.mkdir_checked(path, cancel, |wire| {
+            trash::directory(wire, parent, false, cancel)
+        })?;
+        // Never follow a replacement parent, even when the server reported
+        // success. SFTP v3 cannot pin a directory across these requests.
+        wire.cleanup(|wire| {
+            trash::directory(wire, parent, false, &CLEANUP)?;
+            trash::directory(wire, path, false, &CLEANUP)
+        })
+        .map_err(|_| unconfirmed())
     }
 
     pub(crate) fn rename(
@@ -417,7 +447,13 @@ impl Sftp {
         let mut wire = self.lock(cancel)?;
         trash::directory(&mut wire, parent, false, cancel)?;
         wire.rename_checked(source, destination, cancel, |wire| {
-            selected.verify(wire, source, cancel).map(|_| ())
+            selected.verify(wire, source, cancel)?;
+            trash::directory(wire, parent, false, cancel)
+        })?;
+        wire.cleanup(|wire| {
+            trash::directory(wire, parent, false, &CLEANUP)?;
+            selected.verify(wire, destination, &CLEANUP).map(|_| ())
         })
+        .map_err(|_| unconfirmed())
     }
 }

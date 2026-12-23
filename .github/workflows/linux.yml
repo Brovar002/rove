@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main, master]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -15,7 +16,11 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     # Link and run against the oldest glibc supported by the preview.
     container:
       image: rust:1-bookworm
@@ -47,11 +52,14 @@ jobs:
       - name: Check formatting, lint and run tests
         env:
           # Exercise filesystem permissions as an ordinary desktop user.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: runuser -u rove-test --
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: runuser -u rove-test --
           CARGO_NET_OFFLINE: 'true'
         run: |
           export project_dir="$PWD"
           . ./scripts/release-env.sh
+          python3 -m unittest discover -s scripts -p 'test_*linux.py'
+          python3 -m unittest discover -s scripts -p 'test_cargo_binary.py'
           cargo fmt --all -- --check
           cargo clippy --locked --release --all-targets --no-deps -- -D warnings
           cargo test --locked --release
@@ -66,6 +74,17 @@ jobs:
           cd dist
           sha256sum Rove-*-linux-*.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
+
+      - name: Exercise packaged desktops and file clipboard
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        run: |
+          echo 'deb http://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list.d/backports.list
+          apt-get update
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y --no-install-recommends xvfb openbox weston xdotool imagemagick \
+            dbus-x11 fonts-dejavu-core wl-clipboard xclip
+          apt-get install -y --no-install-recommends -t bookworm-backports mesa-vulkan-drivers
+          runuser -u rove-test -- sh scripts/linux-smoke.sh dist/Rove-*-linux-*.tar.gz
 
       - name: Save a manual preview
         if: github.event_name == 'workflow_dispatch'

@@ -19,8 +19,44 @@ const MAX_TEXT: usize = 64 * 1024;
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const EVENT_CAPACITY: usize = 256;
 
-pub(crate) fn plain_diagnostic(text: &str) -> String {
-    transport::plain_diagnostic(text.as_bytes())
+/// Only locally authored diagnostic labels can reach the task log. CLI error
+/// formats change independently of Rove and may span several stderr lines.
+pub(crate) fn diagnostic_label(text: &str) -> &'static str {
+    use crate::tr::agent_fixes as labels;
+    let lower = text.to_ascii_lowercase();
+    if [
+        "unauthorized",
+        "authentication",
+        "sign in",
+        "not logged in",
+        "http 401",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        labels::DIAGNOSTIC_AUTH.get()
+    } else if ["connection", "timed out", "timeout", "network", "dns"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        labels::DIAGNOSTIC_CONNECTION.get()
+    } else {
+        labels::DIAGNOSTIC_OTHER.get()
+    }
+}
+
+pub(crate) fn safe_diagnostic(text: &str) -> String {
+    use crate::tr::agent_fixes as labels;
+    for label in [
+        labels::DIAGNOSTIC_AUTH.get(),
+        labels::DIAGNOSTIC_CONNECTION.get(),
+        labels::DIAGNOSTIC_OTHER.get(),
+    ] {
+        if text == label || text == crate::tr::codex::retrying(&label) {
+            return text.into();
+        }
+    }
+    diagnostic_label(text).into()
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -231,7 +267,7 @@ impl Drop for ClientHandle {
 }
 
 pub fn start(
-    workdir: PathBuf,
+    workspace: &crate::ai_workspace::Workspace,
     prompt: String,
     existing_thread_id: Option<String>,
     cancellation: Arc<AtomicBool>,
@@ -241,10 +277,11 @@ pub fn start(
         return Err(crate::tr::codex::TASK_CANCELLED.get().into());
     }
     validate_prompt(&prompt)?;
-    let workdir = workdir
+    let workdir = workspace
+        .working_root
         .canonicalize()
         .map_err(|error| crate::tr::codex::working_folder_unavailable(&error))?;
-    if !workdir.is_dir() {
+    if workdir != workspace.working_root || !workdir.is_dir() {
         return Err(crate::tr::codex::INVALID_WORKING_FOLDER.get().into());
     }
     let executable = resolve_executable().ok_or(crate::tr::common::CODEX_NOT_FOUND.get())?;
@@ -306,6 +343,10 @@ pub fn start(
     command.args(["-c", &temp_override]);
     command.env("RUST_LOG", "warn");
     command.env("PATH", executable_path());
+    // Capability probing can take seconds. Recheck the directory after it.
+    workspace
+        .verify_working_directory()
+        .map_err(|error| error.to_string())?;
     transport::spawn(
         command,
         workdir,

@@ -2,7 +2,7 @@
 //! cycles and case-only changes without ever replacing a destination.
 use crate::files::FileEntry;
 use crate::metadata::Facts;
-use crate::operations::journal::MAX_ACTIONS;
+use crate::operations::{journal::MAX_ACTIONS, recovery::Ticket};
 use crate::platform::fs::{self, Rename};
 use crate::tr::rename_tools as text;
 use regex::{Regex, RegexBuilder};
@@ -93,7 +93,7 @@ impl Preset {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Node {
     device: u64,
     inode: u64,
@@ -106,7 +106,7 @@ impl Node {
 }
 
 // Renaming can change ctime, but must never change file contents.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Version {
     size: i64,
     modified: (i64, i64),
@@ -163,6 +163,7 @@ pub(super) struct Row {
     pub new: String,
     pub problem: Option<&'static str>,
     pub fallback: bool,
+    pub unknown_format: bool,
     source: Option<(Node, Version)>,
 }
 impl Row {
@@ -500,6 +501,7 @@ pub(super) fn preview_cached(
                 problem: Some(crate::tr::bulk::INVALID_NAME_ENCODING.get()),
                 source: None,
                 fallback: false,
+                unknown_format: false,
             });
             continue;
         };
@@ -515,6 +517,7 @@ pub(super) fn preview_cached(
             .checked_add(index as u64)
             .ok_or(crate::tr::bulk::NUMBER_TOO_LARGE.get())?;
         let mut fallback = false;
+        let mut unknown_format = false;
         let proposed = (|| {
             let facts = if pattern.metadata && problem.is_none() {
                 let (node, version) = source.ok_or(stale_message())?;
@@ -522,6 +525,7 @@ pub(super) fn preview_cached(
             } else {
                 None
             };
+            unknown_format = facts.as_ref().is_some_and(Facts::unknown_format);
             fallback = pattern.dates && facts.as_ref().is_some_and(|data| !data.captured());
             render_name(
                 old,
@@ -555,6 +559,7 @@ pub(super) fn preview_cached(
             new,
             problem,
             fallback,
+            unknown_format,
             source,
         });
     }
@@ -595,9 +600,11 @@ struct Stage<'a> {
     dir: File,
     name: CString,
     id: Node,
+    path: PathBuf,
+    ticket: Option<Ticket>,
 }
 impl<'a> Stage<'a> {
-    fn create(parent: &'a File) -> io::Result<Self> {
+    fn create(parent: &'a File, plan: &Preview, moves: &[Move<'_>]) -> io::Result<Self> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -610,12 +617,35 @@ impl<'a> Stage<'a> {
         fs::mkdir_at(parent, &name, 0o700)?;
         let dir = fs::open_at(parent, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
         let id = dir_id(&dir)?;
-        Ok(Self {
+        let path = plan.parent.join(name.to_str().unwrap());
+        let mut stage = Self {
             parent,
             dir,
             name,
             id,
-        })
+            path,
+            ticket: None,
+        };
+        let batch = RenameBatch(
+            moves
+                .iter()
+                .map(|m| Step {
+                    old: m.row.old.clone(),
+                    new: m.row.new.clone(),
+                    id: m.id,
+                    version: m.row.source.unwrap().1,
+                })
+                .collect(),
+        );
+        let target = plan.parent.join(&moves.first().ok_or_else(stale)?.row.old);
+        stage.ticket = Some(Ticket::batch(
+            &target,
+            plan.directory.identity(),
+            &stage.path,
+            id.identity(),
+            batch,
+        )?);
+        Ok(stage)
     }
 }
 impl Drop for Stage<'_> {
@@ -627,6 +657,118 @@ impl Drop for Stage<'_> {
         {
             let _ = fs::unlink_at(self.parent, &self.name, true);
         }
+        if let Some(ticket) = &self.ticket {
+            ticket.retire_if_finished(&self.path);
+        }
+    }
+}
+
+fn stale() -> io::Error {
+    io::Error::other(stale_message())
+}
+
+// The index is the numeric slot in the private staging directory. Never
+// interpret a stored name as a path, even if a receipt has been modified.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Step {
+    old: String,
+    new: String,
+    id: Node,
+    version: Version,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RenameBatch(Vec<Step>);
+
+impl RenameBatch {
+    fn staged(&self, parent: &File, dir: &File, publishing: bool) -> io::Result<Vec<bool>> {
+        if self.0.is_empty() || self.0.len() > MAX_ACTIONS {
+            return Err(stale());
+        }
+        let sensitive = fs::case_sensitive(parent);
+        let mut old = std::collections::HashSet::new();
+        let mut new = std::collections::HashSet::new();
+        let mut published = HashMap::new();
+        let mut staged = Vec::with_capacity(self.0.len());
+        for (index, step) in self.0.iter().enumerate() {
+            if [&step.old, &step.new].iter().any(|name| {
+                name.is_empty() || name.contains(['/', '\0']) || matches!(name.as_str(), "." | "..")
+            }) || !old.insert(key(&step.old, sensitive))
+                || !new.insert(key(&step.new, sensitive))
+            {
+                return Err(stale());
+            }
+            let held = lookup_version(dir, &index.to_string())?;
+            staged.push(held.is_some());
+            let actual = if let Some(held) = held {
+                held
+            } else if publishing {
+                published.insert(key(&step.new, sensitive), step.id);
+                lookup_version(parent, &step.new)?.ok_or_else(stale)?
+            } else {
+                lookup_version(parent, &step.old)?.ok_or_else(stale)?
+            };
+            if actual.0 != step.id || !step.version.after_rename(actual.1) {
+                return Err(stale());
+            }
+        }
+        // Unknown material in the private directory may be a renamed slot.
+        // Leave the entire mapping available for manual review.
+        fs::for_each_name(dir, |name| {
+            let slot = name.to_str().ok_or_else(stale)?;
+            let index = slot.parse::<usize>().map_err(|_| stale())?;
+            if slot != index.to_string() || staged.get(index) != Some(&true) {
+                return Err(stale());
+            }
+            Ok(())
+        })?;
+        // Destinations vacated by rollback are the only occupied names that
+        // can be safely restored. Check the entire cycle before moving any.
+        for (step, held) in self.0.iter().zip(&staged) {
+            if (publishing || *held)
+                && let Some(id) = lookup(parent, &step.old)?
+                && published.get(&key(&step.old, sensitive)) != Some(&id)
+            {
+                return Err(stale());
+            }
+        }
+        Ok(staged)
+    }
+
+    pub(crate) fn inspect(&self, parent: &File, dir: &File, publishing: bool) -> io::Result<bool> {
+        Ok(self.staged(parent, dir, publishing)?.contains(&true))
+    }
+
+    pub(crate) fn restore(
+        &self,
+        parent: &File,
+        dir: &File,
+        publishing: bool,
+        before_restore: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let staged = self.staged(parent, dir, publishing)?;
+        if !staged.contains(&true) {
+            return Err(stale());
+        }
+        if publishing {
+            for (index, step) in self.0.iter().enumerate().rev() {
+                if !staged[index] {
+                    checked_move(parent, &step.new, dir, &index.to_string(), step.id)?;
+                    #[cfg(test)]
+                    crate::operations::recovery::test_crash_point(&format!("detached-{index}"));
+                }
+            }
+            before_restore()?;
+            #[cfg(test)]
+            crate::operations::recovery::test_crash_point("restoring");
+        }
+        for (index, step) in self.0.iter().enumerate().rev() {
+            if publishing || staged[index] {
+                checked_move(dir, &index.to_string(), parent, &step.old, step.id)?;
+                #[cfg(test)]
+                crate::operations::recovery::test_crash_point(&format!("restored-{index}"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -706,6 +848,7 @@ impl Undo {
                 new: row.old.clone(),
                 source: row.source,
                 fallback: false,
+                unknown_format: false,
                 problem: None,
             })
             .collect();
@@ -770,8 +913,9 @@ fn execute(
             location: Location::Original,
         });
     }
-    let stage = Stage::create(&parent).map_err(|e| crate::tr::bulk::preparation_failed(&e))?;
-    let result = (|| -> io::Result<()> {
+    let mut stage = Stage::create(&parent, plan, &moves)
+        .map_err(|e| crate::tr::bulk::preparation_failed(&e))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
         let check = || {
             if cancel.load(Ordering::Acquire) {
                 Err(io::Error::from(io::ErrorKind::Interrupted))
@@ -782,15 +926,20 @@ fn execute(
         for item in &mut moves {
             check()?;
             item.stage(&stage)?;
+            #[cfg(test)]
+            crate::operations::recovery::test_crash_point(&format!("staged-{}", item.slot));
         }
+        stage.ticket.as_mut().unwrap().publishing(true)?;
         for (index, item) in moves.iter_mut().enumerate() {
             before_publish(index);
             check()?;
             item.publish(&stage)?;
+            #[cfg(test)]
+            crate::operations::recovery::test_crash_point(&format!("published-{}", item.slot));
         }
         Ok(())
-    })();
-    if let Err(error) = result {
+    }));
+    if !matches!(result, Ok(Ok(()))) {
         // First detach every committed destination. Restoring a cycle directly
         // in reverse order would collide with another still-published item.
         let mut incomplete = false;
@@ -803,15 +952,26 @@ fn execute(
                 }
             }
         }
+        // If a detach failed, leave the rest in the publishing phase. A
+        // second interruption must never leave a mix of old and new names.
+        incomplete = incomplete || stage.ticket.as_mut().unwrap().publishing(false).is_err();
         let mut first = None;
-        for item in moves.iter().rev() {
-            if matches!(item.location, Location::Staged)
-                && checked_move(&stage.dir, &item.slot, &parent, &item.row.old, item.id).is_err()
-            {
-                incomplete = true;
-                first.get_or_insert(item);
+        if !incomplete {
+            for item in moves.iter().rev() {
+                if matches!(item.location, Location::Staged)
+                    && checked_move(&stage.dir, &item.slot, &parent, &item.row.old, item.id)
+                        .is_err()
+                {
+                    incomplete = true;
+                    first.get_or_insert(item);
+                }
             }
         }
+        let error = match result {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(Err(error)) => error,
+            Ok(Ok(())) => unreachable!(),
+        };
         if incomplete
             || moves
                 .iter()

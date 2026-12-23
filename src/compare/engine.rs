@@ -186,7 +186,9 @@ impl<F: FnMut(Batch) -> bool> Walker<'_, F> {
             for item in fs::read_dir(&path).map_err(fail)? {
                 self.check()?;
                 let name = item.map_err(fail)?.file_name();
-                if !self.hidden && name.as_encoded_bytes().starts_with(b".") {
+                if crate::files::protected_entry(&name)
+                    || (!self.hidden && name.as_encoded_bytes().starts_with(b"."))
+                {
                     continue;
                 }
                 let present = names.entry(name).or_insert([false; 2]);

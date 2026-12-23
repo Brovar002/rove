@@ -237,7 +237,21 @@ impl Shared {
     }
 }
 
-type TrashHandler = Arc<dyn Fn(&Path) -> io::Result<Option<PathBuf>> + Send + Sync>;
+// The first path is the verified object to move. The second is the logical
+// original path used by desktop Trash managers for restoration.
+type TrashHandler = Arc<dyn Fn(&Path, &Path) -> io::Result<Option<PathBuf>> + Send + Sync>;
+
+/// One archive produces a single undo action, independent of its input count.
+pub(crate) fn check_action_count(kind: OperationKind, count: usize) -> io::Result<()> {
+    if !matches!(
+        kind,
+        OperationKind::PackArchive(_) | OperationKind::CreateDirectory
+    ) && count > journal::MAX_ACTIONS
+    {
+        return Err(invalid(crate::tr::file_fixes::TOO_MANY.get()));
+    }
+    Ok(())
+}
 
 pub struct OperationJob {
     shared: Arc<Shared>,
@@ -263,9 +277,9 @@ impl OperationJob {
         Self::start_guarded(
             request,
             None,
-            Arc::new(move |path| {
+            Arc::new(move |path, _| {
                 check(path)?;
-                trash::recycle_guarded(path, || before_move(path))
+                trash::recycle_guarded(path, path, || before_move(path))
             }),
         )
     }
@@ -287,6 +301,7 @@ impl OperationJob {
         if request.kind != OperationKind::CreateDirectory && request.sources.is_empty() {
             return Err(invalid(crate::tr::operations::NO_FILES_SELECTED.get()));
         }
+        check_action_count(request.kind, request.sources.len())?;
         let total_items = if request.kind == OperationKind::CreateDirectory {
             1
         } else {
@@ -340,7 +355,10 @@ impl OperationJob {
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&worker)));
                 match result {
-                    Ok(Err(error)) if error.kind() != io::ErrorKind::Interrupted => {
+                    Ok(Err(error))
+                        if error.kind() != io::ErrorKind::Interrupted
+                            || !worker.cancelled.load(Ordering::Acquire) =>
+                    {
                         worker.error(volume::describe(&error))
                     }
                     Err(_) => worker.error(crate::tr::operations::INTERNAL_ERROR.get()),
@@ -353,6 +371,12 @@ impl OperationJob {
                 state.snapshot.conflict = None;
                 state.snapshot.phase = OperationPhase::Finished;
                 state.journal.finish();
+                if state.journal.unavailable() {
+                    state
+                        .snapshot
+                        .errors
+                        .push(crate::tr::file_fixes::UNDO_MISSING.get().to_owned());
+                }
                 state.snapshot.can_undo = state.journal.len() > 0;
                 state.snapshot.status = if !state.snapshot.errors.is_empty() {
                     crate::tr::operations::FINISHED_WITH_ERRORS
@@ -546,16 +570,23 @@ fn optional_fingerprint(path: &Path) -> io::Result<Option<Fingerprint>> {
 }
 
 fn scan(path: &Path, shared: &Shared) -> io::Result<Manifest> {
-    scan_limited(path, shared, usize::MAX)
+    // The transfer stamp counts descendants; the manifest also includes
+    // the selected root. Fail during preflight, before publishing any item.
+    scan_limited(
+        path,
+        shared,
+        journal::MAX_SNAPSHOT + 1,
+        crate::tr::file_fixes::TOO_MANY.get(),
+    )
 }
 
-fn scan_limited(path: &Path, shared: &Shared, limit: usize) -> io::Result<Manifest> {
+fn scan_limited(path: &Path, shared: &Shared, limit: usize, message: &str) -> io::Result<Manifest> {
     let mut result = BTreeMap::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
         shared.check_cancelled()?;
         if result.len() >= limit {
-            return Err(invalid(archive_actions::ITEM_LIMIT.get()));
+            return Err(invalid(message));
         }
         let current = manifest_path(path, &relative);
         let metadata = fs::symlink_metadata(&current)?;
@@ -570,7 +601,7 @@ fn scan_limited(path: &Path, shared: &Shared, limit: usize) -> io::Result<Manife
             for entry in fs::read_dir(&current)? {
                 shared.check_cancelled()?;
                 if result.len() + pending.len() >= limit {
-                    return Err(invalid(archive_actions::ITEM_LIMIT.get()));
+                    return Err(invalid(message));
                 }
                 let entry = entry?;
                 pending.push(relative.join(entry.file_name()));
@@ -587,6 +618,7 @@ fn prepare_sources(
     shared: &Shared,
     kind: OperationKind,
 ) -> io::Result<Vec<Source>> {
+    check_action_count(kind, paths.len())?;
     let mut normalized = Vec::with_capacity(paths.len());
     let destination_device = destination
         .map(fs::metadata)
@@ -771,6 +803,8 @@ fn execute(
         }
         folder.check()?;
         fs::create_dir(&destination)?;
+        // Creation has already committed. A failed stamp must be visible
+        // as an unavailable action rather than silently skipping history.
         let stamp = journal::Stamp::before_publish(&destination, false, &shared.cancelled).ok();
         shared.remember_publication(&destination, stamp, None, None, None);
         shared.lock().snapshot.completed_items = 1;
@@ -789,7 +823,10 @@ fn execute(
         state.snapshot.phase = OperationPhase::Running;
         state.snapshot.status = crate::tr::operations::IN_PROGRESS;
     }
-    for source in sources {
+    // A rename changes ctime on every hard link to the inode. Refresh only
+    // from a just-committed name, keeping all other fingerprint checks.
+    let mut moved_links = HashMap::<(u64, u64), Fingerprint>::new();
+    for mut source in sources {
         shared.checkpoint();
         shared.check_cancelled()?;
         shared.lock().snapshot.current_path = Some(source.path.clone());
@@ -797,10 +834,17 @@ fn execute(
             let state = shared.lock();
             (state.snapshot.completed_bytes, state.snapshot.skipped_items)
         };
+        let root = source.manifest.get_mut(Path::new("")).unwrap();
+        let id = (root.device, root.inode);
+        if let Some(after) = moved_links.get(&id)
+            && root.same_after_rename(after)
+        {
+            root.changed = after.changed;
+        }
         let result = if request.kind == OperationKind::Trash {
             ensure_source_unchanged(&source, shared)
-                .and_then(|_| trash(&source.path))
-                .map(|path| shared.remember_trash(&source, path))
+                .and_then(|_| trash(&source.path, &source.path))
+                .inspect(|path| shared.remember_trash(&source, path.clone()))
         } else {
             transfer(
                 &source,
@@ -810,6 +854,13 @@ fn execute(
                 trash,
             )
         };
+        if let Ok(Some(path)) = &result
+            && let Ok(now) = fingerprint(path)
+            && now.is_file()
+            && source.manifest[Path::new("")].same_after_rename(&now)
+        {
+            moved_links.insert(id, now);
+        }
         let success = result.is_ok();
         if let Err(error) = result {
             if error.kind() == io::ErrorKind::Interrupted {
@@ -883,7 +934,12 @@ fn pack_archive(
         if path.parent() != Some(base) || path == destination {
             return Err(invalid(archive_actions::MIXED_PARENTS.get()));
         }
-        let manifest = scan_limited(&path, shared, 50_000 - entries)?;
+        let manifest = scan_limited(
+            &path,
+            shared,
+            50_000 - entries,
+            archive_actions::ITEM_LIMIT.get(),
+        )?;
         for (relative, stamp) in &manifest {
             shared.check_cancelled()?;
             if !stamp.is_directory() && !stamp.is_file() {
@@ -918,16 +974,36 @@ fn pack_archive(
     }
     shared.check_cancelled()?;
     folder.check_stage(&stage)?;
+    // Give the packer a descriptor, so it cannot truncate a replacement
+    // at the staging pathname. Track our own output even on cancellation.
+    let output = fs::File::create_new(&payload)?;
     stage.pending = Some(payload.clone());
+    stage.owned.insert(
+        payload.clone(),
+        Fingerprint::from_metadata(&output.metadata()?),
+    );
+    // With "-f -" bsdtar pads the output to a full tape block, placing
+    // zeros beyond the ZIP end marker. Opening the regular descriptor by
+    // name preserves exact lengths without reopening a mutable stage path.
     let mut child =
-        crate::platform::archive::pack_command(format, base, &payload, &list).spawn()?;
+        crate::platform::archive::pack_command(format, base, Path::new("/dev/fd/1"), &list)
+            .stdout(output.try_clone()?)
+            .spawn()?;
     loop {
         if let Err(error) = shared.check_cancelled() {
             let _ = child.kill();
             let _ = child.wait();
+            stage.owned.insert(
+                payload.clone(),
+                Fingerprint::from_metadata(&output.metadata()?),
+            );
             return Err(error);
         }
         if let Some(status) = child.try_wait()? {
+            stage.owned.insert(
+                payload.clone(),
+                Fingerprint::from_metadata(&output.metadata()?),
+            );
             if !status.success() {
                 return Err(io::Error::other(archive_actions::CREATION_FAILED.get()));
             }
@@ -935,10 +1011,17 @@ fn pack_archive(
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
+    stage.check_owned(&payload)?;
     shared.lock().snapshot.status = archive_actions::VERIFYING;
     let archive = crate::archive::Archive::open(&payload, &shared.cancelled)?;
     for (path, manifest) in snapshots {
-        if scan_limited(&path, shared, manifest.len())? != manifest {
+        if scan_limited(
+            &path,
+            shared,
+            manifest.len(),
+            archive_actions::ITEM_LIMIT.get(),
+        )? != manifest
+        {
             return Err(io::Error::other(archive_actions::SOURCES_CHANGED.get()));
         }
         // A successful tar exit alone cannot establish that all selected
@@ -956,11 +1039,12 @@ fn pack_archive(
         shared.lock().snapshot.completed_items += 1;
     }
     shared.check_cancelled()?;
-    let stamp = journal::Stamp::for_transfer(&payload, false, &shared.cancelled)?;
+    let stamp = journal::Stamp::before_publish(&payload, false, &shared.cancelled)?;
     folder.check_stage(&stage)?;
+    stage.check_owned(&payload)?;
     rename_exclusive(&payload, &destination)?;
     stage.pending = None;
-    shared.remember_publication(&destination, stamp, None, None, None);
+    shared.remember_publication(&destination, Some(stamp), None, None, None);
     Ok(())
 }
 
@@ -1065,6 +1149,9 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 struct Stage {
     pending: Option<PathBuf>,
+    owned: Manifest,
+    #[cfg(test)]
+    fixture: bool,
     archive_list: Option<Fingerprint>,
     ticket: Option<recovery::Ticket>,
     path: PathBuf,
@@ -1088,6 +1175,9 @@ impl Stage {
                 Ok(()) => {
                     return Ok(Self {
                         pending: None,
+                        owned: Manifest::new(),
+                        #[cfg(test)]
+                        fixture: false,
                         archive_list: None,
                         ticket: None,
                         identity: fingerprint(&path)?,
@@ -1104,12 +1194,22 @@ impl Stage {
     #[cfg(test)]
     fn fixture() -> Self {
         let mut stage = Stage::new(&std::env::temp_dir()).unwrap();
-        stage.pending = Some(stage.path.clone());
+        stage.fixture = true;
         stage
     }
 
     fn intact(&self) -> bool {
         fingerprint(&self.path).is_ok_and(|current| current.same_object(&self.identity))
+    }
+
+    fn check_owned(&self, path: &Path) -> io::Result<()> {
+        let now = fingerprint(path)?;
+        if self.owned.get(path) != Some(&now) {
+            return Err(io::Error::other(crate::tr::operations::item_changed(
+                &path.display(),
+            )));
+        }
+        Ok(())
     }
 
     fn payload(&self) -> PathBuf {
@@ -1120,10 +1220,20 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         if !self.preserve && self.intact() {
+            #[cfg(test)]
+            if self.fixture {
+                let _ = fs::remove_dir_all(&self.path);
+                return;
+            }
             // Only our unpublished payload may need recursive removal.
             // Anything added beside it by another process must survive.
-            if let Some(payload) = self.pending.take() {
-                remove_owned_tree(&payload);
+            if let Ok(dir) =
+                recovery::pinned_directory(&self.path, (self.identity.device, self.identity.inode))
+            {
+                if let Some(payload) = self.pending.take() {
+                    remove_owned_tree(&dir, &payload, &self.owned);
+                }
+                remove_owned_tree(&dir, &self.path.join("previous"), &self.owned);
             }
             if let Some(list) = &self.archive_list {
                 let paths = self.path.join("paths");
@@ -1131,8 +1241,9 @@ impl Drop for Stage {
                     let _ = fs::remove_file(paths);
                 }
             }
-            let _ = fs::remove_dir(self.path.join("previous"));
-            let _ = fs::remove_dir(&self.path);
+            if self.intact() {
+                let _ = fs::remove_dir(&self.path);
+            }
         }
         if let Some(ticket) = &self.ticket {
             ticket.retire_if_finished(&self.path);
@@ -1140,22 +1251,47 @@ impl Drop for Stage {
     }
 }
 
-/// This function is restricted to freshly created private staging directories.
-fn remove_owned_tree(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
+/// Refuse unknown or exchanged entries, including children. The surviving
+/// staging directory keeps its recovery receipt for a user to review.
+fn remove_owned_tree(parent: &fs::File, path: &Path, owned: &Manifest) {
+    use crate::platform::fs as at;
+    let Some(expected) = owned.get(path) else {
         return;
     };
+    let Some(leaf) = path.file_name() else { return };
+    let Ok(name) = at::c_path(Path::new(leaf)) else {
+        return;
+    };
+    let intact = || {
+        at::stat_at(parent, &name).is_ok_and(|st| {
+            expected.device == at::device_number(st.st_dev) && expected.inode == st.st_ino
+        })
+    };
+    let Ok(now) = fingerprint(path) else { return };
+    // A directory's timestamps may reflect the addition of our own children.
+    // For leaves, preserve edits to the same inode as well as replacements.
+    if !intact() || !now.same_object(expected) || (!expected.is_directory() && now != *expected) {
+        return;
+    }
     copy::prepare_for_removal(path);
-    if metadata.is_dir() {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-        if let Ok(children) = fs::read_dir(path) {
-            for child in children.flatten() {
-                remove_owned_tree(&child.path());
-            }
+    if expected.is_directory() {
+        let Ok(dir) = at::open_at(parent, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0) else {
+            return;
+        };
+        if !dir
+            .metadata()
+            .is_ok_and(|meta| expected.same_object(&Fingerprint::from_metadata(&meta)))
+        {
+            return;
         }
-        let _ = fs::remove_dir(path);
-    } else {
-        let _ = fs::remove_file(path);
+        let _ = dir.set_permissions(fs::Permissions::from_mode(0o700));
+        let _ = at::for_each_name(&dir, |child| {
+            remove_owned_tree(&dir, &path.join(child), owned);
+            Ok(())
+        });
+    }
+    if intact() {
+        let _ = at::unlink_at(parent, &name, expected.is_directory());
     }
 }
 
@@ -1165,7 +1301,7 @@ fn transfer(
     kind: OperationKind,
     shared: &Shared,
     trash: &TrashHandler,
-) -> io::Result<()> {
+) -> io::Result<Option<PathBuf>> {
     folder.check()?;
     let destination = folder.path.as_path();
     let initial_target = destination.join(source.path.file_name().unwrap());
@@ -1175,7 +1311,7 @@ fn transfer(
         initial_target
     };
     let Some(mut target) = choose_target(folder, source, initial_target, shared)? else {
-        return Ok(());
+        return Ok(None);
     };
     folder.check()?;
     let mut stage = Stage::new(destination)?;
@@ -1192,7 +1328,7 @@ fn transfer(
         stage.track(&target.path, recovery::Kind::Copy)?;
         let payload = stage.payload();
         stage.pending = Some(payload.clone());
-        copy_tree(source, &payload, shared)?;
+        copy_tree(source, &payload, shared, &mut stage.owned)?;
         #[cfg(test)]
         volume::after_copy()?;
         ensure_source_unchanged(source, shared)?;
@@ -1203,13 +1339,18 @@ fn transfer(
     // and any rollback run to completion without a user-controlled pause.
     shared.checkpoint();
     shared.check_cancelled()?;
-    let stamp = journal::Stamp::for_transfer(&payload, direct_move, &shared.cancelled)?;
+    let stamp = journal::Stamp::before_publish_checked(
+        &payload,
+        direct_move,
+        &shared.cancelled,
+        (!direct_move).then_some(&stage.owned),
+    )?;
     loop {
         shared.check_cancelled()?;
         folder.check_stage(&stage)?;
         if optional_fingerprint(&target.path)? != target.replace {
             let Some(revised) = choose_target(folder, source, target.path, shared)? else {
-                return Ok(());
+                return Ok(None);
             };
             target = revised;
             continue;
@@ -1222,6 +1363,9 @@ fn transfer(
         let backup = if let Some(expected) = &target.replace {
             let previous = stage.path.join("previous");
             fs::create_dir(&previous)?;
+            stage
+                .owned
+                .insert(previous.clone(), fingerprint(&previous)?);
             let backup = previous.join(target.path.file_name().unwrap());
             folder.check_stage(&stage)?;
             stage.protect_previous(&target.path, expected)?;
@@ -1270,6 +1414,9 @@ fn transfer(
                     crate::tr::operations::SOURCE_REPLACED.get(),
                 ));
             }
+            if !direct_move {
+                stage.check_owned(&payload)?;
+            }
             rename_exclusive(&payload, &target.path)
         }) {
             if let Some(backup) = &backup {
@@ -1282,7 +1429,7 @@ fn transfer(
             }
             if error.kind() == io::ErrorKind::AlreadyExists {
                 let Some(revised) = choose_target(folder, source, target.path, shared)? else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 target = revised;
                 continue;
@@ -1299,14 +1446,14 @@ fn transfer(
             // A disk can be detached after publication. Keep the backup when
             // either the installed file or the previous target cannot be verified.
             let recycle = || {
-                folder.verify_copy(&target.path, stamp.as_ref(), &AtomicBool::new(false))?;
+                folder.verify_copy(&target.path, &stamp, &AtomicBool::new(false))?;
                 folder.check_stage(&stage)?;
                 if !fingerprint(&backup)?.same_after_rename(&expected) {
                     return Err(io::Error::other(
                         crate::tr::operations::REPLACEMENT_CONFLICT.get(),
                     ));
                 }
-                trash(&backup)
+                trash(&backup, &target.path)
             };
             let path = match recycle() {
                 Ok(recycled) => {
@@ -1330,7 +1477,7 @@ fn transfer(
             None
         };
         let recycled = if kind == OperationKind::Move && !direct_move && cleanup_failure.is_none() {
-            match finish_copied_move(source, &target.path, shared, trash, folder, stamp.as_ref()) {
+            match finish_copied_move(source, &target.path, shared, trash, folder, &stamp) {
                 Ok(recycled) => Some(recycled),
                 Err(error) => {
                     if error.kind() != io::ErrorKind::Interrupted {
@@ -1353,9 +1500,14 @@ fn transfer(
         if moved {
             shared.lock().snapshot.moved_items += 1;
         }
+        let moved_to = if direct_move {
+            Some(target.path.clone())
+        } else {
+            recycled.clone().flatten()
+        };
         shared.remember_publication(
             &target.path,
-            stamp,
+            Some(stamp),
             moved.then_some(source),
             recycled,
             previous,
@@ -1367,7 +1519,7 @@ fn transfer(
         {
             return Err(error);
         }
-        return Ok(());
+        return Ok(moved_to);
     }
 }
 
@@ -1379,7 +1531,7 @@ fn finish_copied_move(
     shared: &Shared,
     trash: &TrashHandler,
     folder: &volume::Destination,
-    stamp: Option<&journal::Stamp>,
+    stamp: &journal::Stamp,
 ) -> io::Result<Option<PathBuf>> {
     shared.check_cancelled()?;
     folder.check()?;
@@ -1396,7 +1548,7 @@ fn finish_copied_move(
             crate::tr::operations::SOURCE_REPLACED.get(),
         ));
     }
-    trash(&source.path)
+    trash(&source.path, &source.path)
 }
 
 fn restore_backup(backup: &Path, destination: &Path, stage: &mut Stage, shared: &Shared) {
@@ -1486,7 +1638,12 @@ pub(crate) fn rename_in_place(
     Ok(destination)
 }
 
-fn copy_tree(source: &Source, destination: &Path, shared: &Shared) -> io::Result<()> {
+fn copy_tree(
+    source: &Source,
+    destination: &Path,
+    shared: &Shared,
+    owned: &mut Manifest,
+) -> io::Result<()> {
     for (relative, expected) in &source.manifest {
         shared.checkpoint();
         shared.check_cancelled()?;
@@ -1500,8 +1657,9 @@ fn copy_tree(source: &Source, destination: &Path, shared: &Shared) -> io::Result
         shared.lock().snapshot.current_path = Some(from.clone());
         if expected.is_directory() {
             DirBuilder::new().mode(0o700).create(&to)?;
+            owned.insert(to.clone(), fingerprint(&to)?);
         } else {
-            copy_entry(&from, &to, copy::Mode::NewEntry, shared)?;
+            copy_entry(&from, &to, copy::Mode::NewEntry, shared, owned)?;
             #[cfg(test)]
             recovery::test_crash_point("copy_started");
         }
@@ -1514,6 +1672,7 @@ fn copy_tree(source: &Source, destination: &Path, shared: &Shared) -> io::Result
                 &manifest_path(destination, relative),
                 copy::Mode::DirectoryMetadata,
                 shared,
+                owned,
             )?;
         }
     }
@@ -1522,13 +1681,59 @@ fn copy_tree(source: &Source, destination: &Path, shared: &Shared) -> io::Result
 
 // Only the operation knows the byte offset of this entry in the batch.
 // Prefer a cancellation over the platform error returned when a copy stops.
-fn copy_entry(from: &Path, to: &Path, mode: copy::Mode, shared: &Shared) -> io::Result<()> {
+fn copy_entry(
+    from: &Path,
+    to: &Path,
+    mode: copy::Mode,
+    shared: &Shared,
+    owned: &mut Manifest,
+) -> io::Result<()> {
     shared.check_cancelled()?;
     let before = shared.lock().snapshot.completed_bytes;
+    let creating = matches!(mode, copy::Mode::NewEntry);
+    if !creating
+        && !owned
+            .get(to)
+            .is_some_and(|id| fingerprint(to).is_ok_and(|now| id.same_object(&now)))
+    {
+        return Err(io::Error::other(crate::tr::operations::item_changed(
+            &to.display(),
+        )));
+    }
+    let mut initial = None;
     let result = copy::run(from, to, mode, &shared.cancelled, |copied| {
+        // The first progress event follows exclusive creation. Remember
+        // this identity before a pause allows the path to be exchanged.
+        if creating && initial.is_none() {
+            initial = fingerprint(to).ok();
+        }
         shared.lock().snapshot.completed_bytes = before.saturating_add(copied);
         shared.checkpoint();
     });
+    // Small files and symlinks may not produce a progress event. An
+    // unsuccessful call with no creation evidence never confers ownership.
+    if result.is_ok() || initial.is_some() {
+        let actual = match fingerprint(to) {
+            Ok(actual) => actual,
+            Err(error) => {
+                shared.check_cancelled()?;
+                result?;
+                return Err(error);
+            }
+        };
+        let known = if creating {
+            initial.as_ref()
+        } else {
+            owned.get(to)
+        };
+        if known.is_some_and(|first| !first.same_object(&actual)) || (!creating && known.is_none())
+        {
+            return Err(io::Error::other(crate::tr::operations::item_changed(
+                &to.display(),
+            )));
+        }
+        owned.insert(to.to_owned(), actual);
+    }
     shared.check_cancelled()?;
     result
 }
@@ -1565,7 +1770,7 @@ mod tests {
 
         fn trash(&self) -> TrashHandler {
             let trash = self.directory("trash");
-            Arc::new(move |path| {
+            Arc::new(move |path, _| {
                 let mut target = trash.join(path.file_name().unwrap());
                 if optional_fingerprint(&target)?.is_some() {
                     target = available_name(&target)?;
@@ -1678,6 +1883,56 @@ mod tests {
         copy::tests::assert_attribute(&copied);
         assert_eq!(result.completed_bytes, 15);
         assert_clean(&destination);
+    }
+
+    #[test]
+    fn replacement_and_undo_both_report_the_user_visible_trash_origin() {
+        for kind in [OperationKind::Copy, OperationKind::Move] {
+            let f = Fixture::new();
+            let source = f.path("source.txt");
+            let destination = f.directory("output");
+            let target = destination.join("source.txt");
+            fs::write(&source, "next").unwrap();
+            fs::write(&target, "original").unwrap();
+            let trash = f.trash();
+            let expected = target.canonicalize().unwrap();
+            let calls = Arc::new(AtomicU64::new(0));
+            let observed = calls.clone();
+            let handler: TrashHandler = Arc::new(move |held, origin| {
+                assert_ne!(held, origin);
+                assert_eq!(origin, expected.as_path());
+                assert!(held.exists());
+                observed.fetch_add(1, Ordering::Relaxed);
+                trash(held, origin)
+            });
+            let job = OperationJob::start_with_trash(
+                OperationRequest {
+                    source_ids: Some(recorded_ids(std::slice::from_ref(&source))),
+                    kind,
+                    archive: None,
+                    sources: vec![source.clone()],
+                    destination: destination.clone(),
+                },
+                handler.clone(),
+            )
+            .unwrap();
+            wait_for(&job, |s| s.conflict.is_some());
+            job.resolve(ConflictChoice::Replace);
+            assert!(finished(&job).errors.is_empty());
+            assert_eq!(fs::read(&target).unwrap(), b"next");
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let report = job
+                .take_undo()
+                .apply_with(&AtomicBool::new(false), &handler);
+            assert_eq!(report.count, 1, "{:?}", report.error);
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                if kind == OperationKind::Copy { 2 } else { 1 }
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            assert_eq!(fs::read(&source).unwrap(), b"next");
+            assert_clean(&destination);
+        }
     }
 
     #[test]
@@ -1840,7 +2095,10 @@ mod tests {
             let bytes = fs::read(&path).unwrap();
             assert!(
                 match format {
-                    Format::Zip => bytes.starts_with(b"PK"),
+                    Format::Zip =>
+                        bytes.starts_with(b"PK")
+                            && bytes.len() >= 22
+                            && bytes[bytes.len() - 22..].starts_with(b"PK\x05\x06"),
                     Format::Tar => bytes.get(257..262) == Some(b"ustar"),
                     Format::TarGz => bytes.starts_with(&[0x1f, 0x8b]),
                     Format::TarBz2 => bytes.starts_with(b"BZh"),
@@ -2176,6 +2434,9 @@ mod tests {
         let mut stage = Stage::new(&destination).unwrap();
         stage.pending = Some(stage.payload());
         fs::write(stage.payload(), b"incomplete copy").unwrap();
+        stage
+            .owned
+            .insert(stage.payload(), fingerprint(&stage.payload()).unwrap());
         fs::write(destination.join("user-file"), b"keep").unwrap();
         let stage_path = stage.path.clone();
         let job = fixture.start(
@@ -2190,6 +2451,7 @@ mod tests {
             &stage.payload(),
             copy::Mode::NewEntry,
             &job.shared,
+            &mut stage.owned,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
@@ -2221,7 +2483,7 @@ mod tests {
         .unwrap()
         .remove(0);
         let target = destination.join("item");
-        copy_tree(&source, &target, &job.shared).unwrap();
+        copy_tree(&source, &target, &job.shared, &mut Manifest::new()).unwrap();
         fs::write(&source_path, b"edited after copying").unwrap();
         let folder = volume::Destination::open(&destination, None, &job.shared).unwrap();
         let stamp = journal::Stamp::before_publish(&target, false, &job.shared.cancelled).unwrap();
@@ -2231,7 +2493,7 @@ mod tests {
             &job.shared,
             &fixture.trash(),
             &folder,
-            Some(&stamp),
+            &stamp,
         )
         .unwrap_err();
         assert_eq!(fs::read(&source_path).unwrap(), b"edited after copying");
@@ -2255,7 +2517,7 @@ mod tests {
             &job.shared,
             &fixture.trash(),
             &folder,
-            Some(&stamp),
+            &stamp,
         )
         .unwrap();
         assert!(!source_path.exists());
@@ -2279,7 +2541,7 @@ mod tests {
                 sources: vec![fixture.path("item")],
                 destination: destination.clone(),
             },
-            Arc::new(|_| Err(io::Error::other("Test trash failure"))),
+            Arc::new(|_, _| Err(io::Error::other("Test trash failure"))),
         )
         .unwrap();
         wait_for(&job, |snapshot| snapshot.conflict.is_some());
@@ -2437,5 +2699,145 @@ mod tests {
         let recovered = fixture.path("trash/unreadable");
         fs::set_permissions(&recovered, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(fs::read(recovered.join("file")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn interruption_without_a_cancel_request_is_not_success() {
+        for cancel in [false, true] {
+            let job = OperationJob::spawn(1, move |worker| {
+                worker.cancelled.store(cancel, Ordering::Release);
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            })
+            .unwrap();
+            let s = finished(&job);
+            assert_eq!(s.published_items, 0);
+            assert_eq!(s.cancelled, cancel);
+            assert_eq!(s.errors.is_empty(), cancel, "{}", s.status());
+        }
+    }
+
+    #[test]
+    fn moving_and_trashing_hardlinks_retains_both_names_and_undo() {
+        for kind in [OperationKind::Move, OperationKind::Trash] {
+            let f = Fixture::new();
+            let a = f.path("old1");
+            let b = f.path("old2");
+            fs::write(&a, "new").unwrap();
+            fs::hard_link(&a, &b).unwrap();
+            let first = fingerprint(&a).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            let dst = f.directory(if kind == OperationKind::Move {
+                "dest"
+            } else {
+                "trash"
+            });
+            let job = f.start(kind, vec![a.clone(), b.clone()], dst.clone());
+            let s = finished(&job);
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            if kind == OperationKind::Move {
+                assert_eq!(s.moved_items, 2);
+            }
+            assert_eq!(s.published_items, 2);
+            assert!(!a.exists() && !b.exists());
+            for name in ["old1", "old2"] {
+                assert!(first.same_after_rename(&fingerprint(&dst.join(name)).unwrap()));
+            }
+            let report = job
+                .take_undo()
+                .apply_with(&AtomicBool::new(false), &f.trash());
+            assert_eq!(report.count, 2, "{:?}", report.error);
+            for name in [a, b] {
+                assert!(first.same_after_rename(&fingerprint(&name).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_jobs_are_refused_before_any_file_changes() {
+        let f = Fixture::new();
+        let source = f.path("original");
+        fs::write(&source, "saved").unwrap();
+        let dest = f.directory("dest");
+        for kind in [
+            OperationKind::Copy,
+            OperationKind::PasteCopy,
+            OperationKind::Move,
+            OperationKind::Trash,
+        ] {
+            for n in [journal::MAX_ACTIONS - 1, journal::MAX_ACTIONS] {
+                assert!(check_action_count(kind, n).is_ok());
+            }
+            let result = OperationJob::start_with_trash(
+                OperationRequest {
+                    source_ids: None,
+                    kind,
+                    archive: None,
+                    sources: vec![source.clone(); journal::MAX_ACTIONS + 1],
+                    destination: dest.clone(),
+                },
+                f.trash(),
+            );
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                crate::tr::file_fixes::TOO_MANY.get()
+            );
+            assert_eq!(fs::read(&source).unwrap(), b"saved");
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn manifest_budget_counts_the_root_and_pending_children() {
+        let f = Fixture::new();
+        let folder = f.directory("docs");
+        let job = f.start(OperationKind::CreateDirectory, vec![], f.path("ready"));
+        finished(&job);
+        let message = crate::tr::file_fixes::TOO_MANY.get();
+        let scan = || scan_limited(&folder, &job.shared, 3, message);
+        fs::write(folder.join("first"), "a").unwrap();
+        assert_eq!(scan().unwrap().len(), 2);
+        fs::write(folder.join("second"), "b").unwrap();
+        assert_eq!(scan().unwrap().len(), 3);
+        fs::write(folder.join("third"), "c").unwrap();
+        assert_eq!(scan().unwrap_err().to_string(), message);
+    }
+
+    #[test]
+    fn cleanup_preserves_replaced_payloads_and_unrecognized_children() {
+        for nested in [true, false] {
+            let f = Fixture::new();
+            let mut stage = Stage::new(&f.root.path).unwrap();
+            let payload = stage.payload();
+            stage.pending = Some(payload.clone());
+            let item = if nested {
+                fs::create_dir(&payload).unwrap();
+                stage
+                    .owned
+                    .insert(payload.clone(), fingerprint(&payload).unwrap());
+                fs::write(payload.join("foreign"), "keep").unwrap();
+                let partial = payload.join("partial");
+                fs::write(&partial, "ours").unwrap();
+                stage
+                    .owned
+                    .insert(partial.clone(), fingerprint(&partial).unwrap());
+                payload.join("item")
+            } else {
+                payload.clone()
+            };
+            fs::write(&item, "staged").unwrap();
+            stage
+                .owned
+                .insert(item.clone(), fingerprint(&item).unwrap());
+            fs::rename(&item, f.path("saved")).unwrap();
+            fs::write(&item, "unrelated").unwrap();
+            assert!(stage.check_owned(&item).is_err());
+            drop(stage);
+            assert_eq!(fs::read(&item).unwrap(), b"unrelated");
+            assert_eq!(fs::read(f.path("saved")).unwrap(), b"staged");
+            if nested {
+                assert_eq!(fs::read(payload.join("foreign")).unwrap(), b"keep");
+                assert!(!payload.join("partial").exists());
+            }
+        }
     }
 }

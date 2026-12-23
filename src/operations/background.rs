@@ -22,7 +22,7 @@ impl OperationJob {
                 state.snapshot.status = tr::remote::MEASURING;
                 state.snapshot.current_path = copy.sources.first().cloned();
             }
-            client.queued_transfer(
+            client.transfer_with_verification(
                 &copy,
                 &shared.cancelled,
                 &shared.did_pause,
@@ -46,6 +46,16 @@ impl OperationJob {
                     if completed < copy.sources.len() {
                         shared.checkpoint();
                     }
+                },
+                |done, total| {
+                    {
+                        let mut state = shared.lock();
+                        let s = &mut state.snapshot;
+                        s.status = tr::transport_fixes::VERIFYING;
+                        s.completed_bytes = done;
+                        s.total_bytes = total;
+                    }
+                    shared.checkpoint();
                 },
             )?;
             Ok(())
@@ -80,6 +90,7 @@ impl OperationJob {
             s.published_items = result.applied;
             s.total_items = result.applied;
             s.completed_bytes = result.bytes;
+            s.total_bytes = result.bytes;
             if let Some(path) = result.backup {
                 s.detail = Some(tr::transfers::backup(&path.display()));
             }
@@ -97,13 +108,22 @@ impl Shared {
             s.completed_bytes = progress.bytes;
             s.total_bytes = progress.total;
             s.completed_items = progress.applied;
-            if progress.publishing {
+            if progress.phase == sync::Phase::Publish {
                 self.pause.store(false, Ordering::Release);
                 s.pause = Pause::Publishing;
                 s.status = tr::remote::PUBLISHING;
                 return;
             }
-            s.status = tr::transfers::SYNC;
+            if s.pause == Pause::Publishing {
+                s.pause = Pause::Running;
+            }
+            if progress.phase == sync::Phase::Verify {
+                s.status = tr::transport_fixes::VERIFYING;
+                s.completed_bytes = progress.verified;
+                s.total_bytes = progress.verify_total;
+            } else {
+                s.status = tr::transfers::SYNC;
+            }
         }
         self.checkpoint();
     }
@@ -173,7 +193,7 @@ mod tests {
         let (send, recv) = mpsc::channel();
         let job = OperationJob::spawn(1, move |worker| {
             worker.sync_progress(sync::Progress {
-                publishing: true,
+                phase: sync::Phase::Publish,
                 ..Default::default()
             });
             recv.recv_timeout(Duration::from_secs(4)).unwrap();

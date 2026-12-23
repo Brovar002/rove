@@ -315,3 +315,69 @@ fn private_ancestors_are_forbidden_even_through_a_directory_alias() {
         fs::remove_file(alias).unwrap();
     }
 }
+
+#[test]
+fn same_size_edit_with_restored_mtime_blocks_the_whole_reviewed_plan() {
+    let f = Fixture::new();
+    f.put("first.txt");
+    let file = f.0.join("report.txt");
+    fs::write(&file, b"old").unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    let plan = f.plan("sorted/{name}{ext}", "*.txt");
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    fs::write(&file, b"new").unwrap();
+    fs::File::open(&file).unwrap().set_modified(mtime).unwrap();
+    assert!(engine::apply(&plan, &[true, true], &GO).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"new");
+    assert!(f.0.join("first.txt").is_file());
+    assert!(!f.0.join("sorted").exists());
+}
+
+#[test]
+fn refresh_reloads_selected_files_without_adopting_replacements_or_new_files() {
+    let f = Fixture::new();
+    f.put("first.txt");
+    f.put("second.txt");
+    let selected = files::read_directory(&f.0, true).unwrap();
+    fs::write(f.0.join("first.txt"), "changed contents").unwrap();
+    fs::rename(f.0.join("second.txt"), f.0.join("saved")).unwrap();
+    f.put("second.txt");
+    f.put("third.txt");
+    let updated = engine::refresh_selected(&selected, &f.0).unwrap();
+    let plan = engine::preview(&updated, &f.0, "sorted/{size}-{name}{ext}", "*.txt", &GO).unwrap();
+    assert_eq!(plan.rows.len(), 2);
+    assert_eq!(plan.conflicts, 1);
+    let marks: Vec<_> = plan.rows.iter().map(|r| r.problem.is_none()).collect();
+    let (_, mut undo) = engine::apply(&plan, &marks, &GO).unwrap();
+    assert_eq!(
+        fs::read(f.0.join("sorted/16-first.txt")).unwrap(),
+        b"changed contents"
+    );
+    assert!(f.0.join("second.txt").exists());
+    assert!(f.0.join("third.txt").exists());
+    assert_eq!(undo.apply(&GO).unwrap().len(), 1);
+}
+
+#[test]
+fn organizing_and_undoing_hardlinks_tracks_only_our_renames() {
+    let f = Fixture::new();
+    f.put("one");
+    fs::hard_link(f.0.join("one"), f.0.join("two")).unwrap();
+    let plan = f.plan("docs/{name}", "*");
+    let (_, mut undo) = engine::apply(&plan, &[true, true], &GO).unwrap();
+    assert_eq!(undo.apply(&GO).unwrap().len(), 2);
+    assert_eq!(fs::read(f.0.join("one")).unwrap(), b"one");
+    assert_eq!(fs::read(f.0.join("two")).unwrap(), b"one");
+}
+
+#[test]
+fn every_photo_suffix_uses_the_same_header_probe() {
+    let f = Fixture::new();
+    let [pattern, mask] = Layout::Photos.values();
+    for suffix in crate::metadata::PHOTO_SUFFIXES {
+        f.put(&format!("unknown.{suffix}"));
+    }
+    let plan = f.plan(&pattern, &mask);
+    assert_eq!(plan.rows.len(), crate::metadata::PHOTO_SUFFIXES.len());
+    assert!(plan.rows.iter().all(|r| r.fallback && r.unknown_format));
+}

@@ -6,6 +6,7 @@ mod tests;
 
 use super::*;
 use crate::{
+    app::catalog::{CommandContext, Location},
     kit::Tip,
     shortcuts::Shortcuts,
     tr::{common, file_menu as words, panels},
@@ -44,25 +45,6 @@ fn target_scope(hit: Hit, has_item: bool, marked: bool, count: usize) -> Scope {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Location {
-    Local,
-    Archive,
-    Remote,
-}
-
-impl Location {
-    fn of(tab: &Tab) -> Self {
-        if tab.remote.is_some() {
-            Self::Remote
-        } else if tab.archive.is_some() {
-            Self::Archive
-        } else {
-            Self::Local
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Choice {
     Run(Command),
@@ -90,8 +72,7 @@ struct Row {
 #[derive(Clone, Copy)]
 struct Options {
     scope: Scope,
-    here: Location,
-    there: Location,
+    context: CommandContext,
     directory: bool,
     archive: bool,
     symlink: bool,
@@ -100,8 +81,6 @@ struct Options {
     peek: bool,
     can_mark: bool,
     parent: Option<&'static str>,
-    available: bool,
-    writable_target: bool,
 }
 
 // Save only the target row and the list generation. Do not copy all marked
@@ -234,8 +213,10 @@ impl Rove {
         };
         let rows = Options {
             scope,
-            here: Location::of(tab),
-            there: Location::of(other),
+            context: CommandContext {
+                multiple: scope == Scope::Marked,
+                ..self.command_context()
+            },
             directory: entry.is_some_and(|e| e.is_dir),
             archive: entry
                 .is_some_and(|e| !e.is_dir && !e.is_symlink && crate::archive::supports(&e.path)),
@@ -259,13 +240,6 @@ impl Rove {
                 (tab.archive.is_some() || tab.path.parent().is_some())
                     .then(|| panels::PARENT_FOLDER.get())
             },
-            available: tab.error.is_none(),
-            writable_target: !other.loading
-                && other.error.is_none()
-                && !other
-                    .remote
-                    .as_ref()
-                    .is_some_and(|r| r.listing || r.issue.is_some()),
         }
         .rows();
         if rows.is_empty() {

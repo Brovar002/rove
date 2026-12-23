@@ -6,7 +6,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -32,16 +31,19 @@ impl Provider {
     }
     pub(crate) fn start(
         self,
-        root: PathBuf,
+        workspace: &crate::ai_workspace::Workspace,
         prompt: String,
         thread: Option<String>,
         cancel: Arc<AtomicBool>,
         read_only: bool,
     ) -> Result<(ClientHandle, async_channel::Receiver<ClientEvent>), String> {
+        workspace
+            .verify_working_directory()
+            .map_err(|error| error.to_string())?;
         match self {
-            Self::Codex => codex_client::start(root, prompt, thread, cancel, read_only)
+            Self::Codex => codex_client::start(workspace, prompt, thread, cancel, read_only)
                 .map(|(handle, events)| (ClientHandle::Codex(handle), events)),
-            Self::Claude => claude_client::start(root, prompt, thread, cancel, read_only)
+            Self::Claude => claude_client::start(workspace, prompt, thread, cancel, read_only)
                 .map(|(handle, events)| (ClientHandle::Claude(handle), events)),
         }
     }

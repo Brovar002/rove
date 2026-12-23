@@ -46,7 +46,7 @@ const READ: &str = "Read,Glob,Grep";
 const EDIT: &str = "Read,Glob,Grep,Edit,Write";
 
 pub(crate) fn start(
-    workdir: PathBuf,
+    workspace: &crate::ai_workspace::Workspace,
     prompt: String,
     existing_thread_id: Option<String>,
     cancellation: Arc<AtomicBool>,
@@ -60,9 +60,12 @@ pub(crate) fn start(
         unix::find_executable(&path, "claude").ok_or(tr::claude::CLI_NOT_FOUND.get())?;
     let mut command = Command::new(executable);
     command.env("PATH", path);
+    workspace
+        .verify_working_directory()
+        .map_err(|error| error.to_string())?;
     run(
         command,
-        workdir,
+        workspace.working_root.clone(),
         prompt,
         existing_thread_id,
         cancellation,

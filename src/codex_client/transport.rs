@@ -95,6 +95,7 @@ pub(super) fn spawn(
                 ),
                 stdout_lines: Lines::new(MAX_LINE),
                 stderr_lines: Lines::new(64 * 1024),
+                reported_diagnostics: Vec::new(),
                 writes: VecDeque::new(),
                 write_offset: 0,
                 stdout_closed: false,
@@ -144,6 +145,7 @@ struct Worker {
     protocol: Protocol,
     stdout_lines: Lines,
     stderr_lines: Lines,
+    reported_diagnostics: Vec<&'static str>,
     writes: VecDeque<Vec<u8>>,
     write_offset: usize,
     stdout_closed: bool,
@@ -324,22 +326,15 @@ impl Worker {
 
     fn diagnostic(&mut self, bytes: &[u8]) -> Result<(), String> {
         let text = plain_diagnostic(bytes);
-        // Debug reasoning streams and credential-bearing diagnostics never become UI events.
-        let lower = text.to_ascii_lowercase();
-        if [
-            "reasoning",
-            "authorization:",
-            "api_key=",
-            "access_token=",
-            "refresh_token=",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-        {
+        if text.trim().is_empty() {
             return Ok(());
         }
-        self.protocol
-            .event(ClientEvent::Diagnostic(bounded(text.trim(), 4096)))
+        let label = diagnostic_label(&text);
+        if self.reported_diagnostics.contains(&label) {
+            return Ok(());
+        }
+        self.reported_diagnostics.push(label);
+        self.protocol.event(ClientEvent::Diagnostic(label.into()))
     }
 }
 

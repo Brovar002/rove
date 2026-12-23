@@ -221,6 +221,19 @@ enum Action {
 }
 
 impl Action {
+    fn writes(&self) -> bool {
+        matches!(
+            self,
+            Self::Rename(_) | Self::Mkdir | Self::Permissions(_) | Self::Trash(_)
+        )
+    }
+
+    fn conflicts(&self, remote: &RemoteTab, jobs: &crate::transfers::Manager) -> bool {
+        !matches!(self, Self::Transfer(_) | Self::Connect)
+            && (jobs.session_busy(&remote.client)
+                || (self.writes() && jobs.write_conflict(&remote.authority, &remote.directory)))
+    }
+
     fn input(&self) -> bool {
         matches!(self, Self::Connect | Self::Mkdir | Self::Rename(_))
     }
@@ -273,6 +286,7 @@ enum Outcome {
     Listed(PathBuf, Vec<FileEntry>),
     Preview(Extraction, PathBuf),
     Changed(Option<PathBuf>),
+    Unconfirmed,
     Trash(crate::sftp::trash::Report),
 }
 
@@ -386,7 +400,16 @@ impl Dialog {
                 Action::Transfer(_) => unreachable!("F5 transfers run on the file queue"),
             }
         };
-        result().map_err(|error| error.to_string())
+        match result() {
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<crate::sftp::Unconfirmed>()) =>
+            {
+                Ok(Outcome::Unconfirmed)
+            }
+            result => result.map_err(|error| error.to_string()),
+        }
     }
 }
 
@@ -406,12 +429,6 @@ impl Rove {
         if self.remote.is_open() {
             return;
         }
-        if self.operation_job.is_some() && !matches!(action, Action::Transfer(_) | Action::Connect)
-        {
-            self.status = Some(crate::tr::common::FILE_OPERATION_BUSY.get().into());
-            cx.notify();
-            return;
-        }
         if matches!(action, Action::Connect)
             && self.keep_connection(pane, self.panes[pane].active_tab, cx)
         {
@@ -422,6 +439,21 @@ impl Rove {
         if !matches!(action, Action::Connect) && remote.is_some_and(|r| !r.client.is_connected()) {
             self.review_reconnect(pane, window, cx);
             return;
+        }
+        if let Some(r) = remote {
+            if action.conflicts(r, &self.transfers) {
+                self.status = Some(crate::tr::sftp::CONNECTION_BUSY.get().into());
+                cx.notify();
+                return;
+            }
+            if action.writes()
+                && let Some(issue) = &r.issue
+            {
+                self.status = Some(issue.clone());
+                self.refresh_remote(pane, cx);
+                cx.notify();
+                return;
+            }
         }
         let context = remote.map(RemoteTab::location).unwrap_or_default();
         let directory = remote.map(|r| r.directory.clone()).unwrap_or_default();
@@ -495,6 +527,15 @@ impl Rove {
         let Some(dialog) = self.remote.dialog.as_mut() else {
             return;
         };
+        // The queue may have started a different job while the user was
+        // choosing a name or reviewing a remote write.
+        if let Some(remote) = &self.panes[dialog.pane].tab().remote
+            && dialog.action.conflicts(remote, &self.transfers)
+        {
+            self.status = Some(crate::tr::sftp::CONNECTION_BUSY.get().into());
+            cx.notify();
+            return;
+        }
         if let Action::Permissions(target) = &dialog.action
             && (dialog.error.is_some() || !permissions::can_apply(target, &value))
         {
@@ -631,6 +672,29 @@ impl Rove {
                     Ok(Outcome::Trash(report)) => {
                         this.finish_server_trash(dialog, report, window, cx)
                     }
+                    Ok(Outcome::Unconfirmed) => {
+                        // Never let Escape turn a lost acknowledgement into a
+                        // definite cancellation. Drop the form and invalidate
+                        // listings started before the uncertain write.
+                        let warning = crate::tr::transport_fixes::UNCONFIRMED.get();
+                        this.status = Some(warning.into());
+                        let authority = this.panes[pane]
+                            .tab()
+                            .remote
+                            .as_ref()
+                            .map(|r| r.authority.clone());
+                        for side in 0..2 {
+                            if let Some(r) = &mut this.panes[side].tab_mut().remote
+                                && Some(&r.authority) == authority.as_ref()
+                                && r.directory == dialog.directory
+                            {
+                                r.issue = Some(warning.into());
+                                r.listing = false;
+                                r.refresh = None;
+                                this.refresh_remote(side, cx);
+                            }
+                        }
+                    }
                     Ok(Outcome::Changed(reveal)) => {
                         this.status = Some(crate::tr::remote::done(&dialog.action.title()));
                         if let Some(tab) = &mut this.panes[pane].tab_mut().remote {
@@ -766,13 +830,16 @@ impl Rove {
     }
 
     fn refresh_remote_at(&mut self, pane: usize, reveal: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.quitting || self.remote.busy() || self.transfers.server_busy() {
+        if self.quitting || self.remote.busy() {
             return;
         }
         let tab = self.panes[pane].tab_mut();
         let Some(remote) = &mut tab.remote else {
             return;
         };
+        if self.transfers.session_busy(&remote.client) {
+            return;
+        }
         if remote.listing {
             if reveal.is_some() {
                 remote.pending_reveal = reveal;
@@ -1011,8 +1078,17 @@ impl Rove {
         let navigate = |path: PathBuf, mode| Action::Navigate { path, mode };
         let action = match command {
             Command::Edit => {
-                if self.transfers.server_busy() {
+                if self.transfers.session_busy(&remote.client)
+                    || self
+                        .transfers
+                        .write_conflict(&remote.authority, &remote.directory)
+                {
                     self.status = Some(crate::tr::sftp::CONNECTION_BUSY.get().into());
+                    return true;
+                }
+                if let Some(issue) = &remote.issue {
+                    self.status = Some(issue.clone());
+                    self.refresh_remote(pane, cx);
                     return true;
                 }
                 self.edit_remote(window, cx);

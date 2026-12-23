@@ -177,7 +177,7 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot> {
         "-z",
         "--no-renames",
         "--untracked-files=all",
-        "--ignore-submodules=all",
+        "--ignore-submodules=dirty",
     ]))?)?;
     let refs = run(git(&root).args([
         "for-each-ref",

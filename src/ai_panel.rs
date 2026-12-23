@@ -1378,7 +1378,10 @@ impl AiPanel {
                             .child(div().text_color(rgb(YELLOW)).child(approval.title.clone()))
                             .child(
                                 div()
+                                    .id(("ai-approval-detail", index))
                                     .w_full()
+                                    .overflow_x_scroll()
+                                    .whitespace_nowrap()
                                     .text_size(px(11.))
                                     .child(approval.detail.clone()),
                             )

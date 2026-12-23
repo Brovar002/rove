@@ -84,9 +84,19 @@ fn byte_at_column(text: &str, goal: usize) -> usize {
     text.len()
 }
 
+pub(super) fn oversized_line(text: &str) -> bool {
+    text.split_inclusive('\n').any(|line| {
+        line.strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line)
+            .len()
+            > MAX_LINE_BYTES
+    })
+}
+
 impl Document {
     pub fn open(text: &str, line: usize) -> Result<Self, &'static str> {
-        if text.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
+        if oversized_line(text) {
             return Err(crate::tr::editor::LONG_LINE_HINT.get());
         }
         let mut doc = Self {
@@ -219,7 +229,11 @@ impl Document {
             return Err(crate::tr::editor::NULL_IN_TEXT.get());
         }
         let left = self.line(self.row_at(range.start)).start;
-        let right = self.line(self.row_at(range.end)).end.max(range.end);
+        let right = self
+            .starts
+            .get(self.row_at(range.end) + 1)
+            .copied()
+            .unwrap_or(self.text.len());
         if range.start - left + inserted.len() + right - range.end > MAX_LINE_BYTES {
             let replacement = format!(
                 "{}{}{}",
@@ -227,10 +241,7 @@ impl Document {
                 inserted,
                 &self.text[range.end..right]
             );
-            if replacement
-                .split('\n')
-                .any(|line| line.len() > MAX_LINE_BYTES)
-            {
+            if oversized_line(&replacement) {
                 return Err(crate::tr::editor::LINE_TOO_LONG.get());
             }
         }
@@ -355,4 +366,16 @@ mod tests {
         let idx = doc.cursor_vertical(1);
         assert_eq!(idx, doc.text.len());
     }
+}
+
+#[test]
+fn edits_at_line_limit_reopen_for_lf_and_crlf() {
+    for ending in ["\r\n", "\n", ""] {
+        let n = MAX_LINE_BYTES - 1;
+        let mut doc = Document::open(&format!("{}{ending}", "x".repeat(n)), 1).unwrap();
+        doc.replace(n..n, "y".into(), Selection::at(n + 1)).unwrap();
+        assert!(Document::open(&doc.text, 1).is_ok());
+        assert!(doc.replace(n..n, "z".into(), Selection::at(n + 1)).is_err());
+    }
+    assert!(oversized_line(&format!("{}\r", "a".repeat(MAX_LINE_BYTES))));
 }

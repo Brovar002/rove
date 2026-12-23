@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 type Moves = Vec<(PathBuf, PathBuf)>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 struct Id {
     dev: u64,
     ino: u64,
@@ -42,7 +42,17 @@ struct Stamp {
     id: Id,
     size: i64,
     modified: (i64, i64),
+    changed: (i64, i64),
     mode: u32,
+}
+
+impl Stamp {
+    fn after_rename(self, actual: Self) -> bool {
+        Self {
+            changed: actual.changed,
+            ..self
+        } == actual
+    }
 }
 
 fn stale() -> io::Error {
@@ -64,6 +74,7 @@ fn file_stamp(dir: &File, name: &CStr) -> io::Result<Stamp> {
         id: Id::at(dir, name, &s)?,
         size: s.st_size,
         modified: (s.st_mtime, s.st_mtime_nsec),
+        changed: (s.st_ctime, s.st_ctime_nsec),
         mode: fs::mode_bits(s.st_mode),
     })
 }
@@ -191,17 +202,21 @@ struct Item {
     source: PathBuf,
     target: PathBuf,
     stamp: Stamp,
+    ordinal: usize,
 }
 
 pub(super) struct Row {
     pub source: String,
+    pub path: PathBuf,
     pub target: PathBuf,
     pub problem: Option<&'static str>,
     pub fallback: bool,
+    pub unknown_format: bool,
     item: Option<Item>,
 }
 
 pub(super) struct Plan {
+    rule: Rule,
     layout: Layout,
     pub rows: Vec<Row>,
     pub conflicts: usize,
@@ -231,6 +246,30 @@ pub(super) fn folder_aliases<'a>(
             .or_insert(false);
     }
     aliases
+}
+
+// Refresh the exact original selection in panel order. A new file at
+// the same path must stay a conflict rather than silently becoming marked.
+pub(super) fn refresh_selected(
+    entries: &[FileEntry],
+    root: &Path,
+) -> Result<Vec<FileEntry>, String> {
+    let current = crate::files::read_directory(root, true).map_err(|e| bulk::folder_error(&e))?;
+    let mut by_path: HashMap<_, _> = current.into_iter().map(|e| (e.path.clone(), e)).collect();
+    Ok(entries
+        .iter()
+        .map(|selected| {
+            by_path
+                .remove(&selected.path)
+                .filter(|e| {
+                    selected.identity.is_some()
+                        && e.identity == selected.identity
+                        && !e.is_dir
+                        && !e.is_symlink
+                })
+                .unwrap_or_else(|| selected.clone())
+        })
+        .collect())
 }
 
 pub(super) fn preview(
@@ -273,9 +312,11 @@ pub(super) fn preview(
         }
         let mut row = Row {
             source: crate::workflow_ui::clean(Path::new(&entry.name)),
+            path: entry.path.clone(),
             target: PathBuf::new(),
             problem: None,
             fallback: false,
+            unknown_format: false,
             item: None,
         };
         let build = (|| {
@@ -290,7 +331,10 @@ pub(super) fn preview(
             {
                 return Err(bulk::ITEM_CHANGED.get());
             }
-            let (target, fallback) = rule.render(entry, rows.len() + 1)?;
+            let ordinal = rows.len() + 1;
+            let (target, fallback, unknown_format) =
+                rule.render(&entry.path, entry.kind, ordinal)?;
+            row.unknown_format = unknown_format;
             row.target = target;
             row.fallback = fallback;
             layout.inspect(&dir, &row.target).map_err(|err| {
@@ -306,6 +350,7 @@ pub(super) fn preview(
             Ok(Item {
                 source: original.into(),
                 target: row.target.clone(),
+                ordinal,
                 stamp,
             })
         })();
@@ -353,6 +398,7 @@ pub(super) fn preview(
     });
     let conflicts = rows.iter().filter(|r| r.problem.is_some()).count();
     Ok(Plan {
+        rule,
         layout,
         filtered: entries.len() - rows.len(),
         rows,
@@ -371,12 +417,14 @@ impl Undo {
     }
 
     pub fn apply(&mut self, cancel: &AtomicBool) -> Result<Moves, String> {
-        let paths = self.run(true, cancel)?;
+        let paths = self.run(None, cancel)?;
         self.items.clear();
         Ok(paths)
     }
 
-    fn run(&mut self, reverse: bool, cancel: &AtomicBool) -> Result<Moves, String> {
+    fn run(&mut self, rule: Option<&Rule>, cancel: &AtomicBool) -> Result<Moves, String> {
+        let reverse = rule.is_none();
+        let mut renamed = HashMap::new();
         let root = self.layout.root().map_err(|e| e.to_string())?;
         let mut completed = 0;
         let result = (|| -> io::Result<()> {
@@ -392,14 +440,36 @@ impl Undo {
                     if file_stamp(&directory, &fs::c_path(name)?)? != item.stamp {
                         return Err(stale());
                     }
-                } else if file_stamp(&root, &original)? != item.stamp {
-                    return Err(stale());
+                } else {
+                    if file_stamp(&root, &original)? != item.stamp {
+                        return Err(stale());
+                    }
+                    // Metadata-derived destinations can change independently
+                    // of a coarse filesystem timestamp. Rebuild all marked
+                    // paths before the first mkdir or move.
+                    if let Some(rule) = rule.filter(|r| r.uses_metadata()) {
+                        let path = self.layout.root.join(&item.source);
+                        let kind = crate::files::classify(&path, false);
+                        let (target, _, _) = rule
+                            .render(&path, kind, item.ordinal)
+                            .map_err(|_| stale())?;
+                        if target != item.target || file_stamp(&root, &original)? != item.stamp {
+                            return Err(stale());
+                        }
+                    }
                 }
             }
             for item in &self.items {
                 check(cancel)?;
                 self.layout.root()?;
-                move_file(&mut self.layout, &root, item, reverse, !reverse)?;
+                move_file(
+                    &mut self.layout,
+                    &root,
+                    item,
+                    reverse,
+                    !reverse,
+                    &mut renamed,
+                )?;
                 completed += 1;
             }
             self.layout.root()?;
@@ -408,7 +478,8 @@ impl Undo {
         if let Err(error) = result {
             let mut failed = None;
             for item in self.items[..completed].iter().rev() {
-                if move_file(&mut self.layout, &root, item, !reverse, false).is_err() {
+                if move_file(&mut self.layout, &root, item, !reverse, false, &mut renamed).is_err()
+                {
                     failed = Some(item);
                 }
             }
@@ -422,8 +493,10 @@ impl Undo {
                         .join(if reverse { &item.source } else { &item.target });
                 return Err(tr::restore_failed(&location.display()));
             }
+            self.refresh_stamps(&renamed);
             return Err(error.to_string());
         }
+        self.refresh_stamps(&renamed);
         if reverse {
             self.layout.cleanup(&root);
         }
@@ -442,6 +515,14 @@ impl Undo {
             })
             .collect())
     }
+
+    fn refresh_stamps(&mut self, renamed: &HashMap<Id, Stamp>) {
+        for item in &mut self.items {
+            if let Some(stamp) = renamed.get(&item.stamp.id) {
+                item.stamp = *stamp;
+            }
+        }
+    }
 }
 
 fn move_file(
@@ -450,6 +531,7 @@ fn move_file(
     item: &Item,
     reverse: bool,
     create: bool,
+    renamed: &mut HashMap<Id, Stamp>,
 ) -> io::Result<()> {
     let (parent, leaf) = parts(&item.target)?;
     let dir = layout.resolve(root, parent, create)?;
@@ -460,14 +542,18 @@ fn move_file(
     } else {
         (root, &old, &dir, &new)
     };
-    if file_stamp(from, source)? != item.stamp {
+    // A previous step may have renamed a hard link to this same inode.
+    let expected = *renamed.get(&item.stamp.id).unwrap_or(&item.stamp);
+    if file_stamp(from, source)? != expected {
         return Err(stale());
     }
     fs::rename_at(from, source, to, target, Rename::Exclusive)?;
     // A held descriptor still works if a parent has been detached. Reopen
     // the reviewed path before considering the move visible and successful.
     let actual = file_stamp(to, target).ok();
-    if actual != Some(item.stamp) || layout.resolve(root, parent, false).is_err() {
+    if !actual.is_some_and(|now| expected.after_rename(now))
+        || layout.resolve(root, parent, false).is_err()
+    {
         // Never move a concurrently substituted object back into the source.
         if actual.is_none_or(|now| now.id != item.stamp.id)
             || fs::rename_at(to, target, from, source, Rename::Exclusive).is_err()
@@ -477,8 +563,14 @@ fn move_file(
                 &layout.root.join(at).display(),
             )));
         }
+        if let Ok(now) = file_stamp(from, source)
+            && expected.after_rename(now)
+        {
+            renamed.insert(expected.id, now);
+        }
         return Err(stale());
     }
+    renamed.insert(expected.id, actual.ok_or_else(stale)?);
     Ok(())
 }
 
@@ -527,6 +619,6 @@ pub(super) fn apply(
         },
         items,
     };
-    let moved = undo.run(false, cancel)?;
+    let moved = undo.run(Some(&plan.rule), cancel)?;
     Ok((moved, undo))
 }

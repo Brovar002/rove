@@ -60,7 +60,7 @@ pub(crate) fn selected_ids(tab: &Tab, paths: &[PathBuf]) -> Result<SourceIds, &'
     Ok(Arc::new(ids))
 }
 
-fn destination_label(path: &Path, home: &Path) -> String {
+pub(crate) fn destination_label(path: &Path, home: &Path) -> String {
     if path
         .to_str()
         .is_some_and(|s| !s.chars().any(char::is_control))
@@ -88,7 +88,12 @@ fn resolve_destination(input: &str, initial: Option<&Path>, base: &Path, home: &
     base.join(input)
 }
 
+fn reusable_shell(launch: TerminalLaunch, exit: Option<crate::terminal::TerminalExit>) -> bool {
+    launch == TerminalLaunch::Shell && exit.is_none()
+}
+
 pub(crate) struct TerminalTab {
+    launch: TerminalLaunch,
     pub view: Entity<TerminalView>,
     pub target: TerminalTarget,
     pub label: String,
@@ -167,6 +172,13 @@ impl Rove {
             .as_ref()
             .map(|view| view.index.clone());
         if archive.is_some() && kind != OperationKind::Copy {
+            return;
+        }
+        if archive.is_none()
+            && let Err(error) = crate::operations::check_action_count(kind, sources.len())
+        {
+            self.status = Some(error.to_string());
+            cx.notify();
             return;
         }
         let source_ids = if archive.is_none() && !matches!(kind, OperationKind::CreateDirectory) {
@@ -407,7 +419,11 @@ impl Rove {
                                     {
                                         this.hide_finished_activity(id, cx);
                                     }
-                                    this.undo.push(job.take_undo());
+                                    if let Err(message) = this.undo.push(job.take_undo(), true)
+                                        && !this.operation_errors.iter().any(|e| e == message)
+                                    {
+                                        this.operation_errors.push(message.into());
+                                    }
                                     if let Some(generation) = this.cut_in_progress.take()
                                         && snapshot.moved_items > 0
                                     {
@@ -621,9 +637,10 @@ impl Rove {
             self.hide_terminal(window, cx);
             return;
         }
+        // An agent CLI may share the same local target. Never focus it as
+        // a fallback for an exited shell or route shell input to it.
         let matches = |tab: &TerminalTab| {
-            tab.target.matches(&target)
-                && (target.ssh.is_none() || tab.view.read(cx).exit.is_none())
+            tab.target.matches(&target) && reusable_shell(tab.launch, tab.view.read(cx).exit)
         };
         if let Some(index) = current
             .filter(|tab| matches(tab))
@@ -758,6 +775,7 @@ impl Rove {
                     });
                 view.read(cx).focus_handle.focus(window);
                 let tab = TerminalTab {
+                    launch,
                     view,
                     target,
                     label,
@@ -856,6 +874,9 @@ impl Rove {
     }
 
     pub fn remember_session(&mut self, window: &Window) {
+        if self.quitting {
+            return;
+        }
         if let WindowBounds::Windowed(bounds) = window.window_bounds() {
             self.window_state = WindowState {
                 x: Some(f32::from(bounds.origin.x)),
@@ -912,13 +933,70 @@ impl Rove {
     }
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quitting {
+        if self.quitting || self.quit_check_pending {
             return;
         }
         if let Some(editor) = &self.editor {
             editor.update(cx, |editor, cx| editor.request_close(true, cx));
             return;
         }
+        // Flush the debounce before irreversible shutdown. A second window
+        // may have changed the same settings since the last background save.
+        self.remember_session(window);
+        self.quit_check_pending = true;
+        let submitted = self.last_session.clone();
+        let writer = Arc::clone(&self.session_writer);
+        let flush = cx
+            .background_executor()
+            .spawn(async move { writer.flush() });
+        cx.spawn_in(window, async move |entity, cx| {
+            let discard = if let Err(error) = flush.await {
+                let Ok(prompt) = entity.update_in(cx, |_, window, cx| {
+                    window.prompt(
+                        gpui::PromptLevel::Warning,
+                        &crate::tr::workflow::session_save_failed(&error),
+                        None,
+                        &[
+                            gpui::PromptButton::cancel(crate::tr::common::CANCEL.get()),
+                            gpui::PromptButton::new(crate::tr::agent_fixes::QUIT_UNSAVED.get()),
+                        ],
+                        cx,
+                    )
+                }) else {
+                    return;
+                };
+                if !matches!(prompt.await, Ok(1)) {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.quit_check_pending = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+                true
+            } else {
+                false
+            };
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.quit_check_pending = false;
+                if this.quitting {
+                    return;
+                }
+                // Do not discard changes that arrived after this request.
+                this.remember_session(window);
+                if this.editor.is_some() || this.last_session != submitted {
+                    this.request_quit(window, cx);
+                    return;
+                }
+                if discard {
+                    this.session_writer.discard_pending();
+                }
+                this.finish_quit(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
         self.live.stop();
         self.undo.cancel();
@@ -935,7 +1013,6 @@ impl Rove {
         self.tools.cancel();
         let ai_clients = self.ai.stop_for_quit();
         self.operation_queue.clear();
-        self.remember_session(window);
         for tab in &self.terminals {
             tab.view.update(cx, |view, cx| view.stop(cx));
         }
@@ -994,6 +1071,23 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn terminal_toggle_reuses_only_live_shells() {
+        use crate::terminal::TerminalExit;
+        assert!(reusable_shell(TerminalLaunch::Shell, None));
+        for launch in [TerminalLaunch::Codex, TerminalLaunch::Claude] {
+            assert!(!reusable_shell(launch, None));
+        }
+        for exit in [
+            TerminalExit::Code(0),
+            TerminalExit::Code(1),
+            TerminalExit::Signal,
+            TerminalExit::Unavailable,
+        ] {
+            assert!(!reusable_shell(TerminalLaunch::Shell, Some(exit)));
+        }
+    }
 
     #[test]
     fn transfer_defaults_keep_native_names_and_edited_paths_still_resolve() {

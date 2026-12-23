@@ -1769,5 +1769,46 @@
     "open_folder": "Wait for the local folder to finish loading.",
     "no_files": "Select regular files or open a folder containing files.",
     "moved": "Files organized: %{count}   ·   ⌘Z  Undo"
+  },
+  "file_fixes": {
+    "batch": "Interrupted batch rename",
+    "batch_note": "Restore all names in the batch to their original locations. This includes items that already have their new names.",
+    "batch_changed": "A name is occupied or an item has changed. Check the original folder and the staging folder before trying again.",
+    "too_many": "This operation is too large to undo safely. Select fewer items or split the folder into smaller groups.",
+    "undo_missing": "Some changes could not be recorded for undo. Check the files before continuing.",
+    "unknown_format": "Unsupported · mtime"
+  },
+  "review": {
+    "sync_confirm": "Enter  Apply changes",
+    "sync_edit": "Esc  Edit selection",
+    "sync_review": "Review the destination and selected replacements",
+    "owner": "Cannot preserve file ownership. Copy your edits before closing.",
+    "session_conflict": "Another window changed the same setting. Reopen Rove before saving it again.",
+    "fork_skipped": "Files with resource forks or unreadable forks were skipped",
+    "package_root": "Choose a folder outside application packages and photo libraries."
+  },
+  "transport_fixes": {
+    "unconfirmed": "The server may have applied the change. Refresh the folder and check it before retrying.",
+    "verifying": "Verifying file contents…",
+    "paste_local": "Paste into the local terminal?",
+    "paste_ssh": "Paste into SSH on %{host}?",
+    "paste_warning": "Line breaks may run commands immediately. Review the text before sending.",
+    "paste_confirm": "Paste",
+    "paste_control": "Paste blocked. Remove control characters and try again.",
+    "input_full": "Terminal input is full. Nothing was sent. Try a smaller paste.",
+    "paste_limit": "This paste exceeds 1 MiB. Paste a smaller selection."
+  },
+  "agent_fixes": {
+    "approval_cwd": "Working directory",
+    "approval_reason": "Reason",
+    "approval_paths": "Affected paths",
+    "diagnostic_auth": "Codex reported a sign-in problem.",
+    "diagnostic_connection": "Codex reported a connection problem.",
+    "diagnostic_other": "Codex sent a diagnostic. Its contents were omitted for privacy.",
+    "review_copy": "Check the working copy before starting the agent",
+    "copy_included": "Included items",
+    "copy_excluded": "Excluded items",
+    "copy_notice": "Use Original ↔ Copy to inspect the full copy. Check for private data before allowing access.",
+    "quit_unsaved": "Quit without saving"
   }
 }

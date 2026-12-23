@@ -157,6 +157,9 @@ impl Stage {
         document: &RemoteDocument,
         staged: &Revision,
     ) -> io::Result<()> {
+        // Perform both full reads while the original is still visible.
+        // OpenSSH posix-rename cannot condition replacement on our snapshot.
+        verify(wire, &self.upload, staged)?;
         verify(wire, &document.path, &document.version)?;
         wire.rename(&document.path, &self.backup, &CLEANUP)?;
         self.install(wire, document, staged)
@@ -171,9 +174,13 @@ impl Stage {
         // Recheck the file actually moved. A competing writer can replace a
         // path between our validation and the first rename. Roll back only
         // into a vacant path and never delete a competing file.
-        let result = verify(wire, &self.backup, &document.version).and_then(|_| {
-            verify(wire, &self.upload, staged)?;
-            wire.rename(&self.upload, &document.path, &CLEANUP)
+        let result = wire.rename_checked(&self.upload, &document.path, &CLEANUP, |wire| {
+            if regular(wire, &self.backup, &CLEANUP)? != document.version.attr
+                || regular(wire, &self.upload, &CLEANUP)? != staged.attr
+            {
+                return Err(conflict());
+            }
+            Ok(())
         });
         if let Err(error) = result {
             if wire.stat(&self.backup, &CLEANUP).is_ok_and(|a| a.is_file())
@@ -187,6 +194,7 @@ impl Stage {
         }
         // A missing acknowledgement or post-save mismatch leaves the editor
         // dirty. The original remains available even after successful saves.
+        verify(wire, &self.backup, &document.version)?;
         verify(wire, &document.path, staged)
     }
 
@@ -327,5 +335,23 @@ mod tests {
         assert!(!client.is_connected());
         assert!(doc.save(b"retry").is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn saving_never_reads_file_content_between_non_overwriting_renames() {
+        let f = Fixture::new();
+        let path = f.0.join("remote/sample");
+        let before = vec![b'a'; CHUNK * 20];
+        let after = vec![b'b'; CHUNK * 20];
+        fs::write(&path, &before).unwrap();
+        let session = f.session();
+        let (doc, _) = RemoteDocument::load(session.clone(), &path, &CLEANUP).unwrap();
+        let saved = doc.save(&after).unwrap();
+        let wire = session.lock(&CLEANUP).unwrap();
+        assert_eq!(wire.reads_at_rename.len(), 2);
+        assert!(wire.reads_at_rename[0] > 0);
+        assert_eq!(wire.reads_at_rename[0], wire.reads_at_rename[1]);
+        assert_eq!(fs::read(path).unwrap(), after);
+        assert_eq!(fs::read(saved.backup.unwrap()).unwrap(), before);
     }
 }

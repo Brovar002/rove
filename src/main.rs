@@ -57,7 +57,11 @@ use app::*;
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
+// Keep a delimited version in stripped binaries for offline cross-packaging.
+static BUILD_MARKER: &str = concat!("ROVE_BUILD_VERSION[", env!("CARGO_PKG_VERSION"), "]");
+
 fn main() {
+    std::hint::black_box(BUILD_MARKER);
     // When invoked by OpenSSH only the one-shot secure prompt may run.
     // Avoid loading a session or starting any app services in that process.
     if let Some(code) = sftp::askpass::run() {
@@ -65,6 +69,7 @@ fn main() {
     }
     let home = platform::paths::home_directory();
     let mut saved = session::load();
+    let writer = session::SessionWriter::with_initial(session::state_path(), saved.clone());
     for (index, path) in std::env::args_os().skip(1).take(2).enumerate() {
         saved.panes[index] = session::PaneState::at(PathBuf::from(path));
     }
@@ -133,7 +138,7 @@ fn main() {
                     window_min_size: Some(size(px(940.0), px(560.0))),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Rove::new(saved, home, window, cx)),
+                move |window, cx| cx.new(|cx| Rove::new(saved, writer, home, window, cx)),
             )
             .expect("Rove could not open a window");
         cx.on_action(move |_: &Quit, cx| {

@@ -1,12 +1,12 @@
 //! Parse folder rules once per edit. File metadata can supply text, never path syntax.
 use crate::{
-    files::{FileEntry, FileKind},
+    files::FileKind,
     metadata::{self, Facts},
     tr::{bulk, organize as tr},
 };
 use regex::{Regex, RegexBuilder};
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layout {
@@ -34,7 +34,7 @@ impl Layout {
             Self::Downloads => ["{kind}/{name}{ext}".into(), "*".into()],
             Self::Photos => [
                 "{year}/{month}/{date}_{time}_{n:03}{ext}".into(),
-                "*.jpg,*.jpeg,*.heic,*.heif,*.png,*.tif,*.tiff,*.webp,*.avif,*.gif,*.dng,*.raw,*.jfif,*.jpe,*.cr2,*.nef,*.arw,*.bmp".into(),
+                metadata::PHOTO_SUFFIXES.iter().map(|suffix| format!("*.{suffix}")).collect::<Vec<_>>().join(","),
             ],
             Self::Documents => [
                 typed(),
@@ -178,9 +178,17 @@ impl Rule {
         self.mask.is_match(name)
     }
 
-    pub fn render(&self, entry: &FileEntry, n: usize) -> Result<(PathBuf, bool), &'static str> {
-        let original = entry
-            .path
+    pub fn uses_metadata(&self) -> bool {
+        self.metadata
+    }
+
+    pub fn render(
+        &self,
+        path: &Path,
+        kind: FileKind,
+        n: usize,
+    ) -> Result<(PathBuf, bool, bool), &'static str> {
+        let original = path
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or(bulk::INVALID_NAME_ENCODING.get())?;
@@ -189,7 +197,7 @@ impl Rule {
             .filter(|&i| i > 0 && i + 1 < original.len())
             .map_or((original, ""), |i| original.split_at(i));
         let facts = if self.metadata {
-            Some(Facts::read(&entry.path).map_err(|_| tr::METADATA_MISSING.get())?)
+            Some(Facts::read(path).map_err(|_| tr::METADATA_MISSING.get())?)
         } else {
             None
         };
@@ -208,7 +216,7 @@ impl Rule {
                             name.push_str(&ext[1..].to_ascii_uppercase())
                         }
                     }
-                    Field::Kind => name.push_str(category(entry.kind)),
+                    Field::Kind => name.push_str(category(kind)),
                     Field::Number(width) => name.push_str(&format!("{n:0width$}")),
                     Field::Metadata(k) => {
                         let text = facts
@@ -243,6 +251,7 @@ impl Rule {
         Ok((
             result,
             self.dates && facts.as_ref().is_some_and(|f| !f.captured()),
+            facts.as_ref().is_some_and(Facts::unknown_format),
         ))
     }
 }

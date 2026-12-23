@@ -1,0 +1,156 @@
+#!/bin/sh
+# Isolated graphical acceptance test for the packaged Linux executable.
+set -eu
+[ "$(id -u)" -ne 0 ] || { echo "Run the desktop smoke test as a regular user." >&2; exit 1; }
+scratch=$(mktemp -d)
+cleanup() {
+    for pid in ${app:-} ${weston:-} ${wm:-} ${display:-}; do
+        kill "$pid" 2>/dev/null || :
+        wait "$pid" 2>/dev/null || :
+    done
+    rm -rf -- "${scratch:?}"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+tar -xzf "$1" -C "$scratch"
+set -- "$scratch"/Rove-*-linux-*/bin/rove
+test "$#" = 1 && test -x "$1"
+binary=$1
+export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/runtime" LANG=C.UTF-8 SHELL=/bin/bash
+export XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config" LP_NUM_THREADS=3
+mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+unset WAYLAND_DISPLAY
+Xvfb -displayfd 3 -screen 0 1480x940x24 -nolisten tcp 3>"$scratch/display" >"$scratch/xvfb.log" 2>&1 &
+display=$!
+for _ in $(seq 1 80); do [ ! -s "$scratch/display" ] || break; sleep .1; done
+DISPLAY=:$(cat "$scratch/display")
+export DISPLAY
+openbox >"$scratch/wm.log" 2>&1 &
+wm=$!
+sleep 1
+await_window() {
+    for _ in $(seq 1 120); do
+        id=$(xdotool search --onlyvisible "$1" "$2" 2>/dev/null | head -1)
+        if [ -n "$id" ]; then
+            timeout 6s xdotool windowactivate --sync "$id"
+            return
+        fi
+        sleep .15
+    done
+    if [ -f "$base/weston.log" ]; then tail -20 "$base/weston.log" >&2; fi
+    echo "Missing desktop window: $1" >&2
+    exit 1
+}
+for desktop in x11 wayland; do
+    base=$scratch/$desktop
+    mkdir -p "$base/input" "$base/output" "$base/state" "$base/tasks"
+    export ROVE_STATE_DIR="$base/state" ROVE_TASKS_DIR="$base/tasks"
+    echo '{"version":1,"window":{"width":970,"height":602}}' >"$base/state/session.json"
+    name="Мой файл.txt"
+    printf 'Rove %s\n' "$desktop" >"$base/input/$name"
+    if [ "$desktop" = x11 ]; then
+        timeout 55s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
+        app=$!
+        await_window --name '^Rove$'
+    else
+        weston --backend=x11-backend.so --use-pixman --socket=wayland-window --width=1120 --height=750 --idle-time=0 >"$base/weston.log" 2>&1 &
+        weston=$!
+        await_window --class 'Weston Compositor'
+        for _ in $(seq 1 80); do [ ! -S "$XDG_RUNTIME_DIR/wayland-window" ] || break; sleep .1; done
+        env -u DISPLAY WAYLAND_DISPLAY=wayland-window timeout 55s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
+        app=$!
+    fi
+    # Wait for the text and both panes, not just a mapped or black surface.
+    for _ in $(seq 1 60); do
+        kill -0 "$app"
+        sleep .35
+        timeout 5s import -window "$id" "$base/frame.png"
+        colors=$(convert "$base/frame.png" -gravity center -crop 740x400+0+0 +repage -format '%k' info:)
+        if [ "$colors" -gt 75 ]; then break; fi
+    done
+    test "$colors" -gt 75
+    sleep .8
+    xdotool key End
+    sleep .2
+    xdotool key ctrl+c
+    sleep .15
+    xdotool key Tab
+    sleep .15
+    xdotool key ctrl+v
+    for _ in $(seq 1 60); do
+        if cmp -s "$base/input/$name" "$base/output/$name"; then break; fi
+        sleep .15
+    done
+    cmp "$base/input/$name" "$base/output/$name" || { tail -12 "$base/launch.log" >&2; exit 1; }
+    # Repeat without changing keyboard focus to a clipboard helper.
+    # A stale serial could otherwise paste the old filename a second time.
+    sleep .55
+    xdotool key ctrl+z
+    for _ in $(seq 1 60); do [ -f "$base/output/$name" ] || break; sleep .15; done
+    test ! -e "$base/output/$name"
+    name="000 Second.txt"
+    printf second > "$base/input/$name"
+    sleep .9
+    xdotool key Tab
+    sleep .25
+    xdotool key Home Down
+    sleep .3
+    xdotool key --delay 35 ctrl+c Tab ctrl+v
+    for _ in $(seq 1 60); do
+        if cmp -s "$base/input/$name" "$base/output/$name"; then break; fi
+        sleep .15
+    done
+    cmp "$base/input/$name" "$base/output/$name"
+    # A separate process must also be able to consume the URI list.
+    if [ "$desktop" = wayland ]; then
+        env -u DISPLAY WAYLAND_DISPLAY=wayland-window timeout 6s wl-paste --type text/uri-list --no-newline >"$base/uris"
+    else
+        timeout 6s xclip -selection clipboard -target text/uri-list -out >"$base/uris"
+    fi
+    python3 - "$base/uris" "$base/input/$name" <<'URIS'
+from pathlib import Path
+import sys
+import urllib.parse
+urls = [line for line in Path(sys.argv[1]).read_text().splitlines() if line and not line.startswith("#")]
+if [urllib.parse.unquote(u) for u in urls] != ["file://" + sys.argv[2]]:
+    raise SystemExit("Incorrect external file offer")
+URIS
+    sleep 1.3
+    xdotool key ctrl+z
+    for _ in $(seq 1 60); do [ -f "$base/output/$name" ] || break; sleep .15; done
+    test ! -e "$base/output/$name"
+    test -f "$base/input/$name"
+    # Paste left focus on the right pane. A plan must keep that direction
+    # and keep replacements unchecked. Escape may never commit the plan.
+    mkdir "$base/input/.git" "$base/output/.git"
+    for path in changed .git/HEAD; do
+        printf original >"$base/input/$path"
+        printf replacement >"$base/output/$path"
+    done
+    printf selected >"$base/output/added"
+    sleep 1
+    xdotool key ctrl+shift+y
+    sleep 1
+    xdotool key ctrl+Return
+    sleep .4
+    xdotool key Escape
+    sleep .4
+    test ! -e "$base/input/added"
+    xdotool key ctrl+Return
+    sleep .4
+    xdotool key Return
+    for _ in $(seq 1 50); do
+        [ ! -f "$base/input/added" ] || break
+        sleep .15
+    done
+    cmp "$base/input/added" "$base/output/added"
+    test "$(cat "$base/input/changed")" = original
+    test "$(cat "$base/input/.git/HEAD")" = original
+    sleep .6
+    xdotool key Escape
+    sleep .5
+    xdotool key F10
+    wait "$app"
+    app=
+    echo "$desktop: rendered $colors colors, pasted two distinct files, undid both copies and confirmed a right-to-left sync"
+done

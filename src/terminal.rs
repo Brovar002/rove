@@ -1,5 +1,6 @@
 //! Interactive PTY-backed terminal view. Sessions are created only by an explicit open action.
 mod backend;
+mod paste;
 mod ssh;
 pub(crate) use ssh::{SshHost, TerminalTarget};
 
@@ -78,6 +79,8 @@ pub struct TerminalView {
     pub title: String,
     pub exit: Option<TerminalExit>,
     session: Session,
+    remote: bool,
+    paste_review: Option<paste::Review>,
     size: TerminalSize,
     bounds: Option<Bounds<Pixels>>,
     cell_width: Pixels,
@@ -149,6 +152,7 @@ impl TerminalView {
                             cx.emit(TerminalEvent::TitleChanged(view.title.clone()));
                         }
                         if let Some(exit) = changes.exited {
+                            view.paste_review = None;
                             view.exit = Some(exit);
                             cx.emit(TerminalEvent::Exited(exit));
                         }
@@ -176,6 +180,8 @@ impl TerminalView {
                 title: initial_title,
                 exit: None,
                 session,
+                remote,
+                paste_review: None,
                 size: TerminalSize::default(),
                 bounds: None,
                 cell_width: px(7.25),
@@ -198,6 +204,7 @@ impl TerminalView {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.paste_review = None;
         self.session.stop();
         self.exit.get_or_insert(TerminalExit::Unavailable);
         cx.notify();
@@ -219,7 +226,7 @@ impl TerminalView {
     }
 
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if bytes.is_empty() || self.exit.is_some() {
+        if bytes.is_empty() || self.exit.is_some() || self.paste_review.is_some() {
             return;
         }
         {
@@ -227,7 +234,11 @@ impl TerminalView {
             term.selection = None;
             term.scroll_display(Scroll::Bottom);
         }
-        self.session.write(bytes);
+        if !self.session.write(bytes) {
+            cx.emit(TerminalEvent::Error(
+                crate::tr::transport_fixes::INPUT_FULL.get().into(),
+            ));
+        }
         cx.notify();
     }
 
@@ -286,21 +297,6 @@ impl TerminalView {
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = lock(&self.session.term).selection_to_string() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-    }
-
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = text.replace('\u{1b}', "").replace("\r\n", "\n");
-            let bracketed = lock(&self.session.term)
-                .mode()
-                .contains(TermMode::BRACKETED_PASTE);
-            let bytes = if bracketed {
-                format!("\u{1b}[200~{text}\u{1b}[201~").into_bytes()
-            } else {
-                text.replace('\n', "\r").into_bytes()
-            };
-            self.send(bytes, cx);
         }
     }
 
@@ -459,6 +455,9 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(review) = &self.paste_review {
+            return self.render_paste_review(review, cx);
+        }
         div()
             .id("terminal-view")
             .size_full()
@@ -482,6 +481,7 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll_wheel(cx.listener(Self::wheel))
             .child(TerminalElement { view: cx.entity() })
+            .into_any_element()
     }
 }
 
@@ -623,7 +623,13 @@ impl EntityInputHandler for TerminalView {
     ) {
         self.preedit.clear();
         self.preedit_selection = 0..0;
-        self.send(text.as_bytes().to_vec(), cx);
+        if text.contains(['\n', '\r', '\t']) {
+            // Some platform input methods insert text directly instead of
+            // dispatching the clipboard action.
+            self.review_input(text, cx);
+        } else {
+            self.send(text.as_bytes().to_vec(), cx);
+        }
     }
     fn replace_and_mark_text_in_range(
         &mut self,

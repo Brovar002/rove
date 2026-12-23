@@ -26,6 +26,7 @@ jobs:
       application: ${{ steps.application.outputs.artifact-id }}
       digest: ${{ steps.bundle.outputs.digest }}
       commit: ${{ steps.version.outputs.commit }}
+      changelog: ${{ steps.version.outputs.changelog }}
     env:
       CARGO_TERM_COLOR: always
       RUSTUP_TOOLCHAIN: stable
@@ -46,6 +47,32 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "Expected v$version, got $GITHUB_REF_NAME" >&2
             exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python3 -I - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?", tag):
+              raise SystemExit("Invalid version tag")
+          import hashlib
+          raw = Path("CHANGELOG.md").read_bytes()
+          import datetime
+          changelog = raw.decode("utf-8").replace("\r\n", "\n")
+          sections = re.split(r"^##[ \t]+", changelog, flags=re.MULTILINE)[1:]
+          matching = [part.partition("\n") for part in sections
+                      if re.match(re.escape(tag[1:]) + r"(?:\s|$)", part)]
+          if len(matching) != 1 or not matching[0][2].strip():
+              raise SystemExit("Missing, empty or duplicate version in CHANGELOG.md")
+          heading, _, notes = matching[0]
+          date = heading.removeprefix(tag[1:] + " · ")
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+              raise SystemExit("Expected a dated version in CHANGELOG.md")
+          datetime.date.fromisoformat(date)
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+              print("changelog=" + hashlib.sha256(raw).hexdigest(), file=output)
+          PY
           fi
           commit=$(git rev-parse HEAD)
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -68,6 +95,8 @@ jobs:
           . ./scripts/release-env.sh
           python3 scripts/update-notices.py --check
           cargo test --locked --release
+          cargo test --locked --release --bin rove -- --ignored --test-threads=1 \
+            private_pasteboard file_changes_rename_delete_root_replacement check_reads_proposed_result
 
       - name: Build the tested application for signing
         id: bundle
@@ -209,6 +238,8 @@ jobs:
 
       - name: Validate release files and extract notes
         id: assets
+        env:
+          VERIFIED_CHANGELOG: ${{ needs.verify.outputs.changelog }}
         working-directory: packages
         run: |
           python3 -I - <<'PY'
@@ -236,13 +267,26 @@ jobs:
           if sorted(Path("SHA256SUMS").read_text().splitlines()) != sorted(checksums):
               raise SystemExit("Release checksum mismatch")
           with zipfile.ZipFile(source) as archive:
-              changelog = archive.read(stem + "/CHANGELOG.md").decode()
-          sections = re.split(r"^## ", changelog, flags=re.MULTILINE)
-          notes = [part.partition("\n")[2].strip() for part in sections if part.startswith(tag[1:] + " · ")]
-          if len(notes) != 1 or not notes[0]:
-              raise SystemExit("Missing or duplicate version in CHANGELOG.md")
+              name = stem + "/CHANGELOG.md"
+              if archive.namelist().count(name) != 1:
+                  raise SystemExit("Expected one CHANGELOG.md in the source package")
+              raw = archive.read(name)
+          if hashlib.sha256(raw).hexdigest() != os.environ["VERIFIED_CHANGELOG"]:
+              raise SystemExit("The release changelog differs from the verified checkout")
+          import datetime
+          changelog = raw.decode("utf-8").replace("\r\n", "\n")
+          sections = re.split(r"^##[ \t]+", changelog, flags=re.MULTILINE)[1:]
+          matching = [part.partition("\n") for part in sections
+                      if re.match(re.escape(tag[1:]) + r"(?:\s|$)", part)]
+          if len(matching) != 1 or not matching[0][2].strip():
+              raise SystemExit("Missing, empty or duplicate version in CHANGELOG.md")
+          heading, _, notes = matching[0]
+          date = heading.removeprefix(tag[1:] + " · ")
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+              raise SystemExit("Expected a dated version in CHANGELOG.md")
+          datetime.date.fromisoformat(date)
           base = os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"] + "/blob/" + tag
-          body = notes[0].replace("](docs/", "](" + base + "/docs/")
+          body = notes.strip().replace("](docs/", "](" + base + "/docs/")
           (Path(os.environ["RUNNER_TEMP"]) / "notes.md").write_text(body + "\n")
           PY
 

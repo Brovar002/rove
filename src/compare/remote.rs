@@ -145,6 +145,21 @@ impl Table {
 }
 
 impl RemoteView {
+    fn new(endpoint: RemoteSide, active: usize, sync: bool) -> Self {
+        Self {
+            endpoint,
+            source: active,
+            stage: if sync { Stage::Plan } else { Stage::Compare },
+            all: false,
+            table: None,
+        }
+    }
+
+    fn show_plan(&mut self) {
+        self.stage = Stage::Plan;
+        self.all = false;
+    }
+
     fn selection(&self) -> Option<&Selection> {
         self.table
             .as_ref()
@@ -182,21 +197,12 @@ impl FolderCompare {
         roots: [PathBuf; 2],
         endpoint: RemoteSide,
         hidden: bool,
-        source: Option<usize>,
+        active: usize,
+        sync: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::empty(roots, hidden, cx);
-        view.remote = Some(Box::new(RemoteView {
-            endpoint,
-            source: source.unwrap_or(0),
-            stage: if source.is_some() {
-                Stage::Plan
-            } else {
-                Stage::Compare
-            },
-            all: false,
-            table: None,
-        }));
+        view.remote = Some(Box::new(RemoteView::new(endpoint, active, sync)));
         view.scan_remote(cx);
         view
     }
@@ -321,8 +327,7 @@ impl FolderCompare {
                 self.scan_remote(cx);
             }
             "cmd-shift-y" | "enter" if remote.stage == Stage::Compare => {
-                remote.stage = Stage::Plan;
-                remote.all = false;
+                remote.show_plan();
                 self.remote_rows();
             }
             "0" | "1" if remote.stage == Stage::Compare => {

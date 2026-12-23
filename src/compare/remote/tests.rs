@@ -137,3 +137,33 @@ fn the_review_keeps_opaque_and_multiline_names_distinct() {
         "проект/данные.csv"
     );
 }
+
+#[test]
+fn direct_sync_and_compare_then_enter_both_start_from_the_active_pane() {
+    let f = Fixture::new();
+    fs::write(f.0.join("local/from-local"), b"local").unwrap();
+    fs::write(f.0.join("remote/from-server"), b"server").unwrap();
+    let scan = snapshot(&f);
+    let client = f.session();
+    for index in 0..2 {
+        for active in 0..2 {
+            for direct in [true, false] {
+                let side = RemoteSide {
+                    index,
+                    authority: "host".to_owned(),
+                    client: client.clone(),
+                };
+                let mut view = RemoteView::new(side, active, direct);
+                view.table = Some(Table::build(scan.clone(), index));
+                if !direct {
+                    assert_eq!(view.stage, Stage::Compare);
+                    view.show_plan();
+                }
+                assert_eq!(view.stage, Stage::Plan);
+                assert_eq!(view.source, active);
+                assert_eq!(view.selection().unwrap().plan.upload, active != index);
+                assert!(view.confirm().is_none());
+            }
+        }
+    }
+}

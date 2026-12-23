@@ -200,6 +200,13 @@ impl Duplicates {
                     .when(p.skipped > 0, |b| {
                         b.child(div().text_color(rgb(GOLD)).child(tr::skipped(&p.skipped)))
                     })
+                    .when(p.resource_forks > 0, |b| {
+                        b.child(
+                            div()
+                                .text_color(rgb(GOLD))
+                                .child(crate::tr::review::FORK_SKIPPED.get()),
+                        )
+                    })
                     .when(p.limited, |b| {
                         b.child(div().text_color(rgb(GOLD)).child(tr::LIMIT.get()))
                     })

@@ -373,3 +373,199 @@ fn preview_distinguishes_capture_fallback_from_an_explicit_file_date() {
     assert!(inferred.rows[0].fallback);
     assert!(!explicit.rows[0].fallback);
 }
+
+#[test]
+fn unwinding_during_publication_rolls_back_both_passes() {
+    let names = ["first.txt", "second.txt"];
+    let f = Fixture::new(&names);
+    for step in 0..names.len() {
+        let p = f.plan(&names, "new-{name}{ext}");
+        let hit = std::panic::catch_unwind(|| {
+            transact(&p, |index| {
+                if step == index {
+                    panic!("injected interruption");
+                }
+            })
+        });
+        assert!(hit.is_err());
+        assert_eq!(f.count(), 2);
+        for name in names {
+            assert_eq!(f.read(name), name);
+        }
+    }
+}
+
+const CYCLE: [&str; 3] = ["002.txt", "003.txt", "001.txt"];
+
+#[test]
+#[ignore = "child process for abrupt exit during batch rename"]
+fn batch_child() {
+    let Some(kind) = std::env::var_os("ROVE_TEST_TRANSFER_CHILD") else {
+        return;
+    };
+    if kind == "recover" {
+        use crate::operations::recovery::{discover, restore};
+        restore(&discover().unwrap().remove(0)).unwrap();
+        panic!("recovery did not exit at checkpoint");
+    }
+    let f = std::mem::ManuallyDrop::new(Fixture(std::env::current_dir().unwrap().join("files")));
+    let plan = f.plan(&CYCLE, "{n:03}{ext}");
+    if kind == "undo" {
+        super::Undo(plan).apply(&AtomicBool::new(false)).unwrap();
+    } else {
+        apply(&plan).unwrap();
+    }
+    panic!("worker did not exit at checkpoint");
+}
+
+fn interrupted_cycle(step: &str, kind: &str) -> Fixture {
+    let root = Fixture::new(&[]);
+    let files = root.0.join("files");
+    fs::create_dir(&files).unwrap();
+    for name in CYCLE {
+        fs::write(files.join(name), name).unwrap();
+    }
+    crash(&root, step, kind);
+    root
+}
+
+fn crash(root: &Fixture, step: &str, kind: &str) {
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "bulk::engine::tests::batch_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .current_dir(&root.0)
+        .env("HOME", &root.0)
+        .env("TMPDIR", &root.0)
+        .env("ROVE_STATE_DIR", root.0.join("state"))
+        .env("ROVE_TEST_TRANSFER_CHILD", kind)
+        .env("ROVE_TEST_CRASH_POINT", step)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(73), "{step} {kind}: {result:?}");
+}
+
+#[test]
+fn interrupted_cycles_and_undo_restore_every_slot_after_restart() {
+    use crate::operations::recovery::{Status, discover_in, restore};
+    for kind in ["rename", "undo"] {
+        for step in [
+            "staged-0",
+            "staged-1",
+            "staged-2",
+            "published-0",
+            "published-1",
+            "published-2",
+        ] {
+            let root = interrupted_cycle(step, kind);
+            let store = root.0.join("state/recovery");
+            let mut items = discover_in(&store).unwrap();
+            let files = root.0.join("files");
+            if step == "published-2" {
+                assert!(items.is_empty());
+                for (i, name) in CYCLE.iter().enumerate() {
+                    assert_eq!(
+                        fs::read_to_string(files.join(format!("{:03}.txt", i + 1))).unwrap(),
+                        *name
+                    );
+                }
+                continue;
+            }
+            assert_eq!(items.len(), 1);
+            let item = items.remove(0);
+            assert!(item.is_batch());
+            assert_eq!(item.state, Status::Recoverable);
+            restore(&item).unwrap();
+            assert!(restore(&item).is_err());
+            assert!(discover_in(&store).unwrap().is_empty());
+            for name in CYCLE {
+                assert_eq!(fs::read_to_string(files.join(name)).unwrap(), name);
+            }
+            assert_eq!(fs::read_dir(files).unwrap().count(), CYCLE.len());
+        }
+    }
+}
+
+#[test]
+fn recovery_rechecks_the_whole_cycle_before_touching_published_names() {
+    use crate::operations::recovery::{Status, discover_in, restore};
+    for intruder in ["002.txt", "001.txt"] {
+        let root = interrupted_cycle("published-0", "rename");
+        let store = root.0.join("state/recovery");
+        let item = discover_in(&store).unwrap().remove(0);
+        let path = root.0.join("files").join(intruder);
+        fs::write(&path, "user edit").unwrap();
+        assert!(restore(&item).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "user edit");
+        assert_eq!(discover_in(&store).unwrap()[0].state, Status::Changed);
+        assert!(root.0.join("files/001.txt").exists());
+        assert_eq!(fs::read_dir(&item.held).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn interrupted_recovery_can_be_restarted_at_each_rename_boundary() {
+    use crate::operations::recovery::{Status, discover_in, restore};
+    for step in [
+        "detached-1",
+        "detached-0",
+        "restoring",
+        "restored-2",
+        "restored-1",
+        "restored-0",
+    ] {
+        let root = interrupted_cycle("published-1", "rename");
+        crash(&root, step, "recover");
+        let store = root.0.join("state/recovery");
+        let mut items = discover_in(&store).unwrap();
+        if step == "restored-0" {
+            assert!(items.is_empty());
+        } else {
+            assert_eq!(items.len(), 1);
+            let item = items.remove(0);
+            assert_eq!(item.state, Status::Recoverable);
+            restore(&item).unwrap();
+        }
+        assert!(discover_in(&store).unwrap().is_empty());
+        for name in CYCLE {
+            assert_eq!(
+                fs::read_to_string(root.0.join("files").join(name)).unwrap(),
+                name
+            );
+        }
+    }
+}
+
+#[test]
+fn a_replaced_slot_or_unexpected_file_prevents_automatic_recovery() {
+    use crate::operations::recovery::{Status, discover_in, restore};
+    for replace in [false, true] {
+        let root = interrupted_cycle("published-0", "rename");
+        let store = root.0.join("state/recovery");
+        let item = discover_in(&store).unwrap().remove(0);
+        let slot = item.held.join("1");
+        let saved = root.0.join("saved");
+        let foreign = if replace {
+            fs::rename(&slot, &saved).unwrap();
+            slot.clone()
+        } else {
+            item.held.join("other")
+        };
+        fs::write(&foreign, "unrelated").unwrap();
+        assert!(restore(&item).is_err());
+        assert_eq!(discover_in(&store).unwrap()[0].state, Status::Changed);
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "unrelated");
+        assert_eq!(
+            fs::read_to_string(if replace { saved } else { slot }).unwrap(),
+            "003.txt"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("files/001.txt")).unwrap(),
+            "002.txt"
+        );
+    }
+}

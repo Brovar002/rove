@@ -77,8 +77,25 @@ struct Message {
     exit_code: Option<i32>,
     running: bool,
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ReviewOrigin {
+    #[default]
+    Fresh,
+    Unverified,
+}
+
+fn restored_review() -> ReviewOrigin {
+    ReviewOrigin::Unverified
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Record {
+    // History deliberately omits transient path/hunk choices. Never infer
+    // consent from their absence, even for a legacy or compacted task.
+    #[serde(skip, default = "restored_review")]
+    review_origin: ReviewOrigin,
+    #[serde(default)]
+    needs_copy_review: bool,
     version: u32,
     id: String,
     title: String,
@@ -531,6 +548,16 @@ impl Rove {
                 decision,
             } => {
                 if let Some(t) = self.ai.task(id).filter(|t| &t.key == task_id)
+                    && t.is_copy_request(request_id)
+                {
+                    if *decision == ApprovalDecision::Once {
+                        t.allow_copy();
+                        self.pump_ai(cx);
+                    } else {
+                        self.cancel_ai(id, cx);
+                    }
+                    self.ai_panel.read(cx).focus_handle.focus(window);
+                } else if let Some(t) = self.ai.task(id).filter(|t| &t.key == task_id)
                     && let (Some(client), Some(request)) =
                         (&t.client, t.approvals.get(request_id).cloned())
                 {
@@ -555,7 +582,7 @@ impl Rove {
             } => {
                 if let Some(t) = self.ai.task(id).filter(|t| &t.key == task_id)
                     && let (Some(client), Some(request)) =
-                        (&t.client, t.questions.get(request_id).cloned())
+                        (&t.client, t.pending_question_id(request_id))
                 {
                     let answers: BTreeMap<_, _> = answers
                         .iter()
@@ -563,8 +590,7 @@ impl Rove {
                         .collect();
                     match client.answer(request, answers) {
                         Ok(()) => {
-                            t.questions.remove(request_id);
-                            t.state.question = None;
+                            t.resolve_question(request_id);
                             self.ai_panel.read(cx).focus_handle.focus(window);
                         }
                         Err(e) => t.state.error = Some(e),
@@ -611,11 +637,11 @@ fn change_rows(
     previous: Option<&Review>,
     rows: &[AiChange],
 ) -> Vec<AiChange> {
-    let selection: HashMap<PathBuf, bool> = rows
+    let selection: HashMap<_, _> = rows
         .iter()
         .filter_map(|row| {
             let change = previous?.changes.get(row.key.parse::<usize>().ok()?)?;
-            Some((change.path.clone(), row.selected))
+            Some((&change.path, (change, row)))
         })
         .collect();
     review
@@ -636,7 +662,15 @@ fn change_rows(
                     },
                     added: 0,
                     removed: 0,
-                    selected: selection.get(&change.path).copied().unwrap_or(true),
+                    selected: selection.get(&change.path).map_or(
+                        previous.is_none(),
+                        |(old, row)| {
+                            row.selected
+                                && !row.partial
+                                && old.before == change.before
+                                && old.after == change.after
+                        },
+                    ),
                 })
                 .collect()
         })
@@ -710,10 +744,10 @@ fn read_record(directory: &Path) -> io::Result<Record> {
     for message in &mut record.messages {
         message.running = false;
         if message.kind == "info"
-            && message.title == record.provider.label()
-            && message.body.contains('\u{1b}')
+            && message.title == Provider::Codex.label()
+            && message.id.starts_with("diagnostic-")
         {
-            message.body = codex_client::plain_diagnostic(&message.body);
+            message.body = codex_client::safe_diagnostic(&message.body);
         }
     }
     record.bound_messages();

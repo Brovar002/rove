@@ -697,3 +697,149 @@ fn upload_reports_publication_after_removing_the_empty_stage() {
 pub(crate) fn disconnect(session: &Sftp) {
     session.lock(&GO).unwrap().stop();
 }
+
+#[test]
+fn download_rejects_in_place_stage_edits_and_unlisted_children() {
+    for nested in [false, true] {
+        let f = Fixture::new();
+        let source = f.0.join("remote/file");
+        if nested {
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("member"), b"original").unwrap();
+        } else {
+            fs::write(&source, b"original").unwrap();
+        }
+        let dest = f.0.join("dest");
+        let mut changed = None;
+        let result = f.session().download(&[source], &dest, &GO, |_| {
+            let stage = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
+            let path = stage.join(if nested { "item/extra" } else { "item" });
+            fs::write(&path, b"modified").unwrap();
+            changed = Some(path);
+        });
+        assert!(result.is_err());
+        assert!(!dest.join("file").exists());
+        assert_eq!(fs::read(changed.unwrap()).unwrap(), b"modified");
+    }
+}
+
+#[test]
+fn download_rejects_mixed_revisions_with_identical_sftp_metadata() {
+    let f = Fixture::new();
+    let path = f.0.join("remote/file");
+    let dest = f.0.join("dest");
+    let old = vec![1u8; CHUNK * 2];
+    let new = vec![2u8; CHUNK * 2];
+    fs::write(&path, &old).unwrap();
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut changed = false;
+    let session = f.session();
+    let result = session.download(std::slice::from_ref(&path), &dest, &GO, |n| {
+        if !changed {
+            assert!(n > 0 && n < old.len() as u64);
+            changed = true;
+            fs::write(&path, &new).unwrap();
+            fs::File::open(&path).unwrap().set_modified(mtime).unwrap();
+        }
+    });
+    assert!(changed);
+    assert!(result.is_err());
+    assert!(!dest.join("file").exists());
+    f.assert_clean();
+    session.download(&[path], &dest, &GO, |_| {}).unwrap();
+    assert_eq!(fs::read(dest.join("file")).unwrap(), new);
+}
+
+#[test]
+fn mkdir_rejects_redirected_parent() {
+    let f = Fixture::new();
+    let session = f.session();
+    let parent = f.0.join("remote/work");
+    fs::create_dir(&parent).unwrap();
+    let (listed, _) = session.list(&parent, &GO).unwrap();
+    fs::rename(&parent, f.0.join("remote/previous")).unwrap();
+    symlink(f.0.join("dest"), &parent).unwrap();
+    assert!(session.mkdir(&listed.join("reviewed"), &GO).is_err());
+    assert!(!f.0.join("dest/reviewed").exists());
+}
+
+#[test]
+fn cancelled_mkdir_and_rename_with_lost_reply_are_unconfirmed() {
+    for rename in [false, true] {
+        let f = Fixture::new();
+        let session = f.session();
+        let parent = f.0.join("remote");
+        let target = parent.join("new");
+        fs::write(parent.join("old"), b"keep").unwrap();
+        let (_, entries) = session.list(&parent, &GO).unwrap();
+        let source = RenameSource::prepare(&parent, &entries[0]).unwrap();
+        let stop = AtomicBool::new(false);
+        session.lock(&GO).unwrap().lose_mutation_reply = true;
+        let error = if rename {
+            session.rename(&source, &target, &stop)
+        } else {
+            session.mkdir(&target, &stop)
+        }
+        .unwrap_err();
+        assert!(stop.load(Ordering::Acquire));
+        assert!(error.get_ref().unwrap().is::<Unconfirmed>());
+        assert!(target.exists());
+        assert!(!session.is_connected());
+    }
+}
+
+#[test]
+fn queued_download_reports_both_verification_reads_and_can_cancel_before_publication() {
+    use crate::transfers::{RemoteCopy, Source};
+    for stop_after in [None, Some(1), Some(CHUNK * 2 + 1)] {
+        let f = Fixture::new();
+        let remote = f.0.join("remote");
+        let local = f.0.join("dest");
+        let path = remote.join("file");
+        let data = vec![3; CHUNK * 2];
+        fs::write(&path, &data).unwrap();
+        let session = f.session();
+        let entry = session.list(&remote, &GO).unwrap().1.remove(0);
+        let copy = RemoteCopy {
+            authority: "fixture.invalid".into(),
+            upload: false,
+            local_id: crate::operations::volume::identity(&local).unwrap(),
+            local: local.clone(),
+            remote,
+            sources: vec![path],
+            stamps: vec![Source {
+                id: None,
+                size: entry.size,
+                modified: entry.modified,
+                mode: entry.mode.map(|m| u32::from(m.get())),
+                directory: false,
+            }],
+        };
+        let cancel = AtomicBool::new(false);
+        let mut verified = 0;
+        let result = session.transfer_with_verification(
+            &copy,
+            &cancel,
+            &GO,
+            |_, _, _, _| {},
+            |n, total| {
+                assert!(n >= verified && n <= total);
+                assert_eq!(total, data.len() as u64 * 2);
+                verified = n;
+                if stop_after.is_some_and(|stop| n >= stop as u64) {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        );
+        if stop_after.is_some() {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(!local.join("file").exists());
+        } else {
+            result.unwrap();
+            assert_eq!(verified, data.len() as u64 * 2);
+            assert_eq!(fs::read(local.join("file")).unwrap(), data);
+        }
+        f.assert_clean();
+        assert!(session.is_connected());
+    }
+}

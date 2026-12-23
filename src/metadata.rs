@@ -9,8 +9,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::SystemTime;
 
-// In particular the EXIF reader would otherwise consume an entire TIFF.
-// Bound bytes read rather than offsets: HEIF metadata may be at the end.
+// Shared by the organizer's photo mask and the metadata reader.
+pub(crate) const PHOTO_SUFFIXES: &[&str] = &[
+    "jpg", "jpeg", "heic", "heif", "png", "tif", "tiff", "webp", "avif", "gif", "dng", "raw",
+    "jfif", "jpe", "cr2", "nef", "arw", "bmp",
+];
+
+// Bound bytes read because the TIFF parser can read to EOF. HEIF
+// metadata may be stored far from the start of the file.
 const HEADER_BUDGET: u64 = 4 * 1024 * 1024;
 
 struct Header<'a> {
@@ -53,6 +59,7 @@ pub(crate) struct Facts {
     shot: Option<NaiveDateTime>,
     model: Option<String>,
     dimensions: Option<(u32, u32)>,
+    unknown_format: bool,
 }
 
 pub(crate) fn uses_capture_date(key: &str) -> bool {
@@ -146,35 +153,14 @@ impl Facts {
             shot: None,
             model: None,
             dimensions: None,
+            unknown_format: false,
         };
         let suffix = path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if !meta.is_file()
-            || !matches!(
-                suffix.as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "jpe"
-                    | "jfif"
-                    | "heic"
-                    | "heif"
-                    | "avif"
-                    | "tiff"
-                    | "tif"
-                    | "dng"
-                    | "cr2"
-                    | "nef"
-                    | "arw"
-                    | "png"
-                    | "webp"
-                    | "gif"
-                    | "bmp"
-                    | "ico"
-            )
-        {
+        if !meta.is_file() || !(PHOTO_SUFFIXES.contains(&suffix.as_str()) || suffix == "ico") {
             return Ok(facts);
         }
         let file = OpenOptions::new()
@@ -186,18 +172,28 @@ impl Facts {
         if !actual.is_file() || (actual.dev(), actual.ino()) != (meta.dev(), meta.ino()) {
             return Err(io::Error::other(crate::tr::bulk::ITEM_CHANGED.get()));
         }
-        if let Ok(data) = exif::Reader::new().read_from_container(&mut Header::open(&file)?) {
-            facts.shot = shot_time(&data);
-            facts.model = ascii(&data, Tag::Model).and_then(camera);
-            facts.dimensions = dimensions(&data);
+        // A .raw suffix can describe TIFF or a proprietary format. Both
+        // readers sniff the bounded header instead of assuming the codec.
+        match exif::Reader::new().read_from_container(&mut Header::open(&file)?) {
+            Ok(data) => {
+                facts.shot = shot_time(&data);
+                facts.model = ascii(&data, Tag::Model).and_then(camera);
+                facts.dimensions = dimensions(&data);
+            }
+            Err(exif::Error::NotFound(_)) => {}
+            Err(_) => facts.unknown_format = true,
         }
-        if facts.dimensions.is_none() {
-            facts.dimensions = image::ImageReader::new(Header::open(&file)?)
-                .with_guessed_format()
-                .ok()
-                .and_then(|reader| reader.into_dimensions().ok());
+        if facts.dimensions.is_none()
+            && let Ok(reader) = image::ImageReader::new(Header::open(&file)?).with_guessed_format()
+        {
+            facts.unknown_format &= reader.format().is_none();
+            facts.dimensions = reader.into_dimensions().ok();
         }
         Ok(facts)
+    }
+
+    pub(crate) fn unknown_format(&self) -> bool {
+        self.unknown_format
     }
 
     pub(crate) fn captured(&self) -> bool {
@@ -320,5 +316,28 @@ mod tests {
         stream.rewind().unwrap();
         assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
         assert_eq!(bytes.len(), 12);
+    }
+
+    #[test]
+    fn raw_files_use_the_container_signature_and_report_unknown_formats() {
+        let tmp = Fixture::new();
+        let path = tmp.0.join("cam.RAW");
+        fs::write(&path, example(b"2012:02:29 01:04:59\0")).unwrap();
+        let captured = Facts::read(&path).unwrap();
+        assert!(captured.captured());
+        assert_eq!(captured.value("date").as_deref(), Some("2012-02-29"));
+        assert!(!captured.unknown_format());
+
+        fs::write(&path, b"not a recognized image").unwrap();
+        let unknown = Facts::read(&path).unwrap();
+        assert!(unknown.unknown_format());
+        assert_eq!(unknown.value("date"), unknown.value("modified"));
+
+        image::GrayImage::new(1, 1)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let missing = Facts::read(&path).unwrap();
+        assert!(!missing.captured());
+        assert!(!missing.unknown_format());
     }
 }

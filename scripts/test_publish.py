@@ -110,12 +110,14 @@ class ReleaseTests(unittest.TestCase):
         self.packages = self.root / "packages"
         self.packages.mkdir()
 
-    def fixture(self, version):
+    def fixture(self, version, eol="\n"):
         self.tag = "v" + version
         stem = "Rove-" + version
         (self.root / "Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
         source = self.packages / f"{stem}-source.zip"
         notes = f"## {version} · 2026-01-01\n\n[Guide](docs/guide.md)\n\n## older\n\nEarlier"
+        notes = notes.replace("\n", eol)
+        (self.root / "CHANGELOG.md").write_bytes(notes.encode())
         with zipfile.ZipFile(source, "w") as archive:
             archive.writestr(stem + "/CHANGELOG.md", notes)
         self.dmg = self.packages / f"{stem}-macos-arm64.dmg"
@@ -125,7 +127,10 @@ class ReleaseTests(unittest.TestCase):
         ))
 
     def execute(self, name, ok=True, **extra):
+        outputs = self.root / "outputs"
+        values = dict(line.split("=", 1) for line in outputs.read_text().splitlines()) if outputs.exists() else {}
         env = {
+            "VERIFIED_CHANGELOG": values.get("changelog", ""),
             "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
             "HOME": str(self.root), "RUNNER_TEMP": str(self.root),
             "GITHUB_OUTPUT": str(self.root / "outputs"),
@@ -166,6 +171,34 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(set(args[-3:]), {f.name for f in self.packages.iterdir()})
             for file in self.packages.iterdir():
                 file.unlink()
+
+    def test_invalid_notes_cannot_reach_the_signing_job(self):
+        self.fixture("0.1.1-alpha")
+        heading = "## 0.1.1-alpha · 2026-01-01\n"
+        for text in ("", heading, heading[3:] + "no heading", heading + "a\n" + heading + "b",
+                     "## 0.1.1-alpha · 2026-02-31\nbad", "## 0.1.1-alpha\nundated"):
+            with self.subTest(text=text):
+                (self.root / "CHANGELOG.md").write_text(text)
+                self.execute("version", ok=False)
+        self.execute("version", GITHUB_REF_TYPE="branch", GITHUB_REF_NAME="main")
+
+    def test_crlf_release_notes_are_parsed_consistently(self):
+        self.fixture("0.1.1-alpha", eol="\r\n")
+        self.execute("version")
+        self.execute("assets")
+        self.assertIn("[Guide]", (self.root / "notes.md").read_text())
+
+    def test_different_valid_notes_cannot_pass_with_new_artifact_checksums(self):
+        self.fixture("0.1.1-alpha")
+        self.execute("version")
+        source = next(self.packages.glob("*.zip"))
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("Rove-0.1.1-alpha/CHANGELOG.md", "## 0.1.1-alpha · 2026-01-01\n\nChanged")
+        (self.packages / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (source, self.dmg)
+        ))
+        self.execute("assets", ok=False)
+        self.assertFalse((self.root / "notes.md").exists())
 
     def test_mismatch_and_changed_files(self):
         self.fixture("0.1.0-alpha")

@@ -38,6 +38,9 @@ pub(super) fn prepare_turn(
     read_only: bool,
     expected: Option<&str>,
 ) -> Result<String, String> {
+    workspace
+        .verify_working_directory()
+        .map_err(|error| error.to_string())?;
     if !read_only && seed.is_none() {
         return Ok(prompt);
     }
@@ -103,9 +106,9 @@ pub(super) fn contextual_prompt(
 }
 
 impl Branch {
-    pub fn snapshot(&self) -> io::Result<(Workspace, String)> {
+    pub fn snapshot(&self, cancel: &AtomicBool) -> io::Result<(Workspace, String)> {
         let digest = signature(&self.expected)?;
-        let workspace = self.parent.branch(&self.expected)?;
+        let workspace = self.parent.branch(&self.expected, cancel)?;
         Ok((workspace, digest))
     }
 }
@@ -301,7 +304,7 @@ mod tests {
         assert_eq!(child.record.parent_id.as_ref(), Some(&parent.record.id));
         assert!(child.record.review_only);
         let seed = child.branch.unwrap();
-        let (snapshot, signature) = seed.snapshot().unwrap();
+        let (snapshot, signature) = seed.snapshot(&AtomicBool::new(false)).unwrap();
         let text = prepare_turn(
             &snapshot,
             "Review".into(),
@@ -361,5 +364,28 @@ mod tests {
         assert_eq!(loaded.provider, Provider::Claude);
         assert_eq!(loaded.summary().parent_id.as_deref(), Some("source"));
         assert!(loaded.summary().review_only);
+    }
+
+    #[test]
+    fn audit_agent_workspace_identity() {
+        let (_f, task) = parent();
+        let work = task.workspace.unwrap();
+        let loaded = Workspace::load(&work.task_dir).unwrap();
+        assert_eq!(
+            prepare_turn(&loaded, "dummy".to_owned(), None, false, None).unwrap(),
+            "dummy"
+        );
+        fs::rename(
+            &work.working_root,
+            work.working_root.with_file_name("previous-audit"),
+        )
+        .unwrap();
+        fs::create_dir(&work.working_root).unwrap();
+        assert!(work.review().is_err());
+        assert!(prepare_turn(&loaded, "resume".to_owned(), None, false, None).is_err());
+        assert!(
+            prepare_turn(&work, "dummy".to_owned(), None, false, None).is_err(),
+            "plain preparation accepted replaced directory"
+        );
     }
 }

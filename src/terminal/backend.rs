@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -90,19 +90,75 @@ enum Control {
     Stop,
 }
 
+// One byte budget covers all producers, including terminal protocol replies.
+// Stop and resize never queue behind clipboard data.
+pub(super) const INPUT_LIMIT: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct Controls {
+    pending: VecDeque<u8>,
+    resize: Option<Size>,
+    exited: bool,
+    stop: bool,
+}
+
+impl Controls {
+    fn submit(&mut self, command: Control) -> bool {
+        match command {
+            Control::Input(bytes) => {
+                if self.stop || self.exited || bytes.len() > INPUT_LIMIT - self.pending.len() {
+                    return false;
+                }
+                self.pending.extend(bytes);
+            }
+            Control::Resize(size) => self.resize = Some(size),
+            Control::Exited => {
+                self.exited = true;
+                self.pending.clear();
+            }
+            Control::Stop => {
+                self.stop = true;
+                self.pending.clear();
+            }
+        }
+        true
+    }
+
+    fn write_to(&mut self, writer: &mut dyn Write) -> io::Result<()> {
+        let (bytes, _) = self.pending.as_slices();
+        if bytes.is_empty() || self.stop || self.exited {
+            return Ok(());
+        }
+        // The PTY is nonblocking. Bound each turn so a large paste cannot
+        // monopolize the queue mutex or the worker.
+        let count = writer.write(&bytes[..bytes.len().min(16 * 1024)])?;
+        if count == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.pending.drain(..count);
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct Controller {
-    sender: mpsc::Sender<Control>,
+    controls: Arc<Mutex<Controls>>,
     wake: Arc<UnixStream>,
 }
 
 impl Controller {
-    fn send(&self, message: Control) {
-        if self.sender.send(message).is_ok() {
-            let mut socket = &*self.wake;
-            // A full wake socket already guarantees that poll will return.
-            let _ = socket.write(&[1]);
+    fn send(&self, message: Control) -> bool {
+        if !lock(&self.controls).submit(message) {
+            return false;
         }
+        let mut socket = &*self.wake;
+        // A full wake socket already guarantees that poll will return.
+        while let Err(e) = socket.write(&[1]) {
+            if e.kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        true
     }
 }
 
@@ -116,7 +172,9 @@ pub(super) struct Proxy {
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
         match event {
-            Event::PtyWrite(text) => self.controller.send(Control::Input(text.into_bytes())),
+            Event::PtyWrite(text) => {
+                self.controller.send(Control::Input(text.into_bytes()));
+            }
             Event::Title(title) => {
                 lock(&self.notifications.state).title = Some(
                     title
@@ -158,6 +216,7 @@ pub(super) struct Session {
     pub updates: Arc<Mutex<Updates>>,
     controller: Controller,
     worker: Option<JoinHandle<()>>,
+    waiter: Option<JoinHandle<()>>,
     pub alive: Arc<AtomicBool>,
 }
 
@@ -187,9 +246,9 @@ impl Session {
         wake_write
             .set_nonblocking(true)
             .map_err(|error| error.to_string())?;
-        let (sender, receiver) = mpsc::channel();
+        let controls = Arc::new(Mutex::new(Controls::default()));
         let controller = Controller {
-            sender,
+            controls: controls.clone(),
             wake: Arc::new(wake_write),
         };
         let (wake, updates_receiver) = async_channel::bounded(1);
@@ -234,11 +293,10 @@ impl Session {
                     reader,
                     writer,
                     wake: wake_read,
-                    controls: receiver,
+                    controls,
                     term: worker_term,
                     notifications: worker_notifications,
                     dimensions,
-                    pending: VecDeque::new(),
                     parser: Processor::new(),
                     process_id,
                     alive: worker_alive,
@@ -273,28 +331,30 @@ impl Session {
                 notifications.redraw();
                 waiter_controller.send(Control::Exited);
             });
-        if let Err(error) = waiter {
-            controller.send(Control::Stop);
-            let _ = worker.join();
-            let _ = lock(&child).wait();
-            return Err(error.to_string());
-        }
+        let waiter = match waiter {
+            Ok(waiter) => waiter,
+            Err(error) => {
+                controller.send(Control::Stop);
+                let _ = worker.join();
+                let _ = lock(&child).wait();
+                return Err(error.to_string());
+            }
+        };
         Ok((
             Self {
                 term,
                 updates,
                 controller,
                 worker: Some(worker),
+                waiter: Some(waiter),
                 alive,
             },
             updates_receiver,
         ))
     }
 
-    pub fn write(&self, bytes: Vec<u8>) {
-        if self.alive.load(Ordering::Acquire) {
-            self.controller.send(Control::Input(bytes));
-        }
+    pub fn write(&self, bytes: Vec<u8>) -> bool {
+        self.alive.load(Ordering::Acquire) && self.controller.send(Control::Input(bytes))
     }
 
     pub fn resize(&self, size: Size) {
@@ -305,6 +365,9 @@ impl Session {
         self.controller.send(Control::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        if let Some(waiter) = self.waiter.take() {
+            let _ = waiter.join();
         }
     }
 }
@@ -320,11 +383,10 @@ struct IoWorker {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     wake: UnixStream,
-    controls: mpsc::Receiver<Control>,
+    controls: Arc<Mutex<Controls>>,
     term: Arc<Mutex<Term<Proxy>>>,
     notifications: Notifications,
     dimensions: Arc<Mutex<Size>>,
-    pending: VecDeque<u8>,
     parser: Processor,
     process_id: Option<u32>,
     alive: Arc<AtomicBool>,
@@ -338,25 +400,15 @@ impl IoWorker {
             .as_raw_fd()
             .expect("PTY fd checked before spawn");
         loop {
-            let mut exited = false;
-            let mut stop = false;
-            while let Ok(command) = self.controls.try_recv() {
-                match command {
-                    Control::Input(bytes) => self.pending.extend(bytes),
-                    Control::Resize(size) => {
-                        if size != *lock(&self.dimensions) {
-                            *lock(&self.dimensions) = size;
-                            lock(&self.term).resize(size);
-                            if let Err(error) = self.master.resize(size.pty()) {
-                                self.notifications.error(error);
-                            }
-                            self.notifications.redraw();
-                        }
-                    }
-                    Control::Exited => exited = true,
-                    Control::Stop => stop = true,
-                }
-            }
+            let (stop, exited, resize, writable) = {
+                let mut queue = lock(&self.controls);
+                (
+                    queue.stop,
+                    queue.exited,
+                    queue.resize.take(),
+                    !queue.pending.is_empty(),
+                )
+            };
             if stop {
                 self.terminate();
                 break;
@@ -364,6 +416,14 @@ impl IoWorker {
             if exited {
                 self.read_available();
                 break;
+            }
+            if let Some(size) = resize.filter(|size| *size != *lock(&self.dimensions)) {
+                *lock(&self.dimensions) = size;
+                lock(&self.term).resize(size);
+                if let Err(error) = self.master.resize(size.pty()) {
+                    self.notifications.error(error);
+                }
+                self.notifications.redraw();
             }
             let timeout = self
                 .parser
@@ -378,12 +438,7 @@ impl IoWorker {
             let mut descriptors = [
                 libc::pollfd {
                     fd,
-                    events: libc::POLLIN
-                        | if self.pending.is_empty() {
-                            0
-                        } else {
-                            libc::POLLOUT
-                        },
+                    events: libc::POLLIN | if writable { libc::POLLOUT } else { 0 },
                     revents: 0,
                 },
                 libc::pollfd {
@@ -404,8 +459,11 @@ impl IoWorker {
                 break;
             }
             if descriptors[1].revents != 0 {
-                let mut bytes = [0; 128];
-                while self.wake.read(&mut bytes).is_ok_and(|count| count > 0) {}
+                let mut bytes = [0; 1024];
+                let _ = self.wake.read(&mut bytes);
+                if lock(&self.controls).stop {
+                    continue;
+                }
             }
             if descriptors[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
                 && !self.read_available()
@@ -413,11 +471,9 @@ impl IoWorker {
                 break;
             }
             if descriptors[0].revents & libc::POLLOUT != 0 {
-                let (bytes, _) = self.pending.as_slices();
-                match self.writer.write(bytes) {
-                    Ok(count) => {
-                        self.pending.drain(..count);
-                    }
+                let result = lock(&self.controls).write_to(&mut *self.writer);
+                match result {
+                    Ok(()) => {}
                     Err(error)
                         if matches!(
                             error.kind(),
@@ -609,6 +665,46 @@ mod tests {
         let screen = text(&session);
         assert!(screen.contains("row 49999") && screen.contains("END_OF_OUTPUT"));
         assert!(!screen.contains("row 00000"));
+    }
+
+    #[test]
+    fn input_budget_is_atomic_and_control_messages_are_independent() {
+        let mut queue = Controls::default();
+        assert!(queue.submit(Control::Input(vec![b'x'; INPUT_LIMIT - 1])));
+        assert!(!queue.submit(Control::Input(b"ab".to_vec())));
+        assert!(queue.submit(Control::Input(vec![b'y'])));
+        assert_eq!(queue.pending.len(), INPUT_LIMIT);
+        assert!(queue.submit(Control::Resize(Size::default())));
+        let latest = Size {
+            rows: 31,
+            columns: 95,
+        };
+        assert!(queue.submit(Control::Resize(latest)));
+        assert!(queue.resize == Some(latest));
+        let mut out = Vec::new();
+        queue.write_to(&mut out).unwrap();
+        assert_eq!(out.len(), 16 * 1024);
+        assert!(queue.submit(Control::Input(vec![b'z'; out.len()])));
+        assert!(queue.submit(Control::Stop));
+        assert!(queue.pending.is_empty());
+        assert!(!queue.submit(Control::Input(vec![b'z'])));
+    }
+
+    #[test]
+    fn stalled_input_cannot_prevent_resize_or_stop_and_reap() {
+        let mut session = fixture("stty raw -echo; printf READY; exec sleep 30");
+        wait_until(|| text(&session).contains("READY"));
+        assert!(session.write(vec![b'x'; INPUT_LIMIT]));
+        assert!(!session.write(vec![b'y'; INPUT_LIMIT]));
+        session.resize(Size {
+            rows: 31,
+            columns: 95,
+        });
+        wait_until(|| lock(&session.term).screen_lines() == 31);
+        session.stop();
+        assert!(!session.alive.load(Ordering::Acquire));
+        assert!(session.worker.is_none() && session.waiter.is_none());
+        assert!(lock(&session.updates).exited.is_some());
     }
 
     #[test]

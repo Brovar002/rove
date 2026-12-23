@@ -743,3 +743,113 @@ fn hunk_combination_cannot_exceed_the_file_or_workspace_limit() {
         assert_eq!(fs::read_to_string(f.source.join("item")).unwrap(), changed);
     }
 }
+
+#[test]
+fn audit_private_file_exclusions() {
+    let f = Fixture::new();
+    let private = [
+        "AuthKey_DUMMY.p8",
+        ".git-credentials",
+        ".env",
+        "config.pem",
+        "nested/signing.P8",
+        "nested/.GIT-CREDENTIALS",
+        "nested/request.certSigningRequest",
+        "nested/certificate.cer",
+    ];
+    f.write("source.txt", "safe");
+    for path in private {
+        f.write(path, "dummy marker only");
+        assert!(Workspace::prepare_with_options(&f.source, &[path.into()], f.options()).is_err());
+    }
+    let mut selected: Vec<_> = private.iter().map(|name| f.source.join(name)).collect();
+    selected.push(f.source.join("source.txt"));
+    for w in [
+        f.prepare(),
+        Workspace::prepare_with_options(&f.source, &selected, f.options()).unwrap(),
+    ] {
+        for root in [&w.working_root, &w.baseline_root] {
+            assert_eq!(fs::read(root.join("source.txt")).unwrap(), b"safe");
+            for path in private {
+                assert!(!root.join(path).exists());
+            }
+        }
+        assert_eq!(w.exclusions.total, private.len());
+    }
+}
+
+#[test]
+fn audit_private_root() {
+    let f = Fixture::new();
+    for vcs in [".git", ".hg", ".svn", ".GIT"] {
+        let root = f.source.join(vcs);
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("config"), "dummy").unwrap();
+        let alias = f.root.join(format!("alias-{}", fresh_id()));
+        symlink(&root, &alias).unwrap();
+        for path in [&root, &root.join("nested"), &alias] {
+            assert!(Workspace::prepare_with_options(path, &[], f.options()).is_err());
+            assert!(!f.store.exists());
+        }
+    }
+}
+
+#[test]
+fn audit_selection_growth() {
+    let cancel = AtomicBool::new(false);
+    let root = Path::new("/dummy");
+    let mut paths = (0..8_000)
+        .map(|i| PathBuf::from(format!("p-{i:05}")))
+        .collect::<Vec<_>>();
+    let expected = paths.clone();
+    paths.extend(expected.iter().map(|path| path.join("nested/file")));
+    paths.extend([expected[0].clone(), expected[0].join("nested")]);
+    paths.reverse();
+    assert_eq!(
+        normalize_selection(root, &paths, 20_000, &cancel).unwrap(),
+        expected
+    );
+    assert!(normalize_selection(root, &paths, 8_000, &cancel).is_err());
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        normalize_selection(root, &paths, 20_000, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
+fn cancelled_or_over_limit_selection_does_not_create_a_copy() {
+    let f = Fixture::new();
+    let mut options = f.options();
+    options.max_entries = 1;
+    let cancel = AtomicBool::new(false);
+    let paths = [f.source.join("missing/a"), f.source.join("missing/b")];
+    let err = Workspace::prepare(&f.source, &paths, options.clone(), &cancel).unwrap_err();
+    assert_eq!(err.to_string(), crate::tr::workspace::TASK_ITEM_LIMIT.get());
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        Workspace::prepare(&f.source, &[], options, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert!(!f.store.exists());
+}
+
+#[test]
+fn retry_allows_only_an_empty_real_client_scratch_directory() {
+    let fixture = Fixture::new();
+    fixture.write("item", "fixture only");
+    let ws = fixture.prepare();
+    let scratch = ws.working_root.join(".rove-tmp");
+    let cancel = AtomicBool::new(false);
+    symlink(&fixture.source, &scratch).unwrap();
+    assert!(ws.verify_initial_copy(&cancel).is_err());
+    fs::remove_file(&scratch).unwrap();
+    fs::create_dir(&scratch).unwrap();
+    ws.verify_initial_copy(&cancel).unwrap();
+    fs::write(scratch.join("unexpected"), "fixture only").unwrap();
+    assert!(ws.verify_initial_copy(&cancel).is_err());
+}

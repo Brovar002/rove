@@ -1,4 +1,29 @@
 use super::*;
+fn approval_detail(request: &codex_client::ApprovalRequest) -> String {
+    use tr::agent_fixes as labels;
+    // Keep untrusted line breaks and control characters inside quoted fields.
+    // The full scope comes before the explanation, even for long reasons.
+    let mut lines = Vec::new();
+    if let Some(cwd) = &request.cwd {
+        lines.push(format!("{} · {cwd:?}", labels::APPROVAL_CWD.get()));
+    }
+    if !request.paths.is_empty() {
+        lines.push(format!(
+            "{} · {}",
+            labels::APPROVAL_PATHS.get(),
+            request.paths.len()
+        ));
+        lines.extend(request.paths.iter().map(|path| format!("  {path:?}")));
+    }
+    if let Some(command) = &request.command {
+        lines.push(format!("{} · {command:?}", tr::agents::COMMAND.get()));
+    }
+    if let Some(reason) = &request.reason {
+        lines.push(format!("{} · {reason:?}", labels::APPROVAL_REASON.get()));
+    }
+    lines.join("\n")
+}
+
 enum Effect {
     None,
     Persist,
@@ -123,25 +148,18 @@ impl Task {
             ClientEvent::Usage(usage) => self.record.usage = usage,
             ClientEvent::ApprovalRequired(request) => {
                 let id = format!("{}:{}", self.run_id, request.id);
+                let detail = approval_detail(&request);
                 self.approvals.insert(id.clone(), request.id);
                 self.state.approvals.push(AiApproval {
                     id,
                     title: crate::tr::tasks::CODEX_APPROVAL_REQUEST.get().into(),
-                    detail: request.command.or(request.reason).unwrap_or_else(|| {
-                        request
-                            .paths
-                            .iter()
-                            .map(|path| path.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    }),
+                    detail,
                     allow_session: false,
                 });
             }
             ClientEvent::UserInputRequired(request) => {
                 let id = format!("{}:{}", self.run_id, request.id);
-                self.questions.insert(id.clone(), request.id);
-                self.state.question = Some(AiQuestionRequest {
+                let prompt = AiQuestionRequest {
                     id,
                     questions: request
                         .questions
@@ -156,21 +174,17 @@ impl Task {
                                 .collect(),
                         })
                         .collect(),
-                });
+                };
+                if self.questions.is_empty() {
+                    self.state.question = Some(prompt.clone());
+                }
+                self.questions.push_back((request.id, prompt));
             }
             ClientEvent::RequestResolved { id } => {
                 let id = format!("{}:{}", self.run_id, id);
                 self.approvals.remove(&id);
-                self.questions.remove(&id);
+                self.resolve_question(&id);
                 self.state.approvals.retain(|approval| approval.id != id);
-                if self
-                    .state
-                    .question
-                    .as_ref()
-                    .is_some_and(|question| question.id == id)
-                {
-                    self.state.question = None;
-                }
             }
             ClientEvent::PolicyDeclined { reason, .. } => self.record.message(
                 format!("policy-{}", self.record.messages.len()),
@@ -183,7 +197,11 @@ impl Task {
                 format!("diagnostic-{}", self.record.messages.len()),
                 "info",
                 self.record.provider.label().into(),
-                text,
+                if self.record.provider == Provider::Codex {
+                    codex_client::safe_diagnostic(&text)
+                } else {
+                    text
+                },
                 false,
             ),
             ClientEvent::LogTruncated => self.record.message(
@@ -275,11 +293,8 @@ impl Rove {
             prompt.to_owned(),
             false,
         );
-        t.clear_preview();
-        t.partial.clear();
-        t.state.changes.clear();
-        t.review = None;
-        t.record.changes = 0;
+        t.discard_review();
+        t.request_copy_review();
         self.ai.queue.push_back(id);
         self.ai.recount();
         self.ai.persist(id);
@@ -293,16 +308,18 @@ impl Rove {
         if let Some(ticket) = self.ai.next_snapshot() {
             let task = self.ai.find(ticket.id).unwrap();
             let source = task.source.clone();
+            let cancel = task.cancellation.clone();
             let selected = task.selected.clone();
             let branch = task.branch.clone();
             let pending = Pending::new(&self.ai.pending);
             let prep = cx.background_executor().spawn(async move {
                 if let Some(branch) = branch {
                     branch
-                        .snapshot()
+                        .snapshot(&cancel)
                         .map(|(workspace, digest)| (workspace, Some(digest)))
                 } else {
-                    Workspace::prepare(&source, &selected).map(|w| (w, None))
+                    Workspace::prepare(&source, &selected, Default::default(), &cancel)
+                        .map(|w| (w, None))
                 }
             });
             cx.spawn(async move |view, cx| {
@@ -315,6 +332,8 @@ impl Rove {
                     t.preparing = false;
                     match result {
                         Ok((workspace, digest)) => {
+                            // Branches inherit the explicitly requested review or handoff.
+                            t.record.needs_copy_review = digest.is_none();
                             t.record.reviewed_digest = if t.in_flow() && digest.is_none() {
                                 Some(collaboration::empty_signature())
                             } else {
@@ -336,6 +355,7 @@ impl Rove {
                                 );
                             }
                             t.workspace = Some(workspace);
+                            t.request_copy_review();
                         }
                         Err(e) => {
                             t.state.auto_review = None;
@@ -391,6 +411,7 @@ impl Rove {
         self.ai.persist(id);
         let t = self.ai.find(id).unwrap();
         let workspace = t.workspace.clone().unwrap();
+        let verify_copy = t.record.needs_copy_review;
         let provider = t.record.provider;
         let read_only = t.record.review_only;
         let digest = t.record.reviewed_digest.clone();
@@ -400,6 +421,11 @@ impl Rove {
         let cancel = t.cancellation.clone();
         let pending = Pending::new(&self.ai.pending);
         let start = cx.background_executor().spawn(async move {
+            if verify_copy {
+                workspace
+                    .verify_initial_copy(&cancel)
+                    .map_err(|error| error.to_string())?;
+            }
             let input = if let Some((role, stage_prompt)) = step {
                 collaboration::contextual_prompt(
                     &workspace,
@@ -417,7 +443,7 @@ impl Rove {
                     digest.as_deref(),
                 )?
             };
-            provider.start(workspace.working_root, input, thread_id, cancel, read_only)
+            provider.start(&workspace, input, thread_id, cancel, read_only)
         });
         cx.spawn(async move |entity, cx| {
             let _pending = pending;
@@ -450,6 +476,7 @@ impl Rove {
                         return false;
                     };
                     t.branch = None;
+                    t.record.needs_copy_review = false;
                     t.client = Some(client.clone());
                     t.record.phase = Phase::Running;
                     this.ai.persist(id);
@@ -543,7 +570,10 @@ impl Rove {
         }
         match task.record.phase {
             Phase::Queued => {
+                task.cancellation.store(true, Ordering::Release);
                 task.record.phase = Phase::Cancelled;
+                task.copy_allowed = false;
+                task.state.approvals.clear();
                 task.state.auto_review = None;
                 self.ai.queue.retain(|i| *i != id);
                 self.ai.persist(id);
@@ -640,11 +670,7 @@ impl Rove {
                     Err(error) => {
                         task.state.error = Some(error.to_string());
                         task.record.phase = Phase::Failed;
-                        task.state.changes.clear();
-                        task.partial.clear();
-                        task.clear_preview();
-                        task.review = None;
-                        task.record.changes = 0;
+                        task.discard_review();
                         this.ai.recount();
                     }
                 }
@@ -669,6 +695,32 @@ impl Rove {
 mod tests {
     use super::*;
     use crate::codex_client::{ApprovalKind, ApprovalRequest, UserInputRequest};
+
+    #[test]
+    fn codex_diagnostics_keep_only_local_classes_in_task_history() {
+        let mut task = Task::default();
+        for marker in [
+            "Authorization = synthetic-private-marker",
+            r#"{"nested":{"apiKey":"synthetic-private-marker"}}"#,
+            "network: synthetic-private-marker\nmore",
+            "HTTP 401 | synthetic-private-marker",
+            "synthetic-private-marker",
+        ] {
+            task.receive(ClientEvent::Diagnostic(marker.into()));
+        }
+        let messages = &task.record.messages;
+        assert_eq!(messages.len(), 5);
+        assert_eq!(
+            messages[2].body,
+            tr::agent_fixes::DIAGNOSTIC_CONNECTION.get()
+        );
+        assert_eq!(messages[3].body, tr::agent_fixes::DIAGNOSTIC_AUTH.get());
+        assert!(
+            !serde_json::to_string(&task.record)
+                .unwrap()
+                .contains("synthetic-private-marker")
+        );
+    }
 
     #[test]
     fn concurrent_servers_may_reuse_the_same_request_ids() {
@@ -696,12 +748,76 @@ mod tests {
             }));
         }
         let a_question = &a.state.question.as_ref().unwrap().id;
-        assert!(!b.questions.contains_key(a_question));
+        assert!(b.pending_question_id(a_question).is_none());
         assert!(!b.approvals.contains_key(&a.state.approvals[0].id));
         a.receive(ClientEvent::RequestResolved { id: 1.into() });
         a.receive(ClientEvent::RequestResolved { id: 2.into() });
         assert!(a.questions.is_empty() && a.approvals.is_empty());
         assert_eq!(b.questions.len(), 1);
         assert_eq!(b.approvals.len(), 1);
+    }
+
+    #[test]
+    fn audit_pending_questions() {
+        let mut task = Task::default();
+        for id in [1, 2, 3] {
+            let q = crate::codex_client::Question {
+                id: format!("q{id}"),
+                header: "Question".into(),
+                question: format!("test {id}?"),
+                options: vec![],
+                is_secret: false,
+            };
+            task.receive(ClientEvent::UserInputRequired(UserInputRequest {
+                id: id.into(),
+                questions: vec![q],
+            }));
+        }
+        let first = task.state.question.clone().unwrap();
+        assert_eq!(first.questions[0].id, "q1");
+        assert_eq!(task.pending_question_id(&first.id), Some(1.into()));
+        task.receive(ClientEvent::RequestResolved { id: 2.into() });
+        assert_eq!(task.state.question.as_ref(), Some(&first));
+        assert_eq!(task.questions.len(), 2);
+        task.resolve_question(&first.id);
+        let next = task.state.question.clone().unwrap();
+        assert_eq!(next.questions[0].title, "test 3?");
+        assert_eq!(task.pending_question_id(&next.id), Some(3.into()));
+        assert_eq!(task.pending_question_id(&first.id), None);
+        task.receive(ClientEvent::RequestResolved { id: 1.into() });
+        assert_eq!(task.state.question.as_ref(), Some(&next));
+        task.receive(ClientEvent::RequestResolved { id: 3.into() });
+        assert!(task.questions.is_empty() && task.state.question.is_none());
+    }
+    #[test]
+    fn audit_approval_paths() {
+        let mut task = Task::default();
+        let mut paths: Vec<PathBuf> = (0..128)
+            .map(|i| PathBuf::from(format!("src/file-{i}.rs")))
+            .collect();
+        paths.push("src/a.rs".into());
+        paths.push("src/line\nbreak.rs".into());
+        task.receive(ClientEvent::ApprovalRequired(ApprovalRequest {
+            id: 1.into(),
+            item_id: "test".into(),
+            kind: ApprovalKind::FileChange,
+            command: Some("pwd".into()),
+            cwd: Some("/work".into()),
+            reason: Some(format!("Update {}", "x".repeat(4096))),
+            paths,
+        }));
+        let detail = &task.state.approvals[0].detail;
+        for field in [
+            "/work",
+            "src/file-0.rs",
+            "src/file-127.rs",
+            "src/a.rs",
+            r"src/line\nbreak.rs",
+            "pwd",
+            "Update",
+        ] {
+            assert!(detail.contains(field));
+        }
+        assert!(detail.find("src/a.rs").unwrap() < detail.find("Update").unwrap());
     }
 }

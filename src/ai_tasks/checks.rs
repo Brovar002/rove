@@ -23,7 +23,7 @@ pub(super) fn run(
     if cancel.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let copy = workspace.branch(&review)?;
+    let copy = workspace.branch(&review, cancel)?;
     let _scratch = Scratch(copy.task_dir);
     let work = copy.working_root;
     let temp = work.join(".rove-tmp");

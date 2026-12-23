@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use apply::ApplyReport;
@@ -128,6 +128,8 @@ pub struct Workspace {
     #[serde(with = "path_bytes")]
     pub working_root: PathBuf,
     pub exclusions: ExclusionSummary,
+    #[serde(skip)]
+    pub(crate) included: IncludedPaths,
     options: WorkspaceOptions,
     source_identity: Identity,
     baseline_identity: Identity,
@@ -156,26 +158,49 @@ struct Record {
 
 type Manifest = BTreeMap<PathBuf, EntryStamp>;
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct IncludedPaths {
+    pub total: usize,
+    pub examples: Vec<PathBuf>,
+}
+
+impl IncludedPaths {
+    fn new<'a>(paths: impl ExactSizeIterator<Item = &'a PathBuf>) -> Self {
+        Self {
+            total: paths.len(),
+            examples: paths.take(16).cloned().collect(),
+        }
+    }
+}
+
 pub fn default_store_root() -> PathBuf {
     crate::platform::paths::task_directory()
 }
 
 impl Workspace {
-    pub fn prepare(source_root: &Path, selected: &[PathBuf]) -> io::Result<Self> {
-        Self::prepare_with_options(source_root, selected, WorkspaceOptions::default())
-    }
-
+    #[cfg(test)]
     pub fn prepare_with_options(
         source_root: &Path,
         selected: &[PathBuf],
         options: WorkspaceOptions,
     ) -> io::Result<Self> {
+        Self::prepare(source_root, selected, options, &AtomicBool::new(false))
+    }
+
+    pub fn prepare(
+        source_root: &Path,
+        selected: &[PathBuf],
+        options: WorkspaceOptions,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        check_cancel(cancel)?;
         validate_options(&options)?;
         // The relative scan below never sees a sensitive parent of the
         // workspace. Check both the chosen name and the resolved directory.
         validate_source_root(source_root)?;
         let source_root = fs::canonicalize(source_root)?;
         validate_source_root(&source_root)?;
+        let selected = normalize_selection(&source_root, selected, options.max_entries, cancel)?;
         let source = Dir::open_absolute(&source_root)?;
         let store = options
             .store_root
@@ -199,7 +224,6 @@ impl Workspace {
             task.mkdir(OsStr::new("working"), 0o700)?;
             let baseline = task.child(OsStr::new("baseline"))?;
             let working = task.child(OsStr::new("working"))?;
-            let selected = normalize_selection(&source_root, selected)?;
             let storage_relative = store.strip_prefix(&source_root).ok();
             let mut exclusions = ExclusionSummary::default();
             let manifest = scan(
@@ -208,18 +232,21 @@ impl Workspace {
                 &options,
                 &mut exclusions,
                 storage_relative,
+                cancel,
             )?;
             if !selected.is_empty() && manifest.is_empty() {
                 return Err(invalid(crate::tr::workspace::SELECTION_EXCLUDED.get()));
             }
-            copy_manifest(&source, &baseline, &manifest, &options)?;
-            copy_manifest(&baseline, &working, &manifest, &options)?;
+            copy_manifest(&source, &baseline, &manifest, &options, cancel)?;
+            copy_manifest(&baseline, &working, &manifest, &options, cancel)?;
+            check_cancel(cancel)?;
             let workspace = Self {
                 id,
                 task_dir: task_dir.clone(),
                 source_root,
                 baseline_root: task_dir.join("baseline"),
                 working_root: task_dir.join("working"),
+                included: IncludedPaths::new(manifest.keys()),
                 exclusions,
                 options,
                 source_identity: source.identity()?,
@@ -235,6 +262,7 @@ impl Workspace {
                     .collect(),
             };
             write_json(&task, "workspace.json", &record)?;
+            check_cancel(cancel)?;
             Ok(workspace)
         })();
         if result.is_err() {
@@ -249,14 +277,52 @@ impl Workspace {
         let task = Dir::open_absolute(&canonical)?;
         let record: Record = read_json(&task, "workspace.json")?;
         validate_record(&record, &canonical)?;
-        Ok(record.workspace)
+        let mut workspace = record.workspace;
+        workspace.included = IncludedPaths::new(record.baseline.iter().map(|entry| &entry.path));
+        Ok(workspace)
+    }
+
+    /// Check the exact copy after the user has had a chance to inspect it.
+    /// No client should have created its own files yet.
+    pub fn verify_initial_copy(&self, cancel: &AtomicBool) -> io::Result<()> {
+        let working = self.working_directory()?;
+        let expected = self
+            .current_record()?
+            .baseline
+            .into_iter()
+            .map(|entry| (entry.path, entry.stamp))
+            .collect::<Manifest>();
+        let mut exclusions = ExclusionSummary::default();
+        let actual = scan(&working, &[], &self.options, &mut exclusions, None, cancel)?;
+        // An interrupted Codex capability check may have left its empty
+        // scratch folder. Neither a link nor a populated directory qualifies.
+        let empty_scratch = exclusions.total == 1
+            && exclusions
+                .entries
+                .first()
+                .is_some_and(|entry| entry.path == Path::new(".rove-tmp"))
+            && working
+                .child(OsStr::new(".rove-tmp"))
+                .and_then(|dir| dir.names(0))
+                .is_ok();
+        if actual != expected || (exclusions.total > 0 && !empty_scratch) {
+            return Err(invalid(crate::tr::workspace::COPY_BASELINE_MISMATCH.get()));
+        }
+        Ok(())
     }
 
     pub fn review(&self) -> io::Result<Review> {
         let baseline = self.baseline_manifest()?;
         let working = self.working_directory()?;
         let mut exclusions = ExclusionSummary::default();
-        let current = scan(&working, &[], &self.options, &mut exclusions, None)?;
+        let current = scan(
+            &working,
+            &[],
+            &self.options,
+            &mut exclusions,
+            None,
+            &AtomicBool::new(false),
+        )?;
         let paths: BTreeSet<_> = baseline.keys().chain(current.keys()).cloned().collect();
         let mut changes = Vec::new();
         for path in paths {
@@ -355,6 +421,11 @@ impl Workspace {
     }
 
     fn baseline_manifest(&self) -> io::Result<Manifest> {
+        self.checked_baseline(&AtomicBool::new(false))
+    }
+
+    fn checked_baseline(&self, cancel: &AtomicBool) -> io::Result<Manifest> {
+        check_cancel(cancel)?;
         let record = self.current_record()?;
         let baseline = checked_directory(
             &record.workspace.baseline_root,
@@ -371,6 +442,7 @@ impl Workspace {
             &self.options,
             &mut ExclusionSummary::default(),
             None,
+            cancel,
         )?;
         if actual != manifest {
             return Err(invalid(crate::tr::workspace::BASELINE_MODIFIED.get()));
@@ -400,6 +472,10 @@ impl Workspace {
             &record.workspace.baseline_root,
             record.workspace.baseline_identity,
         )
+    }
+
+    pub fn verify_working_directory(&self) -> io::Result<()> {
+        self.working_directory().map(drop)
     }
 
     fn working_directory(&self) -> io::Result<Dir> {
@@ -464,9 +540,25 @@ fn validate_relative(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn normalize_selection(root: &Path, paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+fn normalize_selection(
+    root: &Path,
+    paths: &[PathBuf],
+    limit: usize,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<PathBuf>> {
+    if paths.len() > limit {
+        return Err(invalid(crate::tr::workspace::TASK_ITEM_LIMIT.get()));
+    }
     let mut selected = BTreeSet::new();
     for path in paths {
+        check_cancel(cancel)?;
         let relative = if path.is_absolute() {
             let parent = path
                 .parent()
@@ -474,6 +566,7 @@ fn normalize_selection(root: &Path, paths: &[PathBuf]) -> io::Result<Vec<PathBuf
             let name = path
                 .file_name()
                 .ok_or_else(|| invalid(crate::tr::workspace::INVALID_SELECTION_PATH.get()))?;
+            validate_source_root(parent)?;
             fs::canonicalize(parent)?
                 .join(name)
                 .strip_prefix(root)
@@ -485,15 +578,18 @@ fn normalize_selection(root: &Path, paths: &[PathBuf]) -> io::Result<Vec<PathBuf
         validate_relative(&relative)?;
         selected.insert(relative);
     }
-    Ok(selected
-        .iter()
-        .filter(|path| {
-            !selected
-                .iter()
-                .any(|parent| parent != *path && path.starts_with(parent))
-        })
-        .cloned()
-        .collect())
+    let mut roots = Vec::with_capacity(selected.len());
+    for path in &selected {
+        check_cancel(cancel)?;
+        if !path
+            .ancestors()
+            .skip(1)
+            .any(|parent| selected.contains(parent))
+        {
+            roots.push(path.clone());
+        }
+    }
+    Ok(roots)
 }
 
 fn validate_source_root(path: &Path) -> io::Result<()> {
@@ -505,11 +601,15 @@ fn validate_source_root(path: &Path) -> io::Result<()> {
         if is_credential_name(&name) {
             return Err(invalid(crate::tr::workspace::CREDENTIALS_EXCLUDED.get()));
         }
-        if is_rove_data(&name) {
+        if is_vcs_data(&name) || is_rove_data(&name) {
             return Err(invalid(crate::tr::workspace::SELECTION_EXCLUDED.get()));
         }
     }
     Ok(())
+}
+
+fn is_vcs_data(name: &str) -> bool {
+    matches!(name, ".git" | ".hg" | ".svn")
 }
 
 fn is_rove_data(name: &str) -> bool {
@@ -533,6 +633,7 @@ fn is_credential_name(name: &str) -> bool {
             | ".claude"
             | "keychains"
             | "gcloud"
+            | ".git-credentials"
             | ".npmrc"
             | ".pypirc"
             | ".netrc"
@@ -550,6 +651,9 @@ fn is_credential_name(name: &str) -> bool {
         || name.starts_with(".env.")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
+        || name.ends_with(".p8")
+        || name.ends_with(".cer")
+        || name.ends_with(".certsigningrequest")
         || name.ends_with(".pem")
         || name.ends_with(".key")
         || name.ends_with(".p12")
@@ -567,7 +671,7 @@ fn exclusion_reason(path: &Path) -> Option<&'static str> {
         if is_credential_name(&name) {
             return Some(crate::tr::workspace::PRIVATE_SETTINGS.get());
         }
-        if matches!(name.as_str(), ".git" | ".hg" | ".svn") {
+        if is_vcs_data(&name) {
             return Some(crate::tr::workspace::VERSION_CONTROL_DATA.get());
         }
         if is_rove_data(&name) {
@@ -859,7 +963,9 @@ fn scan(
     options: &WorkspaceOptions,
     exclusions: &mut ExclusionSummary,
     storage: Option<&Path>,
+    cancel: &AtomicBool,
 ) -> io::Result<Manifest> {
+    check_cancel(cancel)?;
     let mut pending = Vec::new();
     if selected.is_empty() {
         pending.extend(
@@ -868,12 +974,28 @@ fn scan(
                 .map(|name| (PathBuf::from(name), true)),
         );
     } else {
+        let mut parents = BTreeSet::new();
         for path in selected {
+            check_cancel(cancel)?;
+            // Excluded selections must not create even an empty parent in
+            // the manifest, or a wholly excluded selection could look valid.
+            if let Some(reason) = exclusion_reason(path) {
+                exclusions.add(path.clone(), reason);
+                continue;
+            }
+            if storage.is_some_and(|storage| path.starts_with(storage)) {
+                exclusions.add(path.clone(), crate::tr::workspace::ROVE_TASK_STORAGE.get());
+                continue;
+            }
             pending.push((path.clone(), true));
-            let mut parent = path.parent();
-            while let Some(path) = parent.filter(|path| !path.as_os_str().is_empty()) {
-                pending.push((path.to_path_buf(), false));
-                parent = path.parent();
+            for parent in path.ancestors().skip(1) {
+                if parent.as_os_str().is_empty() || !parents.insert(parent) {
+                    break;
+                }
+                if parents.len() > options.max_entries {
+                    return Err(invalid(crate::tr::workspace::TASK_ITEM_LIMIT.get()));
+                }
+                pending.push((parent.to_path_buf(), false));
             }
         }
     }
@@ -882,6 +1004,7 @@ fn scan(
     let mut excluded = BTreeSet::new();
     let mut bytes = 0_u64;
     while let Some((path, recursive)) = pending.pop() {
+        check_cancel(cancel)?;
         validate_relative(&path)?;
         let reason = if storage.is_some_and(|storage| path.starts_with(storage)) {
             Some(crate::tr::workspace::ROVE_TASK_STORAGE.get())
@@ -941,8 +1064,10 @@ fn copy_manifest(
     destination: &Dir,
     manifest: &Manifest,
     options: &WorkspaceOptions,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
     for (path, expected) in manifest {
+        check_cancel(cancel)?;
         if entry_stamp(source, path, options)?.as_ref() != Some(expected) {
             return Err(invalid(
                 crate::tr::workspace::SOURCE_CHANGED_DURING_COPY.get(),
@@ -960,6 +1085,7 @@ fn copy_manifest(
         )?;
     }
     for (path, stamp) in manifest.iter().rev() {
+        check_cancel(cancel)?;
         if stamp.kind == EntryKind::Directory {
             destination
                 .descend(path)?

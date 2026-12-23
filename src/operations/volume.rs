@@ -92,15 +92,13 @@ impl Destination {
     pub(super) fn verify_copy(
         &self,
         target: &Path,
-        stamp: Option<&journal::Stamp>,
+        stamp: &journal::Stamp,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
         self.check()?;
         // Directory mtimes don't reflect edits inside a descendant. Compare
         // the staged tree digest, then recheck the mount after that traversal.
-        stamp
-            .ok_or_else(|| io::Error::other(text::COPY_UNVERIFIED.get()))?
-            .check(target, cancel)?;
+        stamp.check(target, cancel)?;
         self.check()
     }
 }
@@ -238,7 +236,7 @@ mod tests {
     }
 
     fn no_trash() -> TrashHandler {
-        Arc::new(|_| panic!("the original must remain in place"))
+        Arc::new(|_, _| panic!("the original must remain in place"))
     }
 
     fn request(root: &Path) -> OperationRequest {
@@ -345,7 +343,7 @@ mod tests {
         let swap = dest.clone();
         let saved = detached.clone();
         let recycled = root.path.join("recycled");
-        let trash: TrashHandler = Arc::new(move |backup| {
+        let trash: TrashHandler = Arc::new(move |backup, _| {
             fs::rename(backup, &recycled)?;
             fs::rename(&swap, &saved)?;
             fs::create_dir(&swap)?;
@@ -369,7 +367,7 @@ mod tests {
         let dest = request.destination.clone();
         let recycled = root.path.join("old");
         fs::write(dest.join("first"), "old").unwrap();
-        let trash: TrashHandler = Arc::new(move |backup| {
+        let trash: TrashHandler = Arc::new(move |backup, _| {
             fs::rename(backup, &recycled)?;
             fs::write(backup.parent().unwrap().join("unrelated"), b"keep")?;
             Ok(Some(recycled.clone()))
@@ -411,7 +409,7 @@ mod tests {
         .remove(0);
         let folder = Destination::open(&dest, None, &shared).unwrap();
         let target = dest.join("tree");
-        copy_tree(&source, &target, &shared).unwrap();
+        copy_tree(&source, &target, &shared, &mut Manifest::new()).unwrap();
         let stamp = journal::Stamp::before_publish(&target, false, &shared.cancelled).unwrap();
         let verify = |proof| {
             assert!(
@@ -419,17 +417,19 @@ mod tests {
             );
             assert_eq!(fs::read(source_path.join("file")).unwrap(), b"original");
         };
-        verify(None);
+        fs::rename(&target, dest.join("temporarily-missing")).unwrap();
+        verify(&stamp);
+        fs::rename(dest.join("temporarily-missing"), &target).unwrap();
         // Even a freshly captured stamp for the wrong bytes is not proof.
         fs::write(target.join("file"), b"modified").unwrap();
         let same_size = journal::Stamp::before_publish(&target, false, &shared.cancelled).unwrap();
-        verify(Some(&same_size));
+        verify(&same_size);
         fs::write(target.join("file"), b"new contents").unwrap();
-        verify(Some(&stamp));
+        verify(&stamp);
         fs::rename(&dest, root.path.join("unmounted")).unwrap();
-        verify(Some(&stamp));
+        verify(&stamp);
         fs::create_dir(&dest).unwrap();
         fs::rename(root.path.join("unmounted/tree"), &target).unwrap();
-        verify(Some(&stamp));
+        verify(&stamp);
     }
 }

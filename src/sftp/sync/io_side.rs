@@ -332,6 +332,17 @@ impl Directory {
         moved: bool,
         cx: Connection<'_>,
     ) -> io::Result<()> {
+        self.verify_progress(name, expected, moved, cx, |_| {})
+    }
+
+    pub fn verify_progress(
+        &self,
+        name: &OsStr,
+        expected: Revision,
+        moved: bool,
+        cx: Connection<'_>,
+        mut advance: impl FnMut(u64),
+    ) -> io::Result<()> {
         let path = self.path.join(name);
         let meta = self.lookup(name, cx)?.ok_or_else(|| stale(&path))?;
         let unchanged = if moved {
@@ -339,7 +350,13 @@ impl Directory {
         } else {
             expected.meta == meta
         };
-        if !unchanged || expected.digest != Some(self.read(name, meta, cx, |_| Ok(()))?) {
+        if !unchanged
+            || expected.digest
+                != Some(self.read(name, meta, cx, |data| {
+                    advance(data.len() as u64);
+                    check(cx.cancel)
+                })?)
+        {
             return Err(stale(&path));
         }
         Ok(())
@@ -491,6 +508,24 @@ impl Directory {
             }
             match &output {
                 Handle::Local(file) => {
+                    if let Some(old) = content.old {
+                        let parent = content.original_parent.ok_or_else(|| stale(&path))?;
+                        let Handle::Local(original) = parent.handle(content.name, false, cx)?
+                        else {
+                            return Err(stale(&path));
+                        };
+                        if Meta::from_metadata(&original.metadata()?) != old.meta {
+                            return Err(stale(&path));
+                        }
+                        // Follow the local editor policy for xattrs and ACLs.
+                        // Never import special mode bits or a different owner.
+                        fs::copy_file(&original, file, fs::CopyMode::AttributesAndAcl)?;
+                        if Meta::from_metadata(&original.metadata()?) != old.meta
+                            || parent.lookup(content.name, cx)? != Some(old.meta)
+                        {
+                            return Err(stale(&path));
+                        }
+                    }
                     file.set_permissions(Permissions::from_mode(mode))?;
                     file.sync_all()?;
                 }
@@ -534,6 +569,7 @@ impl Directory {
 }
 
 pub(super) struct Content<'a> {
+    pub original_parent: Option<&'a Directory>,
     pub parent: &'a Directory,
     pub name: &'a OsStr,
     pub source: Revision,

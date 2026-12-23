@@ -223,4 +223,68 @@ fn same_or_nested_roots_and_partial_scans_cannot_form_a_plan() {
     assert!(Plan::new([a.clone(), a.clone()], [Some(sa), Some(sa)], &[], 0).is_err());
     assert!(Plan::new([a.clone(), a.join("nested")], [Some(sa), Some(sb)], &[], 0).is_err());
     assert!(Plan::new([a.clone(), b.clone()], [None, Some(sb)], &[], 0).is_err());
+    for direction in [0, 1] {
+        assert!(
+            Plan::new(
+                [a.join(".git/objects"), b.clone()],
+                [Some(sa), Some(sb)],
+                &[],
+                direction
+            )
+            .is_err()
+        );
+        assert!(
+            Plan::new(
+                [a.clone(), b.join(".rove-ai-test")],
+                [Some(sa), Some(sb)],
+                &[],
+                direction
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn sync_excludes_metadata_and_recovery_even_with_hidden_files() {
+    let f = Fixture::new();
+    for (i, root) in f.0.iter().enumerate() {
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), i.to_string()).unwrap();
+    }
+    for dir in [
+        ".rove-ai-recovery-1",
+        "nested/.GIT",
+        ".hg",
+        ".svn",
+        ".Trash-123",
+    ] {
+        fs::create_dir_all(f.0[0].join(dir)).unwrap();
+        fs::write(f.0[0].join(dir).join("draft"), "keep").unwrap();
+    }
+    fs::create_dir(f.0[1].join("nested")).unwrap();
+    fs::write(f.0[0].join(".visible"), "ok").unwrap();
+    let p = f.plan_with_hidden(0, true);
+    assert_eq!(
+        p.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
+        [PathBuf::from(".visible")]
+    );
+    apply(&p, &[true], &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(fs::read_to_string(f.0[1].join(".git/HEAD")).unwrap(), "1");
+    assert!(!f.0[1].join(".rove-ai-recovery-1").exists());
+    assert_eq!(fs::read_to_string(f.0[1].join(".visible")).unwrap(), "ok");
+}
+
+#[test]
+fn replacements_always_start_unmarked_in_either_direction() {
+    let f = Fixture::new();
+    for (i, root) in f.0.iter().enumerate() {
+        fs::write(root.join("changed"), i.to_string()).unwrap();
+        fs::write(root.join(format!("only-{i}")), "new").unwrap();
+    }
+    for source in [0, 1] {
+        let plan = f.plan(source);
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(plan.initial_marks(), [false, true]);
+    }
 }

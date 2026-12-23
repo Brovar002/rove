@@ -318,3 +318,86 @@ fn stress_git_change_limit_includes_conflicts_and_both_sides_of_the_index() {
         Some(tr::git::CHANGE_LIMIT.get())
     );
 }
+
+#[test]
+fn audit_git_file_to_folder() {
+    let repo = Repo::new();
+    repo.initial("original");
+    let path = repo.0.join("file name.txt");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("child"), "unreviewed").unwrap();
+    let before = repo.snap();
+    let deleted = before
+        .changes
+        .iter()
+        .find(|c| c.code == 'D' && !c.staged)
+        .unwrap();
+    let preview = diff(&before, deleted).unwrap();
+    assert!(preview.text.contains("-original"));
+    assert!(!preview.text.contains("unreviewed"));
+    mutate(&before, Action::Toggle(deleted.clone(), preview, None)).unwrap();
+    let after = repo.snap();
+    let staged: Vec<_> = after.changes.iter().filter(|c| c.staged).collect();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].path, deleted.path);
+    assert_eq!(staged[0].code, 'D');
+    repo.toggle(true, None);
+    assert_eq!(repo.snap().changes, before.changes);
+    assert_eq!(fs::read(path.join("child")).unwrap(), b"unreviewed");
+
+    // A restore for the old path would also unstage the new child.
+    repo.run(&["add", "--", "file name.txt"]);
+    let both = repo.snap();
+    let parent = both
+        .changes
+        .iter()
+        .find(|c| c.code == 'D' && c.staged)
+        .unwrap();
+    assert!(
+        mutate(
+            &both,
+            Action::Toggle(parent.clone(), diff(&both, parent).unwrap(), None)
+        )
+        .is_err()
+    );
+    assert_eq!(repo.snap(), both);
+}
+
+#[test]
+fn audit_staged_gitlink() {
+    let repo = Repo::new();
+    repo.initial("a");
+    let oid = repo.snap().head.unwrap();
+    repo.run(&["config", "--local", "diff.ignoreSubmodules", "all"]);
+    repo.run(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{oid},dep"),
+    ]);
+    let link_only = repo.snap();
+    assert!(
+        link_only
+            .changes
+            .iter()
+            .any(|c| c.staged && c.path == Path::new("dep"))
+    );
+    fs::write(repo.0.join("file name.txt"), "second").unwrap();
+    repo.run(&["add", "--", "file name.txt"]);
+    let both = repo.snap();
+    assert_eq!(both.changes.iter().filter(|c| c.staged).count(), 2);
+    let link = both
+        .changes
+        .iter()
+        .find(|c| c.staged && c.path == Path::new("dep"))
+        .unwrap();
+    let preview = diff(&both, link).unwrap();
+    assert!(preview.text.contains("160000"));
+    assert!(preview.text.contains(&format!("Subproject commit {oid}")));
+    assert!(preview.hunks.is_empty());
+    mutate(&both, Action::Toggle(link.clone(), preview, None)).unwrap();
+    let remaining = repo.snap().changes;
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].staged && remaining[0].path == Path::new("file name.txt"));
+}

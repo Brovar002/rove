@@ -72,10 +72,18 @@ fn round_trip_compares_bytes_and_keeps_old_versions_without_mirroring_deletes() 
         assert!(
             ticks
                 .iter()
-                .any(|p| p.bytes > 0 && p.bytes < p.total && !p.publishing)
+                .any(|p| p.bytes > 0 && p.bytes < p.total && p.phase == Phase::Transfer)
         );
         assert_eq!(ticks.last().unwrap().applied, 4);
-        assert!(ticks.last().unwrap().publishing);
+        let last = ticks.last().unwrap();
+        assert_eq!(last.phase, Phase::Publish);
+        assert_eq!(last.verified, last.verify_total);
+        assert_eq!(last.verify_total, report.bytes * 3 + 2 * 5);
+        assert!(
+            ticks
+                .iter()
+                .any(|p| p.phase == Phase::Verify && p.verified > 0 && p.verified < p.verify_total)
+        );
         assert_eq!(fs::read(dst.join("only there")).unwrap(), b"untouched");
         assert_eq!(fs::read(dst.join("папка/chunks")).unwrap(), bytes);
         assert_eq!(fs::read(dst.join("empty")).unwrap(), b"");
@@ -275,7 +283,7 @@ fn disconnect_before_publication_leaves_a_recovery_path_and_no_visible_changes()
     let plan = scan(&f, false).plan(true);
     let error = plan
         .apply(&[true], &GO, |p| {
-            if p.publishing {
+            if p.phase == Phase::Publish {
                 plan.index.client.0.lock().unwrap().stop();
             }
         })
@@ -307,7 +315,7 @@ fn a_tampered_staging_file_is_neither_published_nor_deleted() {
         let plan = scan(&f, false).plan(upload);
         let failure = plan
             .apply(&[true], &GO, |p| {
-                if p.publishing && p.applied == 0 {
+                if p.phase == Phase::Verify && p.verified == 0 && p.applied == 0 {
                     let staged = stages(&dst)[0].join("file");
                     let ts = fs::metadata(&staged).unwrap().modified().unwrap();
                     fs::write(&staged, b"alt").unwrap();
@@ -352,4 +360,55 @@ fn scan_and_transfer_callbacks_never_hold_the_shared_sftp_wire() {
         .unwrap();
     assert!(paused);
     assert!(dst.join("chunks").is_file());
+}
+
+#[test]
+fn download_replacement_keeps_local_attributes_on_both_versions() {
+    use crate::platform::copy::tests::{assert_attribute, set_attribute};
+    let f = Fixture::new();
+    let (src, dst) = payloads(&f, false);
+    let target = dst.join("a");
+    fs::write(&target, b"old").unwrap();
+    set_attribute(&target);
+    fs::write(src.join("a"), b"new").unwrap();
+    let report = scan(&f, false)
+        .plan(false)
+        .apply(&[true], &GO, |_| {})
+        .unwrap();
+    let backup = report.backup.unwrap().join("a");
+    assert_attribute(&backup);
+    assert_attribute(&target);
+    assert_eq!(fs::read(backup).unwrap(), b"old");
+    assert_eq!(fs::read(target).unwrap(), b"new");
+}
+
+#[test]
+fn verification_is_cancellable_before_and_after_the_atomic_section() {
+    for upload in [true, false] {
+        for after in [false, true] {
+            let f = Fixture::new();
+            let (src, dst) = payloads(&f, upload);
+            let stop = AtomicBool::new(false);
+            let new = vec![2; 2 * crate::sftp::CHUNK + 1];
+            fs::write(src.join("item"), &new).unwrap();
+            fs::write(dst.join("item"), b"original").unwrap();
+            let mut committed = false;
+            let plan = scan(&f, false).plan(upload);
+            let error = plan
+                .apply(&[true], &stop, |p| {
+                    if p.phase == Phase::Publish {
+                        committed = true;
+                    }
+                    if committed == after && p.phase == Phase::Verify && p.verified > 0 {
+                        assert!(p.verified < p.verify_total);
+                        stop.store(true, Ordering::Release);
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(committed, after);
+            assert_eq!(fs::read(dst.join("item")).unwrap(), b"original");
+            assert!(stages(&dst).is_empty());
+        }
+    }
 }

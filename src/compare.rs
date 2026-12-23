@@ -165,6 +165,7 @@ pub struct FolderCompare {
     generation: u64,
     sync: Option<sync_view::SyncView>,
     remote: Option<Box<remote::RemoteView>>,
+    initial_source: usize,
     pending_sync: Option<usize>,
     preparing: Option<usize>,
     notice: Option<(String, bool)>,
@@ -184,9 +185,18 @@ impl Drop for FolderCompare {
 }
 
 impl FolderCompare {
-    pub fn new(left: PathBuf, right: PathBuf, show_hidden: bool, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::empty([left, right], show_hidden, cx);
+    pub fn new_local(
+        roots: [PathBuf; 2],
+        show_hidden: bool,
+        source: usize,
+        sync: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::empty(roots, show_hidden, cx);
+        view.initial_source = source;
+        view.side = source;
         view.refresh(cx);
+        view.pending_sync = sync.then_some(source);
         view
     }
 
@@ -210,6 +220,7 @@ impl FolderCompare {
             generation: 0,
             sync: None,
             remote: None,
+            initial_source: 0,
             pending_sync: None,
             preparing: None,
             notice: None,
@@ -436,7 +447,7 @@ impl FolderCompare {
             "escape" | "cmd-w" => cx.emit(CompareEvent::Close),
             "ctrl-c" => self.stop(cx),
             "cmd-r" => self.refresh(cx),
-            "cmd-shift-y" => self.open_sync(0, cx),
+            "cmd-shift-y" => self.open_sync(self.initial_source, cx),
             "alt-h" => self.toggle_hidden(cx),
             "left" => self.side = 0,
             "right" => self.side = 1,
@@ -483,7 +494,7 @@ impl FolderCompare {
                     crate::tr::compare::SYNC_HINT.get(),
                     self.pending_sync.is_some() || self.preparing.is_some(),
                 )
-                .on_click(cx.listener(|view, _, _, cx| view.open_sync(0, cx))),
+                .on_click(cx.listener(|view, _, _, cx| view.open_sync(view.initial_source, cx))),
             )
             .when(self.phase == Phase::Running, |bar| {
                 bar.child(
@@ -978,9 +989,9 @@ impl Render for FolderCompare {
             .key_context("RoveCompare")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::key))
-            .on_action(
-                cx.listener(|view, _: &crate::app::SyncFolders, _, cx| view.open_sync(0, cx)),
-            )
+            .on_action(cx.listener(|view, _: &crate::app::SyncFolders, _, cx| {
+                view.open_sync(view.initial_source, cx)
+            }))
             .on_action(cx.listener(|view, _: &crate::app::Preview, _, cx| view.preview(cx)))
             .on_action(cx.listener(|view, _: &crate::app::Open, _, cx| view.reveal(cx)))
             .on_action(cx.listener(|view, _: &crate::app::Refresh, _, cx| view.refresh(cx)))

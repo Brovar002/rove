@@ -3,7 +3,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-const MAX_SNAPSHOT: usize = 250_000;
+pub(super) const MAX_SNAPSHOT: usize = 250_000;
 pub(crate) const MAX_ACTIONS: usize = 16_384;
 
 fn changed(path: &Path) -> io::Error {
@@ -26,7 +26,7 @@ fn parent_id(path: &Path) -> io::Result<(u64, u64)> {
 // Hash metadata in a stable order, without reading user files or following links.
 // This is necessary for copies: editing a deeply nested file does not touch the
 // root directory timestamp. Keep only the digest after copying a large tree.
-fn children(root: &Path, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
+fn children(root: &Path, cancel: &AtomicBool, owned: Option<&Manifest>) -> io::Result<[u8; 32]> {
     let mut digest = Sha256::new();
     let mut stack = vec![root.to_owned()];
     let mut count = 0;
@@ -50,6 +50,9 @@ fn children(root: &Path, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
             let path = dir.join(name);
             let bytes = path.strip_prefix(root).unwrap().as_os_str().as_bytes();
             let st = fingerprint(&path)?;
+            if owned.is_some_and(|files| files.get(&path) != Some(&st)) {
+                return Err(changed(&path));
+            }
             digest.update(bytes.len().to_le_bytes());
             digest.update(bytes);
             digest.update(st.device.to_le_bytes());
@@ -65,6 +68,9 @@ fn children(root: &Path, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
             }
         }
     }
+    if owned.is_some_and(|files| files.len() != count + 1) {
+        return Err(changed(root));
+    }
     Ok(digest.finalize().into())
 }
 
@@ -74,33 +80,26 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    pub(super) fn for_transfer(
-        path: &Path,
-        direct_move: bool,
-        cancel: &AtomicBool,
-    ) -> io::Result<Option<Self>> {
-        match Self::before_publish(path, direct_move, cancel) {
-            Ok(stamp) => Ok(Some(stamp)),
-            Err(e)
-                if volume::storage_error(&e).is_some()
-                    || e.kind() == io::ErrorKind::Interrupted =>
-            {
-                Err(e)
-            }
-            // Very large or unreadable trees may not support undo. They
-            // must never authorize removal of a cross-volume original.
-            Err(_) => Ok(None),
-        }
-    }
-
+    // Validation is mandatory even if retaining a later undo action fails.
     pub(super) fn before_publish(
         path: &Path,
         direct_move: bool,
         cancel: &AtomicBool,
     ) -> io::Result<Self> {
+        Self::before_publish_checked(path, direct_move, cancel, None)
+    }
+    pub(super) fn before_publish_checked(
+        path: &Path,
+        direct_move: bool,
+        cancel: &AtomicBool,
+        owned: Option<&Manifest>,
+    ) -> io::Result<Self> {
         let root = fingerprint(path)?;
+        if owned.is_some_and(|files| files.get(path) != Some(&root)) {
+            return Err(changed(path));
+        }
         let tree = (root.is_directory() && !direct_move)
-            .then(|| children(path, cancel))
+            .then(|| children(path, cancel, owned))
             .transpose()?;
         Ok(Self { root, tree })
     }
@@ -109,7 +108,7 @@ impl Stamp {
             return Err(changed(path));
         }
         if let Some(expected) = self.tree
-            && children(path, cancel)? != expected
+            && children(path, cancel, None)? != expected
         {
             return Err(changed(path));
         }
@@ -448,7 +447,7 @@ impl Action {
                                 return Err(changed(&held));
                             }
                             stamp.check(&held, cancel)?;
-                            trash(&held)?;
+                            trash(&held, path)?;
                             Ok(())
                         })();
                         if let Err(error) = result {

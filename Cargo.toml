@@ -32,6 +32,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSFileManager"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Already resolved by GPUI. Use the existing display for file selections.
+raw-window-handle = "0.6"
+wayland-client = "0.31"
 rustix = { version = "1", features = ["fs"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 getrandom = "0.3"

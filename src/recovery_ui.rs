@@ -459,11 +459,27 @@ impl Rove {
         let Some(item) = s.current() else {
             return content.child(words::EMPTY.get()).into_any_element();
         };
-        let (title, note) = descriptions(item.state);
+        let (title, note) = if item.is_batch() {
+            use crate::tr::file_fixes as fixes;
+            match item.state {
+                Status::Recoverable => (fixes::BATCH.get(), fixes::BATCH_NOTE.get()),
+                Status::Changed => (fixes::BATCH.get(), fixes::BATCH_CHANGED.get()),
+                _ => descriptions(item.state),
+            }
+        } else {
+            descriptions(item.state)
+        };
         content = content.child(div().text_color(rgb(GOLD)).child(title));
         for (i, (label, path)) in [
-            (words::ORIGINAL, &item.target),
-            (words::RETAINED, &item.held),
+            (
+                words::ORIGINAL,
+                if item.is_batch() {
+                    item.target.parent().unwrap_or(&item.target)
+                } else {
+                    &item.target
+                },
+            ),
+            (words::RETAINED, item.held.as_path()),
         ]
         .into_iter()
         .enumerate()

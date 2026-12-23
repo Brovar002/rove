@@ -45,13 +45,23 @@ pub(crate) struct Row {
     pub status: Status,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Phase {
+    #[default]
+    Transfer,
+    Verify,
+    Publish,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Progress {
     pub scanned: usize,
     pub applied: usize,
     pub bytes: u64,
     pub total: u64,
-    pub publishing: bool,
+    pub phase: Phase,
+    pub verified: u64,
+    pub verify_total: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +244,10 @@ fn item_for(path: &Path, pair: &[Option<Revision>; 2], upload: bool) -> Option<I
 }
 
 impl Plan {
+    pub(crate) fn session(&self) -> &Sftp {
+        &self.index.client
+    }
+
     pub(crate) fn select_dependencies(&self, selected: &mut [bool]) {
         if selected.len() != self.items.len() {
             return;

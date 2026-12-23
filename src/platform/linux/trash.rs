@@ -169,12 +169,13 @@ fn owner_marker(item: (u64, u64), info: &File) -> io::Result<String> {
     ))
 }
 
-pub(crate) fn recycle(path: &Path) -> io::Result<Option<PathBuf>> {
-    recycle_guarded(path, || Ok(()))
+pub(crate) fn recycle(path: &Path, original: &Path) -> io::Result<Option<PathBuf>> {
+    recycle_guarded(path, original, || Ok(()))
 }
 
 pub(crate) fn recycle_guarded(
     path: &Path,
+    original: &Path,
     before_move: impl Fn() -> io::Result<()>,
 ) -> io::Result<Option<PathBuf>> {
     let data = std::env::var_os("XDG_DATA_HOME")
@@ -182,20 +183,21 @@ pub(crate) fn recycle_guarded(
         .filter(|p| p.is_absolute())
         .or_else(|| crate::platform::paths::user_home().map(|home| home.join(".local/share")))
         .ok_or_else(invalid)?;
-    recycle_checked(path, &data, before_move).map(Some)
+    recycle_checked(path, original, &data, before_move).map(Some)
 }
 
 #[cfg(test)]
 fn recycle_in(path: &Path, data: &Path) -> io::Result<PathBuf> {
-    recycle_checked(path, data, || Ok(()))
+    recycle_checked(path, path, data, || Ok(()))
 }
 
 fn recycle_checked(
     path: &Path,
+    logical: &Path,
     data: &Path,
     after_sync: impl Fn() -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    if !path.is_absolute() {
+    if !path.is_absolute() || !logical.is_absolute() {
         return Err(invalid());
     }
     let leaf = path.file_name().ok_or_else(invalid)?;
@@ -208,7 +210,17 @@ fn recycle_checked(
     if held.metadata()?.dev() != before.st_dev {
         return Err(invalid());
     }
-    let (trash, original) = Trash::destination(&source, data, before.st_dev)?;
+    // A replacement or Undo can move an item from a short-lived staging
+    // folder. Never resolve the final component of the original path: it
+    // could already refer to the new version, including a symlink.
+    let original_parent = logical.parent().ok_or_else(invalid)?.canonicalize()?;
+    if logical.file_name() != Some(leaf)
+        || !parent.starts_with(&original_parent)
+        || original_parent.metadata()?.dev() != before.st_dev
+    {
+        return Err(invalid());
+    }
+    let (trash, original) = Trash::destination(&original_parent.join(leaf), data, before.st_dev)?;
     let escaped = percent_encode(original.as_os_str().as_bytes(), PATH);
     let timestamp = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
 
@@ -337,6 +349,29 @@ mod tests {
     }
 
     #[test]
+    fn staged_replacements_and_undo_keep_desktop_restore_locations() {
+        for staging in [".rove-operation-1-2-3/previous", ".rove-operation-1-2-3"] {
+            let f = Fixture::new();
+            let original = f.0.join("item #1");
+            symlink("new-target", &original).unwrap();
+            let stage = f.0.join(staging);
+            fs::create_dir_all(&stage).unwrap();
+            let held = stage.join("item #1");
+            fs::write(&held, b"saved").unwrap();
+            let saved = recycle_checked(&held, &original, &f.data(), || Ok(())).unwrap();
+            fs::remove_dir(&stage).unwrap();
+            let receipt =
+                fs::read_to_string(f.data().join("Trash/info/item #1.trashinfo")).unwrap();
+            let expected = percent_encode(original.as_os_str().as_bytes(), PATH);
+            assert!(receipt.contains(&format!("\nPath={expected}\n")));
+            assert!(!receipt.contains(".rove-operation-"));
+            assert!(at::rename_exclusive(&saved, &original).is_err());
+            assert_eq!(fs::read_link(&original).unwrap(), Path::new("new-target"));
+            assert_eq!(fs::read(saved).unwrap(), b"saved");
+        }
+    }
+
+    #[test]
     fn trash_records_bytes_and_removes_only_its_own_receipt_after_undo() {
         let f = Fixture::new();
         let name = OsString::from_vec(b"test #\xff\n%".to_vec());
@@ -391,7 +426,7 @@ mod tests {
         fs::write(&source, b"contents").unwrap();
         fs::copy(&source, &keep).unwrap();
         let receipt = f.data().join("Trash/info/last-copy.trashinfo");
-        let result = recycle_checked(&source, &f.data(), || {
+        let result = recycle_checked(&source, &source, &f.data(), || {
             assert!(receipt.is_file());
             fs::remove_file(&keep)?;
             fs::metadata(&keep).map(|_| ())
@@ -408,7 +443,9 @@ mod tests {
         let source = f.0.join("edit");
         fs::write(&source, b"old").unwrap();
         let inode = source.metadata().unwrap().ino();
-        let result = recycle_checked(&source, &f.data(), || fs::write(&source, b"edited"));
+        let result = recycle_checked(&source, &source, &f.data(), || {
+            fs::write(&source, b"edited")
+        });
         assert!(result.is_err());
         assert_eq!(source.metadata().unwrap().ino(), inode);
         assert_eq!(fs::read(&source).unwrap(), b"edited");
@@ -424,7 +461,9 @@ mod tests {
         let receipt = f.data().join("Trash/info/item.trashinfo");
         fs::write(&source, b"source").unwrap();
         fs::write(&replacement, b"other").unwrap();
-        let result = recycle_checked(&source, &f.data(), || fs::rename(&replacement, &receipt));
+        let result = recycle_checked(&source, &source, &f.data(), || {
+            fs::rename(&replacement, &receipt)
+        });
         assert!(result.is_err());
         assert_eq!(fs::read(&source).unwrap(), b"source");
         assert_eq!(fs::read(&receipt).unwrap(), b"other");
@@ -438,7 +477,7 @@ mod tests {
         let files = f.data().join("Trash/files");
         let old = f.0.join("old");
         fs::write(&source, "a").unwrap();
-        let result = recycle_checked(&source, &f.data(), || {
+        let result = recycle_checked(&source, &source, &f.data(), || {
             fs::rename(&files, &old)?;
             fs::create_dir(&files)
         });

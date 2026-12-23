@@ -24,6 +24,10 @@ pub struct FileClipboard {
     consumed: Option<isize>,
     #[cfg(target_os = "linux")]
     pending: std::collections::VecDeque<Request>,
+    #[cfg(target_os = "linux")]
+    pub(crate) wayland: Option<crate::platform::clipboard::wayland::Clipboard>,
+    #[cfg(target_os = "linux")]
+    pub(crate) pumping: bool,
 }
 
 impl FileClipboard {
@@ -167,6 +171,7 @@ mod queued {
     }
 
     pub(crate) enum Reply {
+        Offer(usize, super::Prepared),
         Written(usize, isize),
         Read(Paste, Board),
     }
@@ -194,11 +199,18 @@ mod queued {
                 Request::Read(..) => None,
                 Request::Cancelled => unreachable!(),
             };
+            let native = self.wayland.is_some();
             Some(move || {
                 // Touch only detached state on the background executor.
                 let mut local = FileClipboard::default();
                 let board = Board::system()?;
                 if let Some(paths) = paths {
+                    if native {
+                        if paths.is_empty() {
+                            return Err(crate::tr::common::SELECTION_REQUIRED.get().into());
+                        }
+                        return Ok(Reply::Offer(paths.len(), super::Prepared::new(&paths)?));
+                    }
                     local.write_to(&board, &paths, None)?;
                     Ok(Reply::Written(paths.len(), board.generation()))
                 } else {
@@ -224,6 +236,18 @@ mod queued {
         }
 
         pub(crate) fn complete(&mut self, result: Result<Reply, String>) -> Completion {
+            let result = result.and_then(|reply| match reply {
+                Reply::Offer(count, item)
+                    if matches!(self.pending.front(), Some(Request::Write(..))) =>
+                {
+                    self.wayland
+                        .as_mut()
+                        .expect("active file offer")
+                        .publish(item)
+                        .map(|id| Reply::Written(count, id))
+                }
+                other => Ok(other),
+            });
             match (self.pending.pop_front(), result) {
                 (Some(Request::Write(_, ids)), Ok(Reply::Written(count, generation))) => {
                     self.consumed = None;

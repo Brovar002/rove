@@ -222,3 +222,37 @@ fn a_keeper_replaced_after_verification_blocks_the_final_move() {
     assert!(pair.recheck(&cancel).is_err());
     assert_eq!(fs::read(pair.copy.path).unwrap(), b"sample");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn packages_and_explicit_subfolders_are_excluded() {
+    let f = Fixture::new();
+    f.file("a.png", b"fixture");
+    f.file("Sample.app/Contents/Resources/a.png", b"fixture");
+    f.file("Demo.photoslibrary/originals/b.png", b"fixture");
+    assert!(
+        scan(
+            &f.0.join("Sample.app/Contents"),
+            true,
+            &AtomicBool::new(false),
+            |_| {}
+        )
+        .is_err()
+    );
+    let g = f.groups();
+    assert!(g.is_empty(), "includes package internals");
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn equal_data_with_different_resource_forks_is_not_a_duplicate() {
+    let f = Fixture::new();
+    for (n, data) in [("one", b"A"), ("two", b"B")] {
+        let p = f.file(n, b"");
+        let fork = p.join("..namedfork/rsrc");
+        fs::write(&fork, data).unwrap();
+        assert_eq!(fs::read(&fork).unwrap(), data);
+    }
+    let (groups, progress) = scan(&f.0, true, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(groups.is_empty(), "different resource forks grouped");
+    assert_eq!(progress.resource_forks, 2);
+}

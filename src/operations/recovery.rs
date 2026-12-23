@@ -10,6 +10,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 const MAX_RECORD: u64 = 64 * 1024;
+// A batch contains two UTF-8 filenames and a fingerprint per row. Allow
+// escaped control bytes in each name, but retain the small single-file limit.
+const MAX_BATCH_RECORD: u64 = 4096 * journal::MAX_ACTIONS as u64;
 const VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +42,7 @@ pub(super) enum Kind {
         existing: Fingerprint,
         previous_dir: Id,
     },
+    Batch(crate::bulk::RenameBatch),
     Rename(Fingerprint),
     Undo(Fingerprint),
 }
@@ -104,7 +108,7 @@ impl Drop for ReceiptLock {
     }
 }
 
-pub(super) struct Ticket {
+pub(crate) struct Ticket {
     path: PathBuf,
     lock: ReceiptLock,
     parent: Id,
@@ -134,16 +138,53 @@ impl Ticket {
             stage: id(&stage.identity),
             kind,
         };
+        Self::persist(root, &stage.path, stage.ticket.as_ref(), record)
+    }
+
+    pub(crate) fn batch(
+        target: &Path,
+        parent: Id,
+        stage: &Path,
+        id: Id,
+        batch: crate::bulk::RenameBatch,
+    ) -> io::Result<Self> {
+        let folder = target.parent().ok_or_else(changed)?.canonicalize()?;
+        if directory_id(&folder)? != parent || directory_id(stage)? != id {
+            return Err(changed());
+        }
+        let record = Record {
+            version: VERSION,
+            target: folder.join(target.file_name().ok_or_else(changed)?),
+            parent,
+            stage: id,
+            kind: Kind::Batch(batch),
+        };
+        Self::persist(&store_for(stage), stage, None, record)
+    }
+
+    // The lock follows the inode when switching phases. Before publishing
+    // we must know whether a missing slot is at its old or its new name,
+    // including for cycles consisting of several links to the same inode.
+    pub(crate) fn publishing(&mut self, value: bool) -> io::Result<()> {
+        switch_phase(&mut self.path, &self.lock, value)
+    }
+
+    fn persist(
+        root: &Path,
+        stage: &Path,
+        previous: Option<&Self>,
+        record: Record,
+    ) -> io::Result<Self> {
+        let path = root
+            .join(stage.file_name().ok_or_else(changed)?)
+            .with_extension("json");
         let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        if bytes.len() as u64 > MAX_RECORD {
+        if bytes.len() as u64 > record_limit(&path) {
             return Err(changed());
         }
 
         DirBuilder::new().recursive(true).mode(0o700).create(root)?;
         private_dir(root)?;
-        let path = root
-            .join(stage.path.file_name().ok_or_else(changed)?)
-            .with_extension("json");
         let temp = path.with_extension("tmp");
         let mut lock = OpenOptions::new()
             .write(true)
@@ -159,7 +200,7 @@ impl Ticket {
             if protect {
                 lock.sync_all()?;
             }
-            if let Some(old) = &stage.ticket {
+            if let Some(old) = previous {
                 if old.path != path || !still_ours(&path, &old.lock) {
                     return Err(changed());
                 }
@@ -181,11 +222,11 @@ impl Ticket {
         Ok(Self {
             path,
             lock: ReceiptLock(lock),
-            parent: parent_id,
+            parent: record.parent,
         })
     }
 
-    pub(super) fn retire_if_finished(&self, stage: &Path) {
+    pub(crate) fn retire_if_finished(&self, stage: &Path) {
         // A missing mount also makes the stage disappear. Keep its record
         // until we can confirm the original parent is present.
         if stage.parent().and_then(|p| directory_id(p).ok()) == Some(self.parent)
@@ -207,18 +248,38 @@ impl Ticket {
     }
 }
 
+fn store_for(stage: &Path) -> PathBuf {
+    // Unit tests never use the developer's session or its journal.
+    #[cfg(test)]
+    if std::env::var_os("ROVE_TEST_TRANSFER_CHILD").is_none() {
+        return std::env::temp_dir()
+            .join(stage.file_name().unwrap())
+            .with_extension("test-state");
+    }
+    let _ = stage;
+    store()
+}
+
+fn switch_phase(path: &mut PathBuf, lock: &ReceiptLock, publishing: bool) -> io::Result<()> {
+    let name = stage_name(path).ok_or_else(changed)?;
+    if !name.starts_with(".rove-rename-") || !still_ours(path, lock) {
+        return Err(changed());
+    }
+    let next = path.with_file_name(name).with_extension(if publishing {
+        "publishing.json"
+    } else {
+        "json"
+    });
+    if *path != next {
+        rename_exclusive(path, &next)?;
+        *path = next;
+    }
+    File::open(path.parent().ok_or_else(changed)?)?.sync_all()
+}
+
 impl Stage {
     pub(super) fn track(&mut self, target: &Path, kind: Kind) -> io::Result<()> {
-        let root = store();
-        // Unit tests never use the developer's session or its journal.
-        #[cfg(test)]
-        let root = if std::env::var_os("ROVE_TEST_TRANSFER_CHILD").is_some() {
-            root
-        } else {
-            std::env::temp_dir()
-                .join(self.path.file_name().unwrap())
-                .with_extension("test-state")
-        };
+        let root = store_for(&self.path);
         self.ticket = Some(Ticket::write(&root, self, target, kind).map_err(|error| {
             if volume::storage_error(&error).is_some() {
                 error
@@ -247,10 +308,30 @@ impl Stage {
 
 fn stage_name(path: &Path) -> Option<&str> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".json")?;
+    if stem.starts_with(".rove-rename-") {
+        let name = stem.strip_suffix(".publishing").unwrap_or(stem);
+        let mut fields = name.strip_prefix(".rove-rename-")?.split('-');
+        return (fields.clone().count() == 2
+            && fields.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())))
+        .then_some(name);
+    }
     let mut fields = stem.strip_prefix(".rove-operation-")?.split('-');
     (fields.clone().count() == 3
         && fields.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
     .then_some(stem)
+}
+
+fn record_limit(path: &Path) -> u64 {
+    if stage_name(path).is_some_and(|s| s.starts_with(".rove-rename-")) {
+        MAX_BATCH_RECORD
+    } else {
+        MAX_RECORD
+    }
+}
+
+fn publishing(path: &Path) -> bool {
+    path.file_stem()
+        .is_some_and(|s| s.as_bytes().ends_with(b".publishing"))
 }
 
 fn read_locked(path: &Path) -> io::Result<Option<(ReceiptLock, Record)>> {
@@ -259,8 +340,9 @@ fn read_locked(path: &Path) -> io::Result<Option<(ReceiptLock, Record)>> {
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)?;
     let meta = file.metadata()?;
+    let limit = record_limit(path);
     if !meta.is_file()
-        || meta.len() > MAX_RECORD
+        || meta.len() > limit
         || meta.nlink() != 1
         || meta.uid() != unsafe { libc::geteuid() }
         || meta.mode() & 0o077 != 0
@@ -277,9 +359,10 @@ fn read_locked(path: &Path) -> io::Result<Option<(ReceiptLock, Record)>> {
         return Ok(None);
     }
     let mut bytes = Vec::new();
-    (&*file).take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
+    (&*file).take(limit + 1).read_to_end(&mut bytes)?;
     let record: Record = serde_json::from_slice(&bytes).map_err(|_| changed())?;
-    if bytes.len() as u64 > MAX_RECORD
+    if bytes.len() as u64 > limit
+        || matches!(record.kind, Kind::Batch(_)) != (limit == MAX_BATCH_RECORD)
         || record.version != VERSION
         || !record.target.is_absolute()
         || record.target.file_name().is_none()
@@ -292,6 +375,12 @@ fn read_locked(path: &Path) -> io::Result<Option<(ReceiptLock, Record)>> {
         return Err(changed());
     }
     Ok(Some((file, record)))
+}
+
+impl Item {
+    pub(crate) fn is_batch(&self) -> bool {
+        matches!(self.record.kind, Kind::Batch(_))
+    }
 }
 
 impl Record {
@@ -330,6 +419,7 @@ impl Record {
                 ),
                 Kind::Replacement { .. } => stage.join("previous").join(name),
                 Kind::Undo(_) => stage.join(name),
+                Kind::Batch(_) => stage.clone(),
             },
             state: Status::Changed,
             receipt: path.to_owned(),
@@ -344,6 +434,15 @@ impl Record {
             };
             if !current.is_directory() || id(&current) != self.stage {
                 return Ok(Some(Status::Changed));
+            }
+            if let Kind::Batch(batch) = &self.kind {
+                let output = pinned_directory(parent, self.parent)?;
+                let input = pinned_directory(&stage, self.stage)?;
+                return Ok(match batch.inspect(&output, &input, publishing(path)) {
+                    Ok(true) => Some(Status::Recoverable),
+                    Ok(false) => None,
+                    Err(_) => Some(Status::Changed),
+                });
             }
             if let Kind::Replacement { previous_dir, .. } = &self.kind {
                 let previous = stage.join("previous");
@@ -360,6 +459,7 @@ impl Record {
             };
             let original = match &self.kind {
                 Kind::Copy | Kind::Archive => return Ok(Some(Status::Partial)),
+                Kind::Batch(_) => unreachable!(),
                 Kind::Replacement { existing, .. }
                 | Kind::Rename(existing)
                 | Kind::Undo(existing) => existing,
@@ -389,7 +489,7 @@ pub(crate) fn discover() -> io::Result<Vec<Item>> {
     discover_in(&store())
 }
 
-pub(super) fn discover_in(root: &Path) -> io::Result<Vec<Item>> {
+pub(crate) fn discover_in(root: &Path) -> io::Result<Vec<Item>> {
     match private_dir(root) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -436,7 +536,7 @@ pub(super) fn discover_in(root: &Path) -> io::Result<Vec<Item>> {
     Ok(items)
 }
 
-fn pinned_directory(path: &Path, expected: Id) -> io::Result<File> {
+pub(super) fn pinned_directory(path: &Path, expected: Id) -> io::Result<File> {
     let dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -464,6 +564,25 @@ pub(crate) fn restore(item: &Item) -> io::Result<PathBuf> {
     let output = pinned_directory(parent, record.parent)?;
     let stage_dir = pinned_directory(&stage, record.stage)?;
     let previous = match &record.kind {
+        Kind::Batch(batch) => {
+            if item.state != Status::Recoverable
+                || item.held != stage
+                || item.target != record.target
+            {
+                return Err(changed());
+            }
+            let mut receipt = item.receipt.clone();
+            batch.restore(&output, &stage_dir, publishing(&receipt), || {
+                switch_phase(&mut receipt, &lock, false)
+            })?;
+            if directory_id(&stage).ok() == Some(record.stage) {
+                let _ = fs::remove_dir(&stage);
+            }
+            if still_ours(&receipt, &lock) {
+                let _ = fs::remove_file(receipt);
+            }
+            return Ok(record.target);
+        }
         Kind::Replacement { previous_dir, .. } => {
             Some(pinned_directory(&stage.join("previous"), *previous_dir)?)
         }
@@ -511,7 +630,7 @@ pub(crate) fn restore(item: &Item) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
-pub(super) fn test_crash_point(label: &str) {
+pub(crate) fn test_crash_point(label: &str) {
     if std::env::var_os("ROVE_TEST_TRANSFER_CHILD").is_some()
         && std::env::var("ROVE_TEST_CRASH_POINT").as_deref() == Ok(label)
     {
@@ -523,6 +642,38 @@ pub(super) fn test_crash_point(label: &str) {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn cleanup_preserves_unverified_payloads_and_their_recovery_receipts() {
+        for replace in [true, false] {
+            let root = Stage::fixture();
+            let store = root.path.join("records");
+            let mut stage = Stage::new(&root.path).unwrap();
+            let target = root.path.join("item");
+            let held = stage.payload();
+            stage.ticket = Some(Ticket::write(&store, &stage, &target, Kind::Copy).unwrap());
+            fs::write(&held, b"partial").unwrap();
+            stage.pending = Some(held.clone());
+            stage
+                .owned
+                .insert(held.clone(), fingerprint(&held).unwrap());
+            if replace {
+                fs::rename(&held, root.path.join("kept")).unwrap();
+            }
+            fs::write(&held, b"unrelated user changes").unwrap();
+            assert!(stage.check_owned(&held).is_err());
+            drop(stage);
+            let items = discover_in(&store).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].state, Status::Partial);
+            assert!(restore(&items[0]).is_err());
+            assert_eq!(fs::read(held).unwrap(), b"unrelated user changes");
+            if replace {
+                assert_eq!(fs::read(root.path.join("kept")).unwrap(), b"partial");
+            }
+            assert!(!target.exists());
+        }
+    }
 
     #[test]
     fn archive_receipts_preserve_partial_outputs_and_support_legacy_zip_records() {

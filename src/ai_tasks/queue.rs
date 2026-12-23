@@ -26,12 +26,13 @@ pub(super) struct Task {
     pub partial: BTreeMap<PathBuf, Vec<usize>>,
     pub client: Option<Arc<ClientHandle>>,
     pub approvals: HashMap<String, Value>,
-    pub questions: HashMap<String, Value>,
+    pub questions: VecDeque<(Value, AiQuestionRequest)>,
     pub run_id: String,
     pub test_command: Option<String>,
     pub cancellation: Arc<AtomicBool>,
     pub preview_generation: u64,
     pub preparing: bool,
+    pub copy_allowed: bool,
     pub reviewing: bool,
     pub occupied: bool,
     pub started: Option<Instant>,
@@ -63,6 +64,72 @@ impl Task {
         if let Some(start) = self.started.take() {
             self.record.elapsed_secs = Some(start.elapsed().as_secs());
         }
+    }
+    pub fn request_copy_review(&mut self) {
+        use tr::agent_fixes as labels;
+        let Some(copy) = &self.workspace else { return };
+        if !self.record.needs_copy_review || self.record.phase != Phase::Queued {
+            return;
+        }
+        self.copy_allowed = false;
+        let mut lines = vec![
+            labels::COPY_NOTICE.get().to_owned(),
+            format!("{} · {}", labels::COPY_INCLUDED.get(), copy.included.total),
+        ];
+        lines.extend(
+            copy.included
+                .examples
+                .iter()
+                .map(|path| format!("  {path:?}")),
+        );
+        if copy.included.total > copy.included.examples.len() {
+            lines.push(format!(
+                "  … +{}",
+                copy.included.total - copy.included.examples.len()
+            ));
+        }
+        let excluded = &copy.exclusions;
+        lines.push(format!(
+            "{} · {}",
+            labels::COPY_EXCLUDED.get(),
+            excluded.total
+        ));
+        let examples = excluded.entries.iter().take(16);
+        let omitted = excluded.total.saturating_sub(examples.len());
+        lines.extend(examples.map(|e| format!("  {:?} · {}", e.path, e.reason)));
+        if omitted > 0 {
+            lines.push(format!("  … +{omitted}"));
+        }
+        self.state.approvals = vec![AiApproval {
+            id: format!("copy/{}", self.run_id),
+            title: labels::REVIEW_COPY.get().into(),
+            detail: lines.join("\n"),
+            allow_session: false,
+        }];
+    }
+    pub fn is_copy_request(&self, id: &str) -> bool {
+        self.record.needs_copy_review
+            && self.record.phase == Phase::Queued
+            && id.strip_prefix("copy/") == Some(self.run_id.as_str())
+            && self
+                .state
+                .approvals
+                .iter()
+                .any(|approval| approval.id == id)
+    }
+    pub fn allow_copy(&mut self) {
+        self.copy_allowed = true;
+        self.state.approvals.clear();
+    }
+    pub fn pending_question_id(&self, id: &str) -> Option<Value> {
+        self.questions
+            .front()
+            .filter(|(_, prompt)| prompt.id == id)
+            .map(|(request, _)| request.clone())
+    }
+    pub fn resolve_question(&mut self, id: &str) {
+        self.questions.retain(|(_, prompt)| prompt.id != id);
+        self.state.question = self.questions.front().map(|(_, prompt)| prompt.clone());
     }
     pub fn clean_turn(&mut self) {
         self.state.approvals.clear();
@@ -244,7 +311,13 @@ impl AiTasks {
         if self.paused || self.tasks.iter().filter(|t| t.occupied).count() >= self.parallelism {
             return None;
         }
-        let id = *self.queue.front()?;
+        // Preserve FIFO for runnable tasks. Waiting for the user to inspect
+        // one copy must not occupy a worker or block already approved tasks.
+        let position = self.queue.iter().position(|id| {
+            self.find(*id)
+                .is_some_and(|task| !task.record.needs_copy_review || task.copy_allowed)
+        })?;
+        let id = self.queue[position];
         let task = self.task(id)?;
         if task.preparing || task.workspace.is_none() || task.record.phase != Phase::Queued {
             return None;
@@ -253,7 +326,7 @@ impl AiTasks {
         task.record.phase = Phase::Starting;
         task.started = Some(Instant::now());
         let ticket = task.ticket;
-        self.queue.pop_front();
+        self.queue.remove(position);
         Some(ticket)
     }
     pub(super) fn next_snapshot(&mut self) -> Option<Ticket> {
@@ -518,6 +591,36 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn preview_stays_local_until_approved_and_does_not_block_another_task() {
+        let f = Fixture::new();
+        fs::write(f.0.join("source/.git-credentials"), "only a fixture").unwrap();
+        let mut q = AiTasks::default();
+        let a = f.task(&mut q);
+        let b = f.task(&mut q);
+        let t = q.task(a).unwrap();
+        t.record.needs_copy_review = true;
+        t.run_id = "fresh".into();
+        t.request_copy_review();
+        assert_eq!(t.status(), AiTaskStatus::WaitingApproval);
+        let detail = &t.state.approvals[0].detail;
+        assert!(detail.contains("shared.txt") && detail.contains(".git-credentials"));
+        assert!(!detail.contains("only a fixture"));
+        assert!(!t.is_copy_request("copy/other"));
+        assert!(t.is_copy_request("copy/fresh"));
+        assert_eq!(q.admit().unwrap().id, b);
+        assert!(q.admit().is_none());
+        let task = q.task(a).unwrap();
+        task.allow_copy();
+        assert!(!task.is_copy_request("copy/fresh"));
+        assert_eq!(q.admit().unwrap().id, a);
+        let workspace = q.find(a).unwrap().workspace.as_ref().unwrap();
+        let cancel = AtomicBool::new(false);
+        workspace.verify_initial_copy(&cancel).unwrap();
+        fs::write(workspace.working_root.join("unexpected.P8"), "dummy").unwrap();
+        assert!(workspace.verify_initial_copy(&cancel).is_err());
+    }
+
     #[test]
     fn fifo_pause_priority_and_lower_limit_do_not_interrupt_active_turns() {
         let f = Fixture::new();

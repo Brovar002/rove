@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) mod automation;
+pub(crate) mod catalog;
 mod navigation;
 use navigation::FileNavigation;
 
@@ -415,7 +416,13 @@ mod tests {
 
     #[test]
     fn local_file_tools_are_discoverable_in_both_languages_without_new_function_keys() {
-        use super::{Command, command_list};
+        use super::{
+            Command,
+            catalog::{CommandContext, Location::*},
+            command_list,
+        };
+        let local = Some(CommandContext::panes(Local, Local));
+        let remote = Some(CommandContext::panes(Remote, Local));
         let keys = crate::shortcuts::Shortcuts::default();
         for (command, label) in [
             (Command::Organize, crate::tr::organize::TITLE),
@@ -423,11 +430,11 @@ mod tests {
             (Command::BulkRename, crate::tr::common::BATCH_RENAME),
         ] {
             for name in label.variants() {
-                assert!(command_list(name, &keys, false).any(|(c, _, _)| c == command));
-                assert!(!command_list(name, &keys, true).any(|(c, _, _)| c == command));
+                assert!(command_list(name, &keys, local).any(|(c, _, _)| c == command));
+                assert!(!command_list(name, &keys, remote).any(|(c, _, _)| c == command));
             }
         }
-        assert!(command_list("F2", &keys, false).any(|(c, _, _)| c == Command::Rename));
+        assert!(command_list("F2", &keys, local).any(|(c, _, _)| c == Command::Rename));
     }
 
     #[test]
@@ -1129,13 +1136,13 @@ pub(crate) fn commands(
     query: &str,
     keys: &crate::shortcuts::Shortcuts,
 ) -> impl Iterator<Item = (Command, &'static str, &'static str)> + use<> {
-    command_list(query, keys, false)
+    command_list(query, keys, None)
 }
 
 fn command_list(
     query: &str,
     keys: &crate::shortcuts::Shortcuts,
-    remote: bool,
+    context: Option<catalog::CommandContext>,
 ) -> impl Iterator<Item = (Command, &'static str, &'static str)> + use<> {
     let query = query.trim().to_lowercase();
     let shortcut = key_search(&query);
@@ -1268,11 +1275,7 @@ fn command_list(
         (Command::Trash, crate::tr::panels::MOVE_TO_TRASH, "F8"),
         (
             Command::Terminal,
-            if remote {
-                crate::tr::ssh::COMMAND
-            } else {
-                crate::tr::panels::OPEN_TERMINAL
-            },
+            crate::tr::panels::OPEN_TERMINAL,
             "Ctrl `",
         ),
         (
@@ -1340,22 +1343,23 @@ fn command_list(
     // A user who switched languages can still find the command using
     // either spelling. Only the active language is displayed.
     .filter_map(move |(command, message, fallback)| {
-        if remote
-            && matches!(
-                command,
-                Command::Organize | Command::Duplicates | Command::BulkRename
-            )
-        {
-            return None;
-        }
+        let caption = if let Some(context) = context {
+            context.check(command).ok()?;
+            context.label(command, message)
+        } else {
+            message
+        };
         let hint = keys.hint(command, fallback);
         let matches = query.is_empty()
             || (!hint.is_empty() && key_search(hint) == shortcut)
-            || message.variants().iter().any(|label| {
-                let label = label.to_lowercase();
-                query.split_whitespace().all(|word| label.contains(word))
-            });
-        matches.then_some((command, message.get(), hint))
+            || [caption, message]
+                .into_iter()
+                .flat_map(crate::i18n::Message::variants)
+                .any(|label| {
+                    let label = label.to_lowercase();
+                    query.split_whitespace().all(|word| label.contains(word))
+                });
+        matches.then_some((command, caption.get(), hint))
     })
 }
 
@@ -1420,7 +1424,8 @@ pub(crate) struct Rove {
     pub terminal_resize: Option<(gpui::Pixels, f32)>,
     pub window_state: WindowState,
     pub last_session: Option<SessionState>,
-    pub session_writer: SessionWriter,
+    pub session_writer: Arc<SessionWriter>,
+    pub quit_check_pending: bool,
     pub quitting: bool,
     pub ai: crate::ai_tasks::AiTasks,
     pub ai_panel: Entity<crate::ai_panel::AiPanel>,
@@ -1434,6 +1439,7 @@ pub(crate) struct Rove {
 impl Rove {
     pub fn new(
         state: SessionState,
+        session_writer: SessionWriter,
         home: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1624,6 +1630,14 @@ impl Rove {
                 window,
                 move |this, _, event, window, cx| match event {
                     InputEvent::Submitted(value) => {
+                        // An untouched path may be an escaped label for a non-UTF-8
+                        // directory. Keep the existing tab and its native path.
+                        if value == &this.address_label(index) {
+                            this.panes[index].editing_path = false;
+                            this.focus.focus(window);
+                            cx.notify();
+                            return;
+                        }
                         if this.submit_remote_path(index, value, window, cx) {
                             return;
                         }
@@ -1714,7 +1728,8 @@ impl Rove {
             terminal_height: state.terminal_height.unwrap_or(260.0),
             window_state: state.window.clone(),
             last_session: Some(state),
-            session_writer: SessionWriter::new(),
+            session_writer: Arc::new(session_writer),
+            quit_check_pending: false,
             quitting: false,
             ai: crate::ai_tasks::AiTasks::default(),
             ai_panel,
@@ -1894,6 +1909,14 @@ impl Rove {
         })
         .detach();
         cx.notify();
+    }
+
+    fn address_label(&self, index: usize) -> String {
+        let tab = self.panes[index].tab();
+        match &tab.remote {
+            Some(remote) => crate::workflow_ui::clean(&remote.directory),
+            None => crate::workflow::destination_label(&tab.path, &self.home),
+        }
     }
 
     pub(crate) fn resolve_path(&self, value: &str, pane: usize) -> PathBuf {
@@ -2117,7 +2140,7 @@ impl Rove {
         command_list(
             &self.command_query,
             &self.places.shortcuts,
-            self.panes[self.active].tab().remote.is_some(),
+            Some(self.command_context()),
         )
     }
 
@@ -2225,6 +2248,11 @@ impl Rove {
                 _ => return,
             }
         }
+        if let Err(message) = self.command_context().check(command) {
+            self.status = Some(message.into());
+            cx.notify();
+            return;
+        }
         if !matches!(command, Command::RecordMacro | Command::PlayMacro) && self.automation.active()
         {
             self.cancel_macro(cx);
@@ -2287,8 +2315,8 @@ impl Rove {
             Command::Rename => self.begin_rename(window, cx),
             Command::Edit => self.edit_current(window, cx),
             Command::Search => self.open_search(window, cx),
-            Command::CopySelection => self.copy_selection(false, cx),
-            Command::CutSelection => self.copy_selection(true, cx),
+            Command::CopySelection => self.copy_selection(false, window, cx),
+            Command::CutSelection => self.copy_selection(true, window, cx),
             Command::Paste => self.paste_selection(cx),
             Command::Open => {
                 if let Some(entry) = self.panes[pane].tab().current_entry().cloned() {
@@ -2336,12 +2364,7 @@ impl Rove {
             }
             Command::FocusPath => {
                 self.panes[pane].editing_path = true;
-                let tab = self.panes[pane].tab();
-                let path = tab
-                    .remote
-                    .as_ref()
-                    .map(|remote| remote.directory.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| files::compact_path(&tab.path, Some(&self.home)));
+                let path = self.address_label(pane);
                 self.panes[pane].path_input.update(cx, |input, cx| {
                     input.set_text(path, cx);
                     input.select_contents(cx);
@@ -2423,9 +2446,7 @@ impl Rove {
             Command::Trash => {
                 self.begin_operation(crate::operations::OperationKind::Trash, window, cx)
             }
-            Command::Terminal => {
-                self.open_terminal(crate::terminal::TerminalLaunch::Shell, window, cx)
-            }
+            Command::Terminal => self.toggle_terminal(window, cx),
             Command::Git => self.open_git(window, cx),
             Command::Codex => self.open_ai(window, cx),
             Command::ClaudeTask => self.open_claude_task(window, cx),

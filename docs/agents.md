@@ -12,7 +12,9 @@ Install the CLI for each provider you intend to use and sign in through that CLI
 2. Open **Agents** with `⌘⇧A`. Press `⌘N` for a new task. Check the context paths in the draft. To change them, return to the files, change your selection, reopen Agents and press `⌘N`.
 3. Choose Codex or Claude. **View → New Claude task** and the command palette (`⌘K`) can open a Claude draft directly.
 4. Type a request or use **Review**, **Explain** or **Add tests** to insert an editable prompt. The **Review** starter asks for a review in the prompt. For enforced read-only access choose the **Review only** workflow.
-5. Press `⌘Enter` or click **Run** to submit. If the queue is paused or full of active jobs, the control may say **Queue**.
+5. Press `⌘Enter` or click **Run** to prepare a local working copy. If the queue is paused or full of active jobs, the control may say **Queue**.
+
+6. Check the included and skipped paths before approving the first run. **Original ↔ Copy** lets you inspect the complete working copy. A change to the prepared copy can prevent launch. Check the selection again if this happens.
 
 For a first task, select a single source file and try **Explain**. Review the paths, edit the request and send it when ready. An ordinary follow-up uses the selected task's working copy and conversation.
 
@@ -85,6 +87,8 @@ Rove checks that the snapshot still matches the reviewed changes. The handoff ca
 
 Rove records a baseline and makes a working copy for each new task. When an agent finishes, its process stops. Rove computes changes from the files independently of the provider's activity log. **Original ↔ Copy** opens the source on the left and the working copy on the right. Use **Refresh diff** after editing the copy by hand.
 
+When reopening a result from history, select the files and hunks to apply again. This avoids applying changes that you excluded in an earlier review.
+
 1. Open **Files**. Choose a file with the arrows, toggle its mark with `Space` and open the diff with `Enter`.
 2. When **Hunk** appears in **Diff**, use `←` and `→` to select a hunk and `Space` to include or exclude it.
 3. Check all marked files. **Apply selection** or `⌘⇧Enter` applies the selected hunks **and all other marked files**. The shortcut works outside a text field in Files or Diff.
@@ -101,7 +105,7 @@ If more than one open result targets the same source path, the panel shows an ov
 
 The context paths identify the files and folders available to the task. Providers can receive instructions, file contents and model output. In a workflow or handoff, this can include output from another provider. Review the paths and the recipient list before sending. Treat files and responses from others as untrusted.
 
-Rove snapshots ordinary local folders and Git projects. It creates no branches or Git worktrees. It checks both the selected root and its resolved path for private locations. It skips common credential locations, `.env` files, `.git`, build caches, Rove recovery directories (including SFTP and rename staging) and the agent's temporary directory. These exclusions depend on names. **Review the selection for secrets in other files.** Symlinks are copied as links.
+Rove snapshots ordinary local folders and Git projects. It creates no branches or Git worktrees. It checks both the selected root and its resolved path for private locations. It also blocks version control metadata as the root of a task. It skips common credential locations, `.env` files, `.git`, build caches, Rove recovery directories (including SFTP and rename staging) and the agent's temporary directory. These exclusions depend on names. **Review the selection for secrets in other files.** Symlinks are copied as links.
 
 | Limit | Value |
 | --- | --- |

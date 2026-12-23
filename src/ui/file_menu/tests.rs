@@ -1,5 +1,6 @@
 use super::{
-    Choice, Command, Hit, Location, Options, Scope, Shortcuts, common, panels, target_scope,
+    Choice, Command, CommandContext, Hit, Location, Options, Scope, Shortcuts, common, panels,
+    target_scope,
 };
 use crate::shortcuts::Shortcut;
 use Location::*;
@@ -8,8 +9,7 @@ use gpui::Keystroke;
 fn menu(here: Location, there: Location) -> Options {
     Options {
         scope: Scope::Item,
-        here,
-        there,
+        context: CommandContext::panes(here, there),
         directory: false,
         archive: false,
         symlink: false,
@@ -18,8 +18,6 @@ fn menu(here: Location, there: Location) -> Options {
         peek: false,
         can_mark: false,
         parent: Some(panels::PARENT_FOLDER.get()),
-        available: true,
-        writable_target: true,
     }
 }
 
@@ -146,4 +144,37 @@ fn single_group_and_remote_capabilities_are_kept_separate() {
             &Keystroke::parse("secondary-i").unwrap(),
             &Shortcuts::default()
         )));
+}
+
+#[test]
+fn menu_follows_the_transfer_and_busy_context_of_the_function_bar() {
+    for source in [Local, Remote, Archive] {
+        for target in [Local, Remote, Archive] {
+            let mut item = menu(source, target);
+            for ready in [true, false] {
+                item.context.target_ready = ready;
+                for action in [Shortcut::Copy, Shortcut::Move] {
+                    assert_eq!(
+                        has(item, action.command().unwrap()),
+                        action.context_label(item.context).is_some()
+                    );
+                }
+            }
+        }
+    }
+    let mut group = menu(Local, Local);
+    group.scope = Scope::Marked;
+    group.context.writing = true;
+    assert!(!has(group, Command::BulkRename));
+    assert!(!has(group, Command::Organize));
+    assert!(has(group, Command::Copy));
+    let mut folder = menu(Remote, Local);
+    folder.scope = Scope::Directory;
+    let terminal = folder
+        .rows()
+        .into_iter()
+        .find(|r| r.choice == Choice::Run(Command::Terminal))
+        .unwrap();
+    assert_eq!(terminal.label, crate::tr::ssh::COMMAND.get());
+    assert!(terminal.matches(&Keystroke::parse("ctrl-`").unwrap(), &Shortcuts::default()));
 }

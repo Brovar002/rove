@@ -143,7 +143,9 @@ impl Rove {
             Some(
                 cx.subscribe_in(&view, window, |this, _, event, w, cx| match event {
                     DuplicateEvent::Changed(batch) => {
-                        this.undo.push(batch.take());
+                        if let Err(message) = this.undo.push(batch.take(), false) {
+                            this.status = Some(message.into());
+                        }
                         for i in 0..2 {
                             let tab = this.panes[i].tab();
                             if tab.archive.is_none() && tab.remote.is_none() {
@@ -319,23 +321,10 @@ impl Rove {
                 client: remote.client(),
             };
             cx.new(|cx| {
-                FolderCompare::new_remote(
-                    roots,
-                    side,
-                    self.show_hidden,
-                    sync.then_some(self.active),
-                    cx,
-                )
+                FolderCompare::new_remote(roots, side, self.show_hidden, self.active, sync, cx)
             })
         } else {
-            let [left, right] = roots;
-            cx.new(|cx| {
-                if sync {
-                    FolderCompare::new_sync(left, right, self.show_hidden, cx)
-                } else {
-                    FolderCompare::new(left, right, self.show_hidden, cx)
-                }
-            })
+            cx.new(|cx| FolderCompare::new_local(roots, self.show_hidden, self.active, sync, cx))
         };
         self.tools.subscription = Some(cx.subscribe_in(
             &compare,

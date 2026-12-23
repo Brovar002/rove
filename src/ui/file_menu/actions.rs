@@ -1,8 +1,10 @@
 //! Channel-specific capabilities and the shortcuts that are actually active.
 use super::*;
 
-#[derive(Default)]
-struct Rows(Vec<Row>);
+struct Rows {
+    items: Vec<Row>,
+    context: CommandContext,
+}
 
 impl Rows {
     fn add(
@@ -13,9 +15,15 @@ impl Rows {
         label: &'static str,
         hint: &'static str,
     ) {
-        self.0.push(Row {
+        let choice = choice.into();
+        if let Choice::Run(cmd) = choice
+            && self.context.check(cmd).is_err()
+        {
+            return;
+        }
+        self.items.push(Row {
             group,
-            choice: choice.into(),
+            choice,
             icon,
             label,
             hint,
@@ -27,15 +35,19 @@ impl Options {
     pub(super) fn rows(self) -> Vec<Row> {
         use Command::*;
         use Location::*;
-        let mut rows = Rows::default();
-        let local = self.here == Local;
+        let mut rows = Rows {
+            items: Vec::new(),
+            context: self.context,
+        };
+        let CommandContext { here, there, .. } = self.context;
+        let local = here == Local;
         if matches!(self.scope, Scope::Directory | Scope::Parent) {
             if self.scope == Scope::Parent
                 && let Some(label) = self.parent
             {
                 rows.add(0, Parent, Icon::Parent, label, hotkey!(primary, "↑"));
             }
-            if self.available && self.here != Archive {
+            if self.context.source_ready && here != Archive {
                 rows.add(
                     1,
                     CreateDirectory,
@@ -61,7 +73,7 @@ impl Options {
                     words::COPY_FOLDER.get(),
                     "",
                 );
-                if self.available {
+                if self.context.source_ready {
                     rows.add(
                         2,
                         Choice::RevealFolder,
@@ -69,14 +81,16 @@ impl Options {
                         panels::SHOW_IN_FINDER.get(),
                         "",
                     );
-                    rows.add(
-                        2,
-                        Terminal,
-                        Icon::Terminal,
-                        common::TERMINAL.get(),
-                        "Ctrl \u{60}",
-                    );
                 }
+            }
+            if here != Archive && self.context.source_ready {
+                rows.add(
+                    2,
+                    Terminal,
+                    Icon::Terminal,
+                    self.context.label(Terminal, common::TERMINAL).get(),
+                    "Ctrl `",
+                );
             }
             if self.can_mark {
                 rows.add(
@@ -105,7 +119,7 @@ impl Options {
                 common::REFRESH.get(),
                 hotkey!(primary, "R"),
             );
-            if self.here == Remote {
+            if here == Remote {
                 rows.add(
                     4,
                     Disconnect,
@@ -114,12 +128,12 @@ impl Options {
                     "",
                 );
             }
-            return rows.0;
+            return rows.items;
         }
 
         let single = self.scope == Scope::Item;
         if single {
-            if local || self.directory && !(self.here == Remote && self.symlink) {
+            if local || self.directory && !(here == Remote && self.symlink) {
                 rows.add(
                     0,
                     Open,
@@ -138,7 +152,7 @@ impl Options {
             }
             if self.directory && local {
                 rows.add(0, Choice::OpenTab, Icon::Plus, words::OPEN_TAB.get(), "");
-                if self.there == Local {
+                if there == Local {
                     rows.add(
                         0,
                         Choice::OpenOther,
@@ -149,8 +163,7 @@ impl Options {
                 }
             }
             if !self.directory
-                && (self.here != Remote
-                    || !self.symlink && self.size <= crate::sftp::MAX_PREVIEW_BYTES)
+                && (here != Remote || !self.symlink && self.size <= crate::sftp::MAX_PREVIEW_BYTES)
             {
                 rows.add(
                     0,
@@ -160,7 +173,7 @@ impl Options {
                     "F3",
                 );
             }
-            if self.here != Archive
+            if here != Archive
                 && !self.directory
                 && !self.symlink
                 && !self.archive
@@ -183,22 +196,13 @@ impl Options {
             }
         }
 
-        if self.writable_target {
-            let transfer = match (self.here, self.there) {
-                (Local, Local) => Some(panels::COPY_TO_PANE.get()),
-                (Local, Remote) => Some(crate::tr::shortcuts::UPLOAD.get()),
-                (Remote, Local) => Some(crate::tr::shortcuts::DOWNLOAD.get()),
-                (Archive, Local) => Some(common::EXTRACT.get()),
-                _ => None,
-            };
-            if let Some(label) = transfer {
-                rows.add(1, Copy, Icon::Copy, label, "F5");
+        if self.context.target_ready {
+            if let Some(label) = self.context.copy_label() {
+                rows.add(1, Copy, Icon::Copy, label.get(), "F5");
             }
-            if local && self.there == Local {
-                rows.add(1, Move, Icon::Move, panels::MOVE_TO_PANE.get(), "F6");
-            }
+            rows.add(1, Move, Icon::Move, panels::MOVE_TO_PANE.get(), "F6");
         }
-        if local || (single && self.here == Remote) {
+        if local || (single && here == Remote) {
             rows.add(
                 1,
                 if single { Rename } else { BulkRename },
@@ -224,7 +228,7 @@ impl Options {
                 hotkey!(shift, "O"),
             );
         }
-        if single && self.here == Remote && !self.symlink {
+        if single && here == Remote && !self.symlink {
             rows.add(
                 1,
                 Permissions,
@@ -263,7 +267,7 @@ impl Options {
                 2,
                 CopyPath,
                 Icon::Link,
-                if self.here == Remote {
+                if here == Remote {
                     words::COPY_ADDRESS.get()
                 } else {
                     panels::COPY_PATH.get()
@@ -283,7 +287,7 @@ impl Options {
                 hotkey!(alt, "A"),
             );
         }
-        if local || self.here == Remote {
+        if local || here == Remote {
             let label = if local {
                 panels::TRASH_MENU.get()
             } else {
@@ -291,7 +295,7 @@ impl Options {
             };
             rows.add(4, Trash, Icon::Trash, label, hotkey!(primary, "⌫"));
         }
-        rows.0
+        rows.items
     }
 }
 

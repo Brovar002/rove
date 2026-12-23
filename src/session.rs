@@ -296,6 +296,7 @@ pub struct SessionWriter {
 enum WriterMessage {
     Store(Box<SessionState>),
     Flush(mpsc::Sender<io::Result<()>>),
+    Discard,
     Shutdown,
 }
 
@@ -305,13 +306,18 @@ impl SessionWriter {
     }
 
     pub fn at(path: PathBuf) -> Self {
+        let initial = load_from(&path);
+        Self::with_initial(path, initial)
+    }
+
+    pub(crate) fn with_initial(path: PathBuf, initial: SessionState) -> Self {
         let (sender, receiver) = mpsc::channel();
         let error = Arc::new(Mutex::new(None));
         let worker_error = Arc::clone(&error);
         match thread::Builder::new()
             .name("rove-session".into())
             .spawn(move || {
-                run_writer(path, receiver, worker_error);
+                run_writer(path, initial, receiver, worker_error);
             }) {
             Ok(worker) => Self {
                 sender: Some(sender),
@@ -346,6 +352,12 @@ impl SessionWriter {
                 crate::tr::session::WRITER_STOPPED.get(),
             )
         })?
+    }
+
+    /// Only after the user chose to leave a failed session save behind.
+    /// Shutdown and Drop must not retry a discarded snapshot.
+    pub(crate) fn discard_pending(&self) {
+        let _ = self.send(WriterMessage::Discard);
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -400,6 +412,7 @@ impl Drop for SessionWriter {
 
 fn run_writer(
     path: PathBuf,
+    mut baseline: SessionState,
     receiver: mpsc::Receiver<WriterMessage>,
     error: Arc<Mutex<Option<String>>>,
 ) {
@@ -418,17 +431,21 @@ fn run_writer(
                 pending = Some(*state);
                 debounce = true;
             }
+            Ok(WriterMessage::Discard) => {
+                pending = None;
+                debounce = false;
+            }
             Ok(WriterMessage::Flush(reply)) => {
-                let result = persist_pending(&path, &mut pending, &error);
+                let result = persist_pending(&path, &mut baseline, &mut pending, &error);
                 let _ = reply.send(result);
                 debounce = false;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = persist_pending(&path, &mut pending, &error);
+                let _ = persist_pending(&path, &mut baseline, &mut pending, &error);
                 debounce = false;
             }
             Ok(WriterMessage::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = persist_pending(&path, &mut pending, &error);
+                let _ = persist_pending(&path, &mut baseline, &mut pending, &error);
                 return;
             }
         }
@@ -437,18 +454,22 @@ fn run_writer(
 
 fn persist_pending(
     path: &Path,
+    baseline: &mut SessionState,
     pending: &mut Option<SessionState>,
     error: &Mutex<Option<String>>,
 ) -> io::Result<()> {
     let Some(state) = pending.as_ref() else {
         return Ok(());
     };
-    let result = save_to(path, state);
+    let result = save_to(path, baseline, state);
     *error
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         result.as_ref().err().map(ToString::to_string);
     if result.is_ok() {
+        // Keep this window's submitted snapshot as the baseline. Adopting
+        // merged disk fields here would undo them on the next autosave.
+        *baseline = state.clone();
         *pending = None;
     }
     result
@@ -491,18 +512,37 @@ fn read_state(path: &Path) -> io::Result<SessionState> {
     Ok(state)
 }
 
-/// Write a complete replacement next to the destination before an atomic rename.
-pub fn save_to(path: &Path, state: &SessionState) -> io::Result<()> {
+/// Merge only preferences actually edited in this window. A concurrent edit
+/// to the same preference needs review rather than silently dropping a list.
+fn merge_preferences(previous: &Places, current: &Places, next: &mut Places) -> io::Result<()> {
+    macro_rules! field {
+        ($name:ident) => {
+            if next.$name == previous.$name {
+                next.$name.clone_from(&current.$name);
+            } else if current.$name != previous.$name && next.$name != current.$name {
+                return Err(io::Error::other(crate::tr::review::SESSION_CONFLICT.get()));
+            }
+        };
+    }
+    field!(theme);
+    field!(density);
+    field!(icons);
+    field!(function_bar);
+    field!(shortcuts);
+    field!(automation);
+    field!(language);
+    field!(flows);
+    field!(favorites);
+    field!(workspaces);
+    field!(rename_presets);
+    field!(organize_presets);
+    field!(sftp_profiles);
+    Ok(())
+}
+
+fn save_to(path: &Path, baseline: &SessionState, state: &SessionState) -> io::Result<()> {
     let mut state = state.clone();
     state.validate();
-    let bytes = serde_json::to_vec_pretty(&state)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if bytes.len() as u64 > MAX_STATE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            crate::tr::session::DATA_TOO_LARGE.get(),
-        ));
-    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -516,6 +556,28 @@ pub fn save_to(path: &Path, state: &SessionState) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(parent)?;
+    // A rename changes the session inode. Serialize the entire read/merge/
+    // publish cycle on the stable parent descriptor shared by both processes.
+    let directory = fs::File::open(parent)?;
+    directory.lock()?;
+    match read_state(path) {
+        Ok(current) => {
+            merge_preferences(&baseline.places, &current.places, &mut state.places)?;
+            if state.show_hidden == baseline.show_hidden {
+                state.show_hidden = current.show_hidden;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let bytes = serde_json::to_vec_pretty(&state)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::tr::session::DATA_TOO_LARGE.get(),
+        ));
+    }
     let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(".session-{}-{sequence}.tmp", std::process::id()));
     let mut file = OpenOptions::new()
@@ -660,7 +722,7 @@ mod tests {
         });
         for lang in [Language::Ru, Language::En] {
             state.places.language = lang;
-            save_to(&fixture.path(), &state).unwrap();
+            save_to(&fixture.path(), &load_from(&fixture.path()), &state).unwrap();
             assert_eq!(load_from(&fixture.path()).places, state.places);
         }
     }
@@ -763,13 +825,13 @@ mod tests {
         state.panes[0].tabs[0].sort = SavedSort::Modified;
         state.panes[0].tabs[0].descending = true;
         state.terminal_height = Some(180.0);
-        save_to(&fixture.path(), &state).unwrap();
+        save_to(&fixture.path(), &load_from(&fixture.path()), &state).unwrap();
         let restored = load_from(&fixture.path());
         assert_eq!(restored.panes[0].tabs[0].path, state.panes[0].tabs[0].path);
         assert_eq!(restored.panes[0].tabs[0].sort, SavedSort::Modified);
         assert!(restored.panes[0].tabs[0].descending);
         state.show_hidden = true;
-        save_to(&fixture.path(), &state).unwrap();
+        save_to(&fixture.path(), &load_from(&fixture.path()), &state).unwrap();
         assert!(load_from(&fixture.path()).show_hidden);
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
     }
@@ -797,5 +859,58 @@ mod tests {
         writer.store(SessionState::default()).unwrap();
         assert!(writer.flush().is_err());
         assert!(writer.last_error().is_some());
+    }
+
+    #[test]
+    fn stale_window_keeps_new_favorites_across_repeated_saves() {
+        let temp = Fixture::new();
+        let path = temp.path();
+        let first = SessionWriter::at(path.clone());
+        let second = SessionWriter::at(path.clone());
+        let mut a = SessionState::default();
+        let mut b = a.clone();
+        a.places.favorites.push(Bookmark(PathBuf::from("/demo")));
+        first.store(a.clone()).unwrap();
+        first.flush().unwrap();
+        for pane in [1, 0] {
+            b.active_pane = pane;
+            b.places.icons = false;
+            second.store(b.clone()).unwrap();
+            second.flush().unwrap();
+            let saved = load_from(&path);
+            assert_eq!(saved.places.favorites, a.places.favorites);
+            assert!(!saved.places.icons);
+            assert_eq!(saved.active_pane, pane);
+        }
+        b.places
+            .favorites
+            .push(Bookmark(PathBuf::from("/different")));
+        second.store(b).unwrap();
+        assert!(second.flush().is_err());
+        assert_eq!(load_from(&path).places.favorites, a.places.favorites);
+        // Cancelling the quit prompt leaves the conflict pending.
+        assert!(second.flush().is_err());
+        second.discard_pending();
+        second.flush().unwrap();
+        drop(second);
+        assert_eq!(load_from(&path).places.favorites, a.places.favorites);
+    }
+
+    #[test]
+    fn concurrent_windows_do_not_lose_independent_settings() {
+        let temp = Fixture::new();
+        let path = temp.path();
+        let base = SessionState::default();
+        let mut a = base.clone();
+        a.places.icons = false;
+        let mut b = base.clone();
+        b.places.favorites.push(Bookmark("/other".into()));
+        thread::scope(|s| {
+            s.spawn(|| save_to(&path, &base, &a).unwrap());
+            s.spawn(|| save_to(&path, &base, &b).unwrap());
+        });
+        let saved = load_from(&path);
+        assert_eq!(saved.places.favorites, b.places.favorites);
+        assert!(!saved.places.icons);
     }
 }

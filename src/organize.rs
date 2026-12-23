@@ -129,8 +129,8 @@ pub(crate) struct Organizer {
     plan: Option<Arc<engine::Plan>>,
     marks: Vec<bool>,
     // Sort order and filters can change between edits. Preserve explicit
-    // exclusions by filename, never by the old position in a previous plan.
-    excluded: std::collections::HashSet<String>,
+    // exclusions by path, never by a display name or previous row number.
+    excluded: std::collections::HashSet<PathBuf>,
     marked: usize,
     fallback: usize,
     lines: Vec<Line>,
@@ -190,7 +190,7 @@ impl Organizer {
                     match event {
                         InputEvent::Changed(_) if i < 2 => {
                             view.layout = None;
-                            view.refresh(cx);
+                            view.refresh(false, cx);
                         }
                         InputEvent::Changed(_) => {
                             view.save_error = false;
@@ -233,7 +233,7 @@ impl Organizer {
             applying: false,
             focus_list: false,
         };
-        view.refresh(cx);
+        view.refresh(false, cx);
         view
     }
 
@@ -251,7 +251,7 @@ impl Organizer {
         self.applying
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    fn refresh(&mut self, reload: bool, cx: &mut Context<Self>) {
         self.cancel();
         let token = Arc::new(AtomicBool::new(false));
         self.pending = token.clone();
@@ -276,14 +276,25 @@ impl Organizer {
             let cancel = token.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { engine::preview(&entries, &root, &pattern, &mask, &cancel) })
+                .spawn(async move {
+                    let entries: Arc<[FileEntry]> = if reload {
+                        engine::refresh_selected(&entries, &root)?.into()
+                    } else {
+                        entries
+                    };
+                    let plan = engine::preview(&entries, &root, &pattern, &mask, &cancel)?;
+                    Ok::<_, String>((entries, plan))
+                })
                 .await;
             let _ = entity.update(cx, |view, cx| {
                 if !Arc::ptr_eq(&view.pending, &token) || token.load(Ordering::Acquire) {
                     return;
                 }
                 match result {
-                    Ok(plan) => view.replace(plan),
+                    Ok((entries, plan)) => {
+                        view.entries = entries;
+                        view.replace(plan);
+                    }
                     Err(message) => view.error = Some(message),
                 }
                 cx.notify();
@@ -306,7 +317,7 @@ impl Organizer {
                 self.positions.push(self.lines.len());
                 self.lines.push(Line::File(first + offset));
                 self.marks
-                    .push(row.problem.is_none() && !self.excluded.contains(&row.source));
+                    .push(row.problem.is_none() && !self.excluded.contains(&row.path));
             }
             first = end;
         }
@@ -342,11 +353,11 @@ impl Organizer {
                 continue;
             }
             if mark {
-                self.excluded.remove(&row.source);
+                self.excluded.remove(&row.path);
                 self.marked += 1;
                 self.fallback += usize::from(row.fallback);
             } else {
-                self.excluded.insert(row.source.clone());
+                self.excluded.insert(row.path.clone());
                 self.marked -= 1;
                 self.fallback -= usize::from(row.fallback);
             }
@@ -394,7 +405,7 @@ impl Organizer {
         }
         self.focus_handle.focus(window);
         self.popup = Popup::None;
-        self.refresh(cx);
+        self.refresh(false, cx);
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -492,7 +503,7 @@ impl Organizer {
         }
         match action {
             Close | Remove => return,
-            Refresh => self.refresh(cx),
+            Refresh => self.refresh(true, cx),
             Choose(layout) => {
                 self.layout = Some(layout);
                 self.set_fields(layout.values(), window, cx);
@@ -546,7 +557,7 @@ impl Organizer {
                     .scroll_to_item(self.rule_cursor, ScrollStrategy::Center);
             }
             Enter => self.fields[0].read(cx).focus_handle.focus(window),
-            Review if self.error.is_some() => self.refresh(cx),
+            Review if self.error.is_some() => self.refresh(true, cx),
             Review if self.marked > 0 => {
                 self.popup = Popup::Confirm;
                 self.focus_handle.focus(window);

@@ -176,6 +176,12 @@ pub(super) struct Wire {
     closed: bool,
     cleanup_until: Option<Instant>,
     supports_fsync: bool,
+    #[cfg(test)]
+    pub(super) lose_mutation_reply: bool,
+    #[cfg(test)]
+    reads: usize,
+    #[cfg(test)]
+    pub(super) reads_at_rename: Vec<usize>,
 }
 
 impl Drop for Wire {
@@ -198,6 +204,12 @@ impl Wire {
             closed: false,
             cleanup_until: None,
             supports_fsync: false,
+            #[cfg(test)]
+            lose_mutation_reply: false,
+            #[cfg(test)]
+            reads: 0,
+            #[cfg(test)]
+            reads_at_rename: Vec::new(),
         };
         nonblocking(wire.input.as_raw_fd())?;
         nonblocking(wire.output.as_raw_fd())?;
@@ -361,9 +373,17 @@ impl Wire {
         } else {
             REQUEST_TIME
         };
-        let mut deadline = self
-            .cleanup_until
-            .unwrap_or_else(|| Instant::now() + timeout);
+        // The cleanup budget controls admission, never an in-flight frame.
+        // Drain a submitted request under its own timeout. Always release
+        // handles, including when a long verification ran out of budget.
+        let now = Instant::now();
+        if message.0[4] != CLOSE && self.cleanup_until.is_some_and(|until| now >= until) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                crate::tr::sftp::REQUEST_TIMEOUT.get(),
+            ));
+        }
+        let mut deadline = now + timeout;
         let result = (|| {
             let mut data = message.0.as_slice();
             while !data.is_empty() {
@@ -427,6 +447,12 @@ impl Wire {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let mut reply = self.exchange(message, id, cancel)?;
+        #[cfg(test)]
+        match kind {
+            READ => self.reads += 1,
+            RENAME => self.reads_at_rename.push(self.reads),
+            _ => {}
+        }
         let tag = reply.take(1)?[0];
         if reply.u32()? != id {
             self.stop();
@@ -607,11 +633,40 @@ impl Wire {
         }
     }
     pub fn mkdir(&mut self, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
+        self.mkdir_checked(path, cancel, |_| Ok(()))
+    }
+
+    pub fn mkdir_checked(
+        &mut self,
+        path: &Path,
+        cancel: &AtomicBool,
+        check_parent: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.check_absent(path, cancel)?;
+        check_parent(self)?;
         let mut message = Message::path(MKDIR, path);
         message.u32(PERMISSIONS);
         message.u32(0o700);
-        self.request(message, STATUS, cancel).map(|_| ())
+        self.mutation(message, cancel)
+    }
+
+    fn mutation(&mut self, message: Message, cancel: &AtomicBool) -> io::Result<()> {
+        // Cancellation before dispatch is definite. A lost or malformed
+        // response after dispatch cannot establish that the server did nothing.
+        check(cancel)?;
+        let result = self.request(message, STATUS, cancel);
+        #[cfg(test)]
+        if self.lose_mutation_reply && result.is_ok() {
+            self.stop();
+            cancel.store(true, Ordering::Release);
+            return Err(super::unconfirmed());
+        }
+        match result {
+            Err(error) if self.closed || error.kind() == io::ErrorKind::InvalidData => {
+                Err(super::unconfirmed())
+            }
+            other => other.map(|_| ()),
+        }
     }
     pub fn rename(
         &mut self,
@@ -634,7 +689,7 @@ impl Wire {
         check_source(self)?;
         let mut message = Message::path(RENAME, source);
         message.string(destination.as_os_str().as_bytes());
-        self.request(message, STATUS, cancel).map(|_| ())
+        self.mutation(message, cancel)
     }
     pub fn discard(&mut self, path: &Path, directory: bool) -> io::Result<()> {
         self.request(
@@ -675,5 +730,35 @@ impl Wire {
         let mut message = Message::at(WRITE, handle, offset);
         message.string(bytes);
         self.request(message, STATUS, cancel).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sftp::tests::Fixture;
+
+    #[test]
+    fn expired_cleanup_releases_handles_and_preserves_channel_and_staging() {
+        let f = Fixture::new();
+        let file = f.0.join("remote/file");
+        std::fs::write(&file, b"preserve").unwrap();
+        let session = f.session();
+        let mut wire = session.lock(&CLEANUP).unwrap();
+        let handle = wire.open(&file, false, false, &CLEANUP).unwrap();
+        wire.cleanup(|wire| {
+            wire.cleanup_until = Some(Instant::now());
+            assert_eq!(
+                wire.read(&handle, 0, &CLEANUP).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            wire.close(&handle).unwrap();
+            assert_eq!(
+                wire.discard(&file, false).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        });
+        assert!(wire.alive());
+        assert_eq!(wire.stat(&file, &CLEANUP).unwrap().size, Some(8));
     }
 }

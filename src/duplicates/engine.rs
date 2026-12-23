@@ -33,8 +33,92 @@ struct Stamp {
     changed: (i64, i64),
 }
 
+// Do not descend into opaque application and document packages, including
+// packages that are incomplete or not yet registered with Launch Services.
+#[cfg(target_os = "macos")]
+fn package(path: &Path) -> bool {
+    use objc2_foundation::{NSURL, NSURLIsPackageKey};
+    if path.extension().is_some_and(|ext| {
+        [
+            "app",
+            "photoslibrary",
+            "photolibrary",
+            "bundle",
+            "framework",
+            "plugin",
+            "pages",
+            "numbers",
+            "key",
+            "rtfd",
+            "xcodeproj",
+            "xcworkspace",
+            "pkg",
+            "sparsebundle",
+            "appex",
+        ]
+        .iter()
+        .any(|suffix| ext.as_bytes().eq_ignore_ascii_case(suffix.as_bytes()))
+    }) {
+        return true;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let Some(url) = NSURL::from_directory_path(path) else {
+            return true;
+        };
+        let mut value = None;
+        // SAFETY: NSURLIsPackageKey returns an NSNumber and the resource
+        // value is retained until after the boolValue message.
+        unsafe {
+            if url
+                .getResourceValue_forKey_error(&mut value, NSURLIsPackageKey)
+                .is_err()
+            {
+                return true;
+            }
+            value.is_none_or(|number| objc2::msg_send![&*number, boolValue])
+        }
+    })
+}
+#[cfg(not(target_os = "macos"))]
+fn package(_: &Path) -> bool {
+    false
+}
+
+#[derive(Debug)]
+struct UncheckedFork;
+impl std::fmt::Display for UncheckedFork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::tr::review::FORK_SKIPPED.get())
+    }
+}
+impl std::error::Error for UncheckedFork {}
+
+#[cfg(target_os = "macos")]
+fn check_resource_fork(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a zero-size query needs no buffer. Inspect the same open
+    // file we compare, including during the last check before Trash.
+    let len = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"com.apple.ResourceFork".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        )
+    };
+    if len == 0 || (len < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR)) {
+        Ok(())
+    } else {
+        Err(io::Error::other(UncheckedFork))
+    }
+}
+
 impl Stamp {
     fn matches(self, file: &File) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        check_resource_fork(file)?;
         let m = file.metadata()?;
         if m.is_file()
             && m.nlink() == 1
@@ -173,6 +257,7 @@ pub(super) struct Progress {
     pub total: usize,
     pub files: usize,
     pub skipped: usize,
+    pub resource_forks: usize,
     pub limited: bool,
 }
 
@@ -244,7 +329,7 @@ impl Scanner<'_> {
             }
             let child_path = path.join(name);
             if mode == libc::S_IFDIR {
-                if depth >= MAX_DEPTH {
+                if depth >= MAX_DEPTH || package(&child_path) {
                     self.progress.skipped += 1;
                 } else {
                     let descend = fs::open_at(dir, &name_c, libc::O_RDONLY | libc::O_DIRECTORY, 0)
@@ -308,7 +393,15 @@ impl Scanner<'_> {
                     .entry((item.stamp.size, hash))
                     .or_default()
                     .push(item),
-                Err(_) => self.progress.skipped += 1,
+                Err(error) => {
+                    if error
+                        .get_ref()
+                        .is_some_and(|inner| inner.is::<UncheckedFork>())
+                    {
+                        self.progress.resource_forks += 1;
+                    }
+                    self.progress.skipped += 1;
+                }
             }
             self.progress.done += 1;
         }
@@ -378,6 +471,9 @@ pub(super) fn scan(
     let dir = open_folder(root)?;
     let parent = id_of(&dir)?;
     let root = root.canonicalize()?;
+    if root.ancestors().any(package) {
+        return Err(io::Error::other(crate::tr::review::PACKAGE_ROOT.get()));
+    }
     if root.iter().any(protected) {
         return Err(io::Error::other(tr::RESERVED.get()));
     }

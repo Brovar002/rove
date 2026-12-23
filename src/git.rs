@@ -354,7 +354,7 @@ fn read_status(folder: &Path, cancel: &AtomicBool) -> Option<(Marks, Option<Stri
                     "-z",
                     "--no-renames",
                     untracked,
-                    "--ignore-submodules=all",
+                    "--ignore-submodules=dirty",
                     "--",
                 ])
                 .arg(if relative.as_os_str().is_empty() {

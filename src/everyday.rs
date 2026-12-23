@@ -22,7 +22,7 @@ pub(crate) struct RenameDraft {
 }
 
 impl Rove {
-    pub fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+    pub fn copy_selection(&mut self, cut: bool, _window: &Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
         let source_ids = if cut {
             match crate::workflow::selected_ids(self.panes[self.active].tab(), &paths) {
@@ -37,7 +37,14 @@ impl Rove {
             None
         };
         #[cfg(target_os = "linux")]
-        self.queue_clipboard(crate::file_clipboard::Request::Write(paths, source_ids), cx);
+        {
+            // GPUI does not expose a raw display handle on its X11 backend.
+            if cx.compositor_name() == "Wayland" && self.file_clipboard.wayland.is_none() {
+                self.file_clipboard.wayland =
+                    crate::platform::clipboard::wayland::Clipboard::new(_window);
+            }
+            self.queue_clipboard(crate::file_clipboard::Request::Write(paths, source_ids), cx);
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -90,6 +97,7 @@ impl Rove {
     #[cfg(target_os = "linux")]
     fn process_clipboard(&mut self, cx: &mut Context<Self>) {
         use crate::file_clipboard::Completion;
+        self.pump_clipboard(cx);
         let Some(work) = self.file_clipboard.next_work() else {
             return;
         };
@@ -100,6 +108,7 @@ impl Rove {
                 if this.quitting {
                     return;
                 }
+                this.pump_clipboard(cx);
                 match this.file_clipboard.complete(result) {
                     Completion::Notice(text) => this.status = Some(text),
                     Completion::Transfer(paste, path, id) => {
@@ -115,6 +124,35 @@ impl Rove {
                 this.process_clipboard(cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pump_clipboard(&mut self, cx: &mut Context<Self>) {
+        let board = &mut self.file_clipboard;
+        if !board.wayland.as_mut().is_some_and(|wl| wl.pump(cx)) || board.pumping {
+            return;
+        }
+        board.pumping = true;
+        cx.spawn(async move |view, cx| {
+            loop {
+                gpui::Timer::after(std::time::Duration::from_millis(70)).await;
+                if !view
+                    .update(cx, |this, cx| {
+                        let board = &mut this.file_clipboard;
+                        board.pumping =
+                            !this.quitting && board.wayland.as_mut().is_some_and(|wl| wl.pump(cx));
+                        if !board.pumping && board.refresh() {
+                            cx.notify();
+                        }
+                        board.pumping
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -235,13 +273,10 @@ impl Rove {
                 };
                 match result {
                     Ok((target, journal)) => {
-                        if target != draft.source
-                            && let Some(previous) = &mut this.operation_snapshot
-                        {
-                            previous.can_undo = false;
-                        }
-                        this.undo.push(journal);
                         this.after_rename(&draft.source, &target, cx);
+                        if let Err(message) = this.undo.push(journal, false) {
+                            this.status = Some(message.into());
+                        }
                         if !this.has_conflict() {
                             this.focus.focus(window);
                         }

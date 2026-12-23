@@ -145,6 +145,7 @@ impl Rove {
         }
         let immediate_pause = matches!(action, FlowAction::Pause)
             && !task.preparing
+            && !task.record.needs_copy_review
             && task.record.phase == Phase::Queued;
         let flow = task.record.flow.as_mut().unwrap();
         if immediate_pause {
@@ -224,7 +225,8 @@ impl Rove {
             {
                 // Keep remaining edits available even if the last step only read the copy.
                 for row in &mut t.state.changes {
-                    row.selected = !t.record.review_only;
+                    row.selected =
+                        !t.record.review_only && t.record.review_origin == ReviewOrigin::Fresh;
                 }
                 if !review.changes.is_empty() && id == self.ai.current && !self.quitting {
                     self.preview_ai(id, "0".into(), cx);

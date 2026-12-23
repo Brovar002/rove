@@ -3,9 +3,9 @@
 use super::*;
 
 impl Workspace {
-    pub fn branch(&self, reviewed: &Review) -> io::Result<Self> {
+    pub fn branch(&self, reviewed: &Review, cancel: &AtomicBool) -> io::Result<Self> {
         let stale = || invalid(crate::tr::workspace::STALE_SHARED_DIFF.get());
-        let baseline = self.baseline_manifest()?;
+        let baseline = self.checked_baseline(cancel)?;
         let mut expected = baseline.clone();
         for change in &reviewed.changes {
             if baseline.get(&change.path) != change.before.as_ref() {
@@ -19,7 +19,7 @@ impl Workspace {
         }
         let work = self.working_directory()?;
         let mut exclusions = ExclusionSummary::default();
-        let actual = scan(&work, &[], &self.options, &mut exclusions, None)?;
+        let actual = scan(&work, &[], &self.options, &mut exclusions, None, cancel)?;
         if actual != expected {
             return Err(stale());
         }
@@ -39,8 +39,9 @@ impl Workspace {
                 &child_base,
                 &baseline,
                 &self.options,
+                cancel,
             )?;
-            copy_manifest(&work, &child_work, &actual, &self.options)?;
+            copy_manifest(&work, &child_work, &actual, &self.options, cancel)?;
             let ws = Self {
                 id: id.clone(),
                 task_dir: task_dir.clone(),
@@ -51,6 +52,7 @@ impl Workspace {
                 baseline_identity: child_base.identity()?,
                 working_identity: child_work.identity()?,
                 options: self.options.clone(),
+                included: IncludedPaths::new(actual.keys()),
                 exclusions,
             };
             let record = Record {
@@ -62,6 +64,7 @@ impl Workspace {
                     .collect(),
             };
             write_json(&root, "workspace.json", &record)?;
+            check_cancel(cancel)?;
             Ok(ws)
         };
         let result = make();
@@ -94,7 +97,7 @@ mod tests {
         fs::write(ws.working_root.join("a"), "parent").unwrap();
         fs::write(ws.working_root.join("new"), "added").unwrap();
         let review = ws.review().unwrap();
-        let child = ws.branch(&review).unwrap();
+        let child = ws.branch(&review, &AtomicBool::new(false)).unwrap();
         assert_ne!(ws.id, child.id);
         assert_eq!(
             fs::read_to_string(child.working_root.join("a")).unwrap(),
@@ -113,7 +116,7 @@ mod tests {
         );
         assert!(!source.join("new").exists());
         fs::write(ws.working_root.join("a"), "other").unwrap();
-        assert!(ws.branch(&review).is_err());
+        assert!(ws.branch(&review, &AtomicBool::new(false)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

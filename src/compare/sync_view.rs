@@ -19,6 +19,7 @@ impl Totals {
 pub(super) struct SyncView {
     plan: Arc<Plan>,
     marks: Vec<bool>,
+    confirming: bool,
     reverse_selection: Option<(Vec<bool>, usize)>,
     totals: Totals,
     cursor: usize,
@@ -34,9 +35,10 @@ impl SyncView {
             .as_mut()
             .and_then(|old| old.reverse_selection.take())
             .filter(|(marks, _)| marks.len() == plan.items.len())
-            .unwrap_or_else(|| (vec![true; plan.items.len()], 0));
+            .unwrap_or_else(|| (plan.initial_marks(), 0));
         let mut view = Self {
             marks,
+            confirming: false,
             reverse_selection: previous.map(|old| (old.marks, old.cursor)),
             plan: Arc::new(plan),
             totals: Totals::default(),
@@ -106,17 +108,6 @@ pub(super) fn requested_source(
 }
 
 impl FolderCompare {
-    pub fn new_sync(
-        left: PathBuf,
-        right: PathBuf,
-        show_hidden: bool,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut view = Self::new(left, right, show_hidden, cx);
-        view.pending_sync = Some(0);
-        view
-    }
-
     pub fn is_applying(&self) -> bool {
         self.sync
             .as_ref()
@@ -190,6 +181,12 @@ impl FolderCompare {
         {
             return;
         }
+        if !sync.confirming {
+            sync.confirming = true;
+            cx.notify();
+            return;
+        }
+        sync.confirming = false;
         sync.progress = Some(sync::Progress::default());
         let marks = sync.marks.clone();
         let plan = sync.plan.clone();
@@ -254,6 +251,15 @@ impl FolderCompare {
                 self.cancel_sync();
                 cx.notify();
             }
+            return;
+        }
+        if sync.confirming {
+            match key {
+                "escape" | "cmd-w" => sync.confirming = false,
+                "enter" => self.apply_sync(cx),
+                _ => return,
+            }
+            cx.notify();
             return;
         }
         if let Some(source) = requested_source(key, sync.plan.source, self.preparing) {
@@ -357,6 +363,8 @@ impl FolderCompare {
                 view.focus_handle.focus(window);
                 if view.preparing.is_none()
                     && let Some(sync) = &mut view.sync
+                    && !sync.confirming
+                    && sync.progress.is_none()
                 {
                     sync.toggle(index);
                     cx.notify();
@@ -426,26 +434,9 @@ impl FolderCompare {
                     columns,
                 ))
         };
-        let direction = |n: usize| {
-            button(
-                if n == 0 {
-                    "sync-to-right"
-                } else {
-                    "sync-to-left"
-                },
-                if n == 0 {
-                    crate::tr::compare::DIRECTION_RIGHT.get()
-                } else {
-                    crate::tr::compare::DIRECTION_LEFT.get()
-                },
-                source == n,
-            )
-            .when(busy, |v| v.opacity(0.5))
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.sync_key(if n == 0 { "right" } else { "left" }, 0, cx)
-            }))
-        };
-        div()
+        // The confirmation and the plan must share the same focus handle
+        // and action bindings, including Enter and Escape.
+        let root = div()
             .id("rove-sync")
             .size_full()
             .flex()
@@ -467,222 +458,278 @@ impl FolderCompare {
             )
             .on_action(
                 cx.listener(|view, _: &crate::app::Open, _, cx| view.sync_key("enter", 0, cx)),
-            )
-            .child(
-                div()
-                    .h(px(52.))
-                    .pl(px(crate::platform::TITLEBAR_INSET))
-                    .pr_3()
-                    .pb_2()
-                    .flex_none()
-                    .flex()
-                    .items_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(crate::tr::compare::SYNC_PLAN.get()),
-                    )
-                    .child(div().flex_1())
-                    .child(direction(0))
-                    .child(direction(1))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED))
-                            .child(crate::tr::compare::CHANGE_DIRECTION.get()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(60.))
-                    .flex()
-                    .items_center()
-                    .border_y_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(PANEL))
-                    .child(side(0))
-                    .child(
-                        div()
-                            .text_size(px(19.))
-                            .text_color(rgb(ACCENT))
-                            .child(if source == 0 { "→" } else { "←" }),
-                    )
-                    .child(side(1)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(32.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .text_size(px(11.))
-                            .child(if self.hidden {
-                                crate::tr::compare::FULL_TREE_NOTICE.get()
-                            } else {
-                                crate::tr::compare::VISIBLE_TREE_NOTICE.get()
-                            }),
-                    )
-                    .child(div().flex_1())
-                    .when(sync.plan.skipped > 0, |v| {
-                        v.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(GOLD))
-                                .child(crate::tr::compare::skipped(&sync.plan.skipped)),
+            );
+        if sync.confirming {
+            return root
+                .justify_center()
+                .px_4()
+                .gap_3()
+                .child(
+                    div()
+                        .text_color(rgb(GOLD))
+                        .child(crate::tr::review::SYNC_REVIEW.get()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .child(side(source))
+                        .child("→")
+                        .child(side(1 - source)),
+                )
+                .child(progress)
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button("sync-edit", crate::tr::review::SYNC_EDIT.get(), false)
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.sync_key("escape", 0, cx)),
+                                ),
                         )
-                    }),
+                        .child(
+                            button("sync-confirm", crate::tr::review::SYNC_CONFIRM.get(), true)
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.sync_key("enter", 0, cx)),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+        let direction = |n: usize| {
+            button(
+                if n == 0 {
+                    "sync-to-right"
+                } else {
+                    "sync-to-left"
+                },
+                if n == 0 {
+                    crate::tr::compare::DIRECTION_RIGHT.get()
+                } else {
+                    crate::tr::compare::DIRECTION_LEFT.get()
+                },
+                source == n,
             )
-            .child(
-                div()
-                    .mx(px(6.))
-                    .flex_1()
-                    .min_h_0()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(PANEL))
-                    .flex()
-                    .flex_col()
-                    .child(
+            .when(busy, |v| v.opacity(0.5))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.sync_key(if n == 0 { "right" } else { "left" }, 0, cx)
+            }))
+        };
+        root.child(
+            div()
+                .h(px(52.))
+                .pl(px(crate::platform::TITLEBAR_INSET))
+                .pr_3()
+                .pb_2()
+                .flex_none()
+                .flex()
+                .items_end()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(crate::tr::compare::SYNC_PLAN.get()),
+                )
+                .child(div().flex_1())
+                .child(direction(0))
+                .child(direction(1))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(crate::tr::compare::CHANGE_DIRECTION.get()),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h(px(60.))
+                .flex()
+                .items_center()
+                .border_y_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(PANEL))
+                .child(side(0))
+                .child(
+                    div()
+                        .text_size(px(19.))
+                        .text_color(rgb(ACCENT))
+                        .child(if source == 0 { "→" } else { "←" }),
+                )
+                .child(side(1)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h(px(32.))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .text_size(px(11.))
+                        .child(if self.hidden {
+                            crate::tr::compare::FULL_TREE_NOTICE.get()
+                        } else {
+                            crate::tr::compare::VISIBLE_TREE_NOTICE.get()
+                        }),
+                )
+                .child(div().flex_1())
+                .when(sync.plan.skipped > 0, |v| {
+                    v.child(
                         div()
-                            .flex_none()
-                            .h(px(28.))
-                            .flex()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(rgb(SOFT))
-                            .text_color(rgb(MUTED))
-                            .child(div().w(px(52.)).text_center().child("✓"))
-                            .child(div().w(px(132.)).child(crate::tr::compare::ACTION.get()))
-                            .child(div().flex_1().child(crate::tr::common::PATH.get()))
-                            .child(
-                                div()
-                                    .w(px(108.))
-                                    .text_right()
-                                    .pr_3()
-                                    .child(crate::tr::compare::LEFT.get()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(108.))
-                                    .text_right()
-                                    .pr_3()
-                                    .child(crate::tr::compare::RIGHT.get()),
-                            ),
+                            .text_size(px(11.))
+                            .text_color(rgb(GOLD))
+                            .child(crate::tr::compare::skipped(&sync.plan.skipped)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .when(sync.plan.items.is_empty(), |v| {
-                                v.child(
-                                    div()
-                                        .size_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(rgb(MUTED))
-                                        .child(crate::tr::compare::EMPTY_DIRECTION.get()),
-                                )
-                            })
-                            .when(!sync.plan.items.is_empty(), |v| {
-                                v.child(
-                                    uniform_list(
-                                        "sync-operations",
-                                        sync.plan.items.len(),
-                                        cx.processor(|view, range: Range<usize>, _, cx| {
-                                            range
-                                                .map(|index| view.sync_row(index, cx))
-                                                .collect::<Vec<_>>()
-                                        }),
-                                    )
+                }),
+        )
+        .child(
+            div()
+                .mx(px(6.))
+                .flex_1()
+                .min_h_0()
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(PANEL))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(rgb(SOFT))
+                        .text_color(rgb(MUTED))
+                        .child(div().w(px(52.)).text_center().child("✓"))
+                        .child(div().w(px(132.)).child(crate::tr::compare::ACTION.get()))
+                        .child(div().flex_1().child(crate::tr::common::PATH.get()))
+                        .child(
+                            div()
+                                .w(px(108.))
+                                .text_right()
+                                .pr_3()
+                                .child(crate::tr::compare::LEFT.get()),
+                        )
+                        .child(
+                            div()
+                                .w(px(108.))
+                                .text_right()
+                                .pr_3()
+                                .child(crate::tr::compare::RIGHT.get()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .when(sync.plan.items.is_empty(), |v| {
+                            v.child(
+                                div()
                                     .size_full()
-                                    .track_scroll(sync.scroll.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(MUTED))
+                                    .child(crate::tr::compare::EMPTY_DIRECTION.get()),
+                            )
+                        })
+                        .when(!sync.plan.items.is_empty(), |v| {
+                            v.child(
+                                uniform_list(
+                                    "sync-operations",
+                                    sync.plan.items.len(),
+                                    cx.processor(|view, range: Range<usize>, _, cx| {
+                                        range
+                                            .map(|index| view.sync_row(index, cx))
+                                            .collect::<Vec<_>>()
+                                    }),
                                 )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .pt_1()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child(crate::tr::compare::BACKUP_NOTICE.get()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .pb_1()
-                    .text_color(rgb(ACCENT))
-                    .child(progress),
-            )
-            .child(
-                div()
-                    .h(px(43.))
-                    .px_3()
-                    .flex_none()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(
+                                .size_full()
+                                .track_scroll(sync.scroll.clone()),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px_3()
+                .pt_1()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child(crate::tr::compare::BACKUP_NOTICE.get()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px_3()
+                .pb_1()
+                .text_color(rgb(ACCENT))
+                .child(progress),
+        )
+        .child(
+            div()
+                .h(px(43.))
+                .px_3()
+                .flex_none()
+                .flex()
+                .gap_2()
+                .items_center()
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(
+                    button(
+                        "sync-back",
+                        if applying {
+                            crate::tr::compare::CANCEL_HINT.get()
+                        } else {
+                            crate::tr::compare::BACK_TO_COMPARISON.get()
+                        },
+                        false,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| view.sync_key("escape", 0, cx))),
+                )
+                .when(!applying, |v| {
+                    v.child(
                         button(
-                            "sync-back",
-                            if applying {
-                                crate::tr::compare::CANCEL_HINT.get()
+                            "sync-all",
+                            if count == sync.plan.items.len() {
+                                crate::tr::compare::DESELECT_ALL.get()
                             } else {
-                                crate::tr::compare::BACK_TO_COMPARISON.get()
+                                crate::tr::compare::SELECT_ALL.get()
                             },
                             false,
                         )
-                        .on_click(cx.listener(|view, _, _, cx| view.sync_key("escape", 0, cx))),
+                        .on_click(cx.listener(|view, _, _, cx| view.sync_key("cmd-a", 0, cx))),
                     )
-                    .when(!applying, |v| {
-                        v.child(
-                            button(
-                                "sync-all",
-                                if count == sync.plan.items.len() {
-                                    crate::tr::compare::DESELECT_ALL.get()
-                                } else {
-                                    crate::tr::compare::SELECT_ALL.get()
-                                },
-                                false,
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| view.sync_key("cmd-a", 0, cx))),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when(!applying, |v| {
-                        v.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(crate::tr::compare::SELECTION_KEYS.get()),
-                        )
-                    })
-                    .child(
-                        button(
-                            "sync-apply",
-                            crate::tr::compare::APPLY.get(),
-                            !busy && count > 0,
-                        )
-                        .when(busy || count == 0, |v| v.opacity(0.4))
-                        .on_click(cx.listener(|view, _, _, cx| view.apply_sync(cx))),
-                    ),
-            )
-            .into_any_element()
+                })
+                .child(div().flex_1())
+                .when(!applying, |v| {
+                    v.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(crate::tr::compare::SELECTION_KEYS.get()),
+                    )
+                })
+                .child(
+                    button(
+                        "sync-apply",
+                        crate::tr::compare::APPLY.get(),
+                        !busy && count > 0,
+                    )
+                    .when(busy || count == 0, |v| v.opacity(0.4))
+                    .on_click(cx.listener(|view, _, _, cx| view.sync_key("cmd-enter", 0, cx))),
+                ),
+        )
+        .into_any_element()
     }
 }
 

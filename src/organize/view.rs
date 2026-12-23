@@ -320,6 +320,8 @@ impl Organizer {
                     row.problem.unwrap_or_default()
                 } else if !marked {
                     tr::UNCHANGED.get()
+                } else if row.fallback && row.unknown_format {
+                    crate::tr::file_fixes::UNKNOWN_FORMAT.get()
                 } else if row.fallback {
                     tr::FALLBACK.get()
                 } else {

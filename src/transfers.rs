@@ -175,6 +175,14 @@ fn server_path(authority: &str, path: &Path) -> String {
 }
 
 impl Work {
+    fn remote(&self) -> Option<(&Sftp, &Path)> {
+        match self {
+            Self::Transfer(client, copy) => Some((client, &copy.remote)),
+            Self::Sync { plan, .. } => Some((plan.session(), &plan.remote)),
+            Self::Local(_) => None,
+        }
+    }
+
     fn summary(&self, id: u64) -> Summary {
         let (kind, source, target, count) = match self {
             Self::Local(op) => {
@@ -309,6 +317,8 @@ pub(crate) struct Record {
 
 pub(crate) struct Active {
     pub summary: Summary,
+    // Keep the session alive only for the active job, never in history.
+    remote: Option<(Sftp, PathBuf)>,
     retry: Option<Retry>,
     started: Instant,
     held: Duration,
@@ -359,6 +369,10 @@ impl Manager {
     pub fn begin(&mut self, pending: Pending) -> Work {
         self.active = Some(Active {
             summary: pending.summary,
+            remote: pending
+                .work
+                .remote()
+                .map(|(client, path)| (client.clone(), path.to_owned())),
             retry: pending.work.retry(),
             started: Instant::now(),
             held: Duration::ZERO,
@@ -392,10 +406,20 @@ impl Manager {
         self.active.as_ref().map(|job| job.summary.id)
     }
 
-    pub fn server_busy(&self) -> bool {
+    pub fn session_busy(&self, client: &Sftp) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|job| !matches!(job.summary.kind, Kind::Local(_)))
+            .and_then(|job| job.remote.as_ref())
+            .is_some_and(|(active, _)| active.same_session(client))
+    }
+
+    pub fn write_conflict(&self, authority: &str, directory: &Path) -> bool {
+        self.active.as_ref().is_some_and(|job| {
+            job.summary.server.as_deref() == Some(authority)
+                && job.remote.as_ref().is_some_and(|(_, root)| {
+                    directory.starts_with(root) || root.starts_with(directory)
+                })
+        })
     }
 
     pub fn open(&self) -> bool {
@@ -417,16 +441,13 @@ impl crate::app::Rove {
         else {
             return false;
         };
-        let uses_server = |summary: &Summary| summary.server.as_ref() == Some(&remote.authority);
-        if self
-            .transfers
-            .active
-            .as_ref()
-            .is_some_and(|job| uses_server(&job.summary))
-            || self
-                .operation_queue
-                .iter()
-                .any(|op| uses_server(&op.summary))
+        let client = remote.client();
+        if self.transfers.session_busy(&client)
+            || self.operation_queue.iter().any(|op| {
+                op.work
+                    .remote()
+                    .is_some_and(|(queued, _)| queued.same_session(&client))
+            })
         {
             self.status = Some(tr::transfers::KEEP_CONNECTION.get().into());
             cx.notify();
@@ -454,6 +475,39 @@ mod tests {
             cut: None,
             expected: Some(volume::Expected::Listed((2, 3))),
         })
+    }
+
+    #[test]
+    fn only_the_occupied_session_blocks_reads_but_overlapping_writes_conflict() {
+        let f = crate::sftp::tests::Fixture::new();
+        let client = f.session();
+        let other = f.session();
+        let mut manager = Manager::default();
+        let local = manager.add(local(OperationKind::Copy));
+        manager.begin(local);
+        assert!(!manager.session_busy(&client));
+        manager.finish(&OperationSnapshot::start_error());
+        let copy = Arc::new(RemoteCopy {
+            authority: "host".into(),
+            upload: true,
+            sources: vec!["/src/file".into()],
+            stamps: Vec::new(),
+            local: "/src".into(),
+            remote: "/work/files".into(),
+            local_id: (1, 2),
+        });
+        let queued = manager.add(Work::Transfer(client.clone(), copy));
+        assert!(queued.work.remote().unwrap().0.same_session(&client));
+        assert!(!queued.work.remote().unwrap().0.same_session(&other));
+        manager.begin(queued);
+        assert!(manager.session_busy(&client));
+        assert!(!manager.session_busy(&other));
+        assert!(manager.write_conflict("host", Path::new("/work")));
+        assert!(manager.write_conflict("host", Path::new("/work/files/sub")));
+        assert!(!manager.write_conflict("host", Path::new("/work/files2")));
+        assert!(!manager.write_conflict("different", Path::new("/work")));
+        manager.finish(&OperationSnapshot::start_error());
+        assert!(!manager.session_busy(&client));
     }
 
     #[test]

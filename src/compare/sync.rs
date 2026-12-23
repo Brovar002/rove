@@ -56,6 +56,13 @@ fn stale(path: &Path) -> io::Error {
 }
 
 impl Plan {
+    pub fn initial_marks(&self) -> Vec<bool> {
+        self.items
+            .iter()
+            .map(|item| item.kind != Kind::Replace)
+            .collect()
+    }
+
     pub fn new(
         roots: [PathBuf; 2],
         stamps: [Option<Stamp>; 2],
@@ -65,7 +72,13 @@ impl Plan {
         let [Some(a), Some(b)] = stamps else {
             return Err(crate::tr::compare::MISSING_SNAPSHOT.get().into());
         };
-        if a.id == b.id || roots[0].starts_with(&roots[1]) || roots[1].starts_with(&roots[0]) {
+        if roots
+            .iter()
+            .any(|root| root.iter().any(crate::files::protected_entry))
+            || a.id == b.id
+            || roots[0].starts_with(&roots[1])
+            || roots[1].starts_with(&roots[0])
+        {
             return Err(crate::tr::compare::INVALID_FOLDER_PAIR.get().into());
         }
         let dest = 1 - source;
@@ -92,10 +105,7 @@ impl Plan {
                 continue;
             }
             if row.relative.ancestors().any(|path| blocked.contains(path))
-                || row.relative.components().any(|c| {
-                    let name = c.as_os_str().as_bytes();
-                    name.starts_with(PREFIX.as_bytes()) || name.starts_with(b".rove-operation-")
-                })
+                || row.relative.iter().any(crate::files::protected_entry)
             {
                 skipped += 1;
                 continue;

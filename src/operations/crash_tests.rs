@@ -165,7 +165,7 @@ fn transfer_child() {
             sources: vec![source],
             destination,
         },
-        Arc::new(|_| panic!("worker passed the crash point and reached Trash")),
+        Arc::new(|_, _| panic!("worker passed the crash point and reached Trash")),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

@@ -28,7 +28,7 @@ sudo apt install libarchive13 libfreetype6 libfontconfig1 libxcb1 libwayland-cli
 
 **If the window stays black**, check the Vulkan driver with `vulkaninfo --summary` from `vulkan-tools`. In a Debian 12 container using software Vulkan (lavapipe), Mesa 22.3.6 produced a black window in X11. The same ARM64 and x86-64 binaries rendered correctly in X11 and Wayland with Mesa 25.0.7 from `bookworm-backports`, keeping glibc 2.36. The appropriate hardware driver depends on your GPU.
 
-File copy and paste use `wl-copy` and `wl-paste` on Wayland or `xclip` on X11. Direct transfers between panes with **F5** and **F6** work without these utilities. Archive creation uses `bsdtar`. SFTP uses OpenSSH and requires an already trusted host. Password login needs Zenity or SSH Askpass. OpenSSH key login works without a graphical password helper.
+On Wayland, Rove offers file paths from its own window to keep the keyboard focused during Copy, Tab and Paste. Install `wl-clipboard` for external paste and the fallback provider. X11 uses `xclip`. Direct transfers between panes with **F5** and **F6** work without these utilities. Archive creation uses `bsdtar`. SFTP uses OpenSSH and requires an already trusted host. Password login needs Zenity or SSH Askpass. OpenSSH key login works without a graphical password helper.
 
 ## Build and install
 
@@ -43,11 +43,13 @@ cargo run --release --locked -- "$HOME" "$HOME/Downloads"
 ./scripts/build-linux.sh --install
 ```
 
-The [installer](../scripts/build-linux.sh) uses `$HOME/.local` by default. Put `$HOME/.local/bin` on your PATH for the desktop launcher. Use `PREFIX` to choose another absolute prefix and `DESTDIR` to stage a package. For a portable archive, run `./scripts/build-linux.sh --archive` on Debian 12. It includes the executable, icon, desktop entry, Git rules, license and notices. Existing archives are preserved.
+The [installer](../scripts/build-linux.sh) uses `$HOME/.local` by default. Put `$HOME/.local/bin` on your PATH for the desktop launcher. Use `PREFIX` to choose another absolute prefix and `DESTDIR` to stage a package. The installer stages files first and tracks installed checksums in `share/rove/install.json`. An upgrade stops before replacing unknown or modified files. Check those paths and back up anything you need before using `--install --replace`. Directories and symlinks at a file destination remain protected.
+
+For a portable archive, run `./scripts/build-linux.sh --archive` on Debian 12. It includes the executable, icon, desktop entry, Git rules, license and notices. Existing archives are preserved.
 
 ### Preview compatibility
 
-The Linux workflow uses the official `rust:1-bookworm` container to link against Debian 12. The packager reads the ELF version requirements with GNU `readelf` and rejects archives that import glibc symbols newer than 2.36, even for an externally supplied `--binary`. If a newer build host produces an incompatible binary, use a Debian 12 build environment for the archive. Local builds and `--install` can still use the host libraries.
+The Linux workflow checks x86-64 and ARM64. Tag pushes and manual runs also launch each archive under X11 and Weston, check the rendered window, copy a file with a Unicode name, read its URI from a separate process and undo the copy. The Linux workflow uses the official `rust:1-bookworm` container to link against Debian 12. The packager reads the ELF version requirements with GNU `readelf` and rejects archives that import glibc symbols newer than 2.36, even for an externally supplied `--binary`. If a newer build host produces an incompatible binary, use a Debian 12 build environment for the archive. Local builds and `--install` can still use the host libraries.
 
 GPUI 0.2.2 pulls in an older xattr crate that still uses the Linux ENOATTR alias. Keep the compatible libc version pinned until that dependency is updated.
 

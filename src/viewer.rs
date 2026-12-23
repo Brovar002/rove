@@ -44,8 +44,8 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", CloseViewer, Some("RoveViewer")),
         KeyBinding::new("f3", CloseViewer, Some("RoveViewer")),
-        KeyBinding::new("pageup", PreviousPage, Some("RoveViewer && !RoveTextInput")),
-        KeyBinding::new("pagedown", NextPage, Some("RoveViewer && !RoveTextInput")),
+        KeyBinding::new("pageup", PreviousPage, Some("RoveViewer")),
+        KeyBinding::new("pagedown", NextPage, Some("RoveViewer")),
         KeyBinding::new("secondary-f", FocusFind, Some("RoveViewer")),
         KeyBinding::new("secondary-g", NextMatch, Some("RoveViewer")),
         KeyBinding::new("secondary-shift-g", PreviousMatch, Some("RoveViewer")),
@@ -142,7 +142,7 @@ impl FileViewer {
                     this.reveal_match();
                 }
                 InputEvent::Submitted(_) => this.find_next(1),
-                InputEvent::Cancelled => cx.emit(ViewerEvent::Close),
+                InputEvent::Cancelled => this.search_open = false,
             }
             cx.notify();
         });
@@ -631,7 +631,10 @@ impl FileViewer {
 }
 
 impl Render for FileViewer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.search_open && self.search.read(cx).focus_handle.is_focused(window) {
+            self.focus_handle.focus(window);
+        }
         div()
             .id("file-viewer")
             .size_full()
@@ -650,7 +653,15 @@ impl Render for FileViewer {
                     viewer.focus_find(window, cx)
                 }),
             )
-            .on_action(cx.listener(|_, _: &CloseViewer, _, cx| cx.emit(ViewerEvent::Close)))
+            .on_action(cx.listener(|view, _: &CloseViewer, window, cx| {
+                if view.search_open {
+                    view.search_open = false;
+                    view.focus_handle.focus(window);
+                    cx.notify();
+                } else {
+                    cx.emit(ViewerEvent::Close);
+                }
+            }))
             .on_action(cx.listener(|viewer, _: &PreviousPage, _, cx| viewer.change_page(-1, cx)))
             .on_action(cx.listener(|viewer, _: &NextPage, _, cx| viewer.change_page(1, cx)))
             .on_action(

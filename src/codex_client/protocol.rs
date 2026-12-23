@@ -485,13 +485,15 @@ impl Protocol {
                 let message = string(params.get("error").unwrap_or(params), "message");
                 if params.get("willRetry").and_then(Value::as_bool) == Some(true) {
                     self.event(ClientEvent::Diagnostic(crate::tr::codex::retrying(
-                        &message,
+                        &diagnostic_label(&message),
                     )))?;
                 } else {
                     self.event(ClientEvent::Error(message))?;
                 }
             }
-            "warning" => self.event(ClientEvent::Diagnostic(string(params, "message")))?,
+            "warning" => self.event(ClientEvent::Diagnostic(
+                diagnostic_label(&string(params, "message")).into(),
+            ))?,
             _ => {}
         }
         Ok(())
@@ -601,7 +603,7 @@ impl Protocol {
                 } else {
                     ApprovalKind::FileChange
                 };
-                let request = ApprovalRequest {
+                let mut request = ApprovalRequest {
                     id: id.clone(),
                     item_id: string(params, "itemId"),
                     kind,
@@ -622,6 +624,26 @@ impl Protocol {
                 };
                 if let Some(reason) = approval_violation(&self.workdir, &request, params) {
                     return self.reject_request(id, method, &reason);
+                }
+                // Include validated grants as well as file-change events.
+                // A grantRoot alone must never satisfy the file-change check.
+                if request.kind == ApprovalKind::FileChange {
+                    if let Some(path) = params.get("grantRoot").and_then(Value::as_str) {
+                        request.paths.push(path.into());
+                    }
+                } else {
+                    for access in ["read", "write"] {
+                        let paths = params
+                            .pointer(&format!("/additionalPermissions/fileSystem/{access}"))
+                            .and_then(Value::as_array);
+                        request.paths.extend(
+                            paths
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(PathBuf::from),
+                        );
+                    }
                 }
                 self.reserve(&id)?;
                 self.user_requests.insert(

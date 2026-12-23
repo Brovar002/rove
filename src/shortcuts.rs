@@ -1,10 +1,13 @@
 //! Only file-panel function keys are customizable. Keep their stable, serialized
 //! action names independent of both the UI language and the GPUI bindings.
-use crate::app::{Command, Rove, commands};
+use crate::app::{
+    Command, Rove,
+    catalog::{CommandContext, Location},
+    commands,
+};
 use crate::tr;
 use gpui::{Context, Window};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::mem::discriminant;
 
 pub(crate) const KEY_NAMES: [&str; 9] = ["F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"];
 
@@ -154,8 +157,7 @@ impl Shortcut {
     }
 
     fn matches(self, command: Command) -> bool {
-        self.command()
-            .is_some_and(|c| discriminant(&c) == discriminant(&command))
+        self.command() == Some(command)
     }
 
     pub fn label(self) -> &'static str {
@@ -198,25 +200,23 @@ impl Shortcut {
     /// Keep transfer and selection hints attached to their actions, even
     /// after a key has been reassigned.
     pub fn panel_label(self, this: &Rove) -> Option<&'static str> {
-        let tab = this.panes[this.active].tab();
-        let other = this.panes[1 - this.active].tab();
-        let archive = tab.archive.is_some();
-        let remote = tab.remote.is_some();
-        let sending = other.remote.is_some();
-        let local = !archive && !remote;
+        self.context_label(this.command_context())
+    }
+
+    pub(crate) fn context_label(self, context: CommandContext) -> Option<&'static str> {
+        if let Some(command) = self.command() {
+            context.check(command).ok()?;
+        } else if context.overlay {
+            return None;
+        }
         match self {
-            Self::Rename | Self::CreateDirectory if archive => None,
-            Self::Terminal if remote => Some(tr::ssh::LABEL.get()),
-            Self::Edit | Self::Trash if archive => None,
-            Self::Jump | Self::Search | Self::SideView | Self::Git | Self::Agents if !local => None,
-            Self::Move if !local || sending || other.archive.is_some() => None,
-            Self::Compare if archive || other.archive.is_some() || (remote && sending) => None,
-            Self::Rename if !remote && tab.selection.len() > 1 => {
+            Self::Terminal if context.here == Location::Remote => Some(tr::ssh::LABEL.get()),
+            Self::Rename if context.here == Location::Local && context.multiple => {
                 Some(tr::shortcuts::BATCH_RENAME.get())
             }
-            Self::Copy if archive => Some(tr::common::EXTRACT.get()),
-            Self::Copy if remote => Some(tr::shortcuts::DOWNLOAD.get()),
-            Self::Copy if sending => Some(tr::shortcuts::UPLOAD.get()),
+            Self::Copy if context.here != Location::Local || context.there != Location::Local => {
+                context.copy_label().map(crate::i18n::Message::get)
+            }
             _ => Some(self.label()),
         }
     }

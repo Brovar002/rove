@@ -3,7 +3,7 @@
 mod engine;
 mod library;
 use crate::tr::rename_tools as text;
-pub(crate) use engine::{Preset, Undo};
+pub(crate) use engine::{Preset, RenameBatch, Undo};
 use library::{Library, Menu};
 use std::cell::RefCell;
 
@@ -542,6 +542,8 @@ impl BulkRename {
         let new = row.map(|row| row.new.clone()).unwrap_or_default();
         let label = conflict.unwrap_or(if self.calculating {
             "…"
+        } else if changed && row.is_some_and(|r| r.fallback && r.unknown_format) {
+            crate::tr::file_fixes::UNKNOWN_FORMAT.get()
         } else if changed && row.is_some_and(|r| r.fallback) {
             crate::tr::organize::FALLBACK.get()
         } else if changed {

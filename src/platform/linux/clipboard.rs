@@ -1,5 +1,6 @@
 //! File exchange via the desktop's text/uri-list target. Keep the provider
 //! in the foreground: ownership loss ends the helper and invalidates a cut.
+pub(crate) mod wayland;
 use crate::platform::{fs, unix};
 use crate::tr::clipboard as tr;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
@@ -92,10 +93,7 @@ enum Desktop {
 impl Desktop {
     fn detect() -> Option<Self> {
         let available = |key| std::env::var_os(key).is_some_and(|s| !s.is_empty());
-        if available("WAYLAND_DISPLAY")
-            && Path::new("/usr/bin/wl-copy").is_file()
-            && Path::new("/usr/bin/wl-paste").is_file()
-        {
+        if available("WAYLAND_DISPLAY") {
             Some(Self::Wayland)
         } else if available("DISPLAY") && Path::new("/usr/bin/xclip").is_file() {
             Some(Self::X11)
@@ -212,9 +210,13 @@ impl Drop for Helper {
     }
 }
 
-static OWNER: Mutex<Option<(isize, Helper)>> = Mutex::new(None);
+enum Provider {
+    Helper(Helper),
+    Native(std::sync::Arc<str>),
+}
+static OWNER: Mutex<Option<(isize, Provider)>> = Mutex::new(None);
 
-fn owner() -> std::sync::MutexGuard<'static, Option<(isize, Helper)>> {
+fn owner() -> std::sync::MutexGuard<'static, Option<(isize, Provider)>> {
     OWNER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -249,7 +251,10 @@ impl Board {
         }
         // Called during rendering. Never start a reader or fetch the contents here.
         let mut current = owner();
-        if let Some((generation, child)) = current.as_mut() {
+        if let Some((generation, provider)) = current.as_mut() {
+            let Provider::Helper(child) = provider else {
+                return *generation;
+            };
             match child.0.try_wait() {
                 Ok(None) => return *generation,
                 Err(_) => return self.unowned,
@@ -272,7 +277,7 @@ impl Board {
             .map_err(|_| tr::COPY_FAILED.get().to_owned())?;
         // Reaping the previous provider may wait for a process. Do it on
         // this worker after releasing the lock used by render-time refresh.
-        let previous = owner().replace((item.generation, helper));
+        let previous = owner().replace((item.generation, Provider::Helper(helper)));
         drop(previous);
         Ok(())
     }
@@ -285,7 +290,11 @@ impl Board {
                 .as_ref()
                 .map_or_else(String::new, |p| p.text.clone());
         }
-        let start = owner().as_ref().map(|(generation, _)| *generation);
+        let start = match owner().as_ref() {
+            Some((_, Provider::Native(text))) => return text.to_string(),
+            Some((generation, _)) => Some(*generation),
+            None => None,
+        };
         // Failing to read the offer proves nothing about its ownership.
         // Never feed partial bytes to the parser or kill a newer provider.
         let Ok(text) = self.desktop.read() else {

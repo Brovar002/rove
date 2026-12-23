@@ -67,7 +67,7 @@ for raw in sys.stdin:
     if mode=='partial':
         sys.stdout.write('{"method":');sys.stdout.flush();sys.exit(0)
     if mode=='exit':
-        sys.stderr.write('fixture stderr failure\n');sys.stderr.flush();sys.exit(17)
+        sys.stderr.write('fixture stderr failure: synthetic-private-marker\nsynthetic-private-marker\nHTTP 401 synthetic-private-marker\n');sys.stderr.flush();sys.exit(17)
     if method=='initialize':
         assert 'jsonrpc' not in message
         assert 'item/reasoning/textDelta' in params['capabilities']['optOutNotificationMethods']
@@ -251,6 +251,7 @@ fn explicit_approval_and_user_answers_round_trip() {
         .iter()
         .find_map(|event| {
             if let ClientEvent::ApprovalRequired(request) = event {
+                assert!(request.paths.contains(&fixture.directory));
                 Some(request.id.clone())
             } else {
                 None
@@ -316,6 +317,21 @@ fn timeout_partial_json_and_process_death_are_reported() {
             "{mode}"
         );
         if mode == "exit" {
+            let diagnostics: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ClientEvent::Diagnostic(message) => Some(message.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                diagnostics,
+                [
+                    crate::tr::agent_fixes::DIAGNOSTIC_OTHER.get(),
+                    crate::tr::agent_fixes::DIAGNOSTIC_AUTH.get()
+                ]
+            );
+            assert!(!format!("{events:?}").contains("synthetic-private-marker"));
             assert!(
                 events
                     .iter()

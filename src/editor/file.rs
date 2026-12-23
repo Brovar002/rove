@@ -164,11 +164,36 @@ impl Drop for Stage {
     }
 }
 
+fn preserve_owner(file: &File, owner: (u32, u32)) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let actual = file.metadata()?;
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            crate::tr::review::OWNER.get(),
+        )
+    };
+    if actual.uid() != owner.0 {
+        return Err(denied());
+    }
+    if actual.gid() != owner.1 {
+        // SAFETY: the live descriptor belongs to our staging file. Leave
+        // the owner unchanged and request only the original group.
+        if unsafe { libc::fchown(file.as_raw_fd(), !0, owner.1) } != 0 {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn save(
     path: &Path,
     expected: &Snapshot,
     text: std::sync::Arc<str>,
 ) -> io::Result<Snapshot> {
+    if super::buffer::oversized_line(&text) {
+        return Err(io::Error::other(crate::tr::editor::LINE_TOO_LONG.get()));
+    }
     if text.len() + if expected.bom { BOM.len() } else { 0 } > MAX_BYTES
         || text.as_bytes().contains(&0)
     {
@@ -219,6 +244,7 @@ pub(super) fn save(
         path: temporary,
         owned: Some(output_id),
     };
+    preserve_owner(&output, previous.owner)?;
     if expected.bom {
         output.write_all(BOM)?;
     }
@@ -228,7 +254,8 @@ pub(super) fn save(
     output.set_permissions(Permissions::from_mode(previous.mode & 0o777))?;
     output.sync_all()?;
     let stamp = Stamp::from(&output.metadata()?);
-    if Stamp::from(&fs::symlink_metadata(path)?) != previous
+    if stamp.owner != previous.owner
+        || Stamp::from(&fs::symlink_metadata(path)?) != previous
         || identity(&fs::symlink_metadata(&stage.path)?) != output_id
     {
         return Err(io::Error::other(conflict_message()));
@@ -260,13 +287,14 @@ pub(super) fn save(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BYTES, NEXT, load, save};
+    use super::{MAX_BYTES, NEXT, load, preserve_owner, save};
     use std::{
         fs,
         os::unix::fs::{PermissionsExt, symlink},
         path::PathBuf,
         sync::atomic::Ordering,
     };
+    use std::{fs::File, io, os::unix::fs::MetadataExt};
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -283,6 +311,32 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn saving_only_accepts_reopenable_line_lengths() {
+        let f = Fixture::new();
+        let path = f.0.join("crlf");
+        fs::write(&path, "old").unwrap();
+        let old = load(&path).unwrap();
+        assert!(save(&path, &old, format!("{}\r\n", "x".repeat(65537)).into()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        let text = format!("{}\r\n", "x".repeat(65536));
+        save(&path, &old, text.clone().into()).unwrap();
+        assert_eq!(load(&path).unwrap().text.as_ref(), text);
+    }
+
+    #[test]
+    fn staging_cannot_silently_change_owner() {
+        let fixture = Fixture::new();
+        let file = File::create(fixture.0.join("stage")).unwrap();
+        let m = file.metadata().unwrap();
+        preserve_owner(&file, (m.uid(), m.gid())).unwrap();
+        assert_eq!(
+            preserve_owner(&file, (m.uid() ^ 1, m.gid()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
     #[test]
     fn saves_utf8_bom_mixed_line_endings_and_mode_and_allows_next_save() {

@@ -12,6 +12,16 @@ impl Task {
         self.state.selected_diff.clear();
     }
 
+    pub(super) fn discard_review(&mut self) {
+        if self.review.take().is_some() {
+            self.record.review_origin = ReviewOrigin::Unverified;
+        }
+        self.clear_preview();
+        self.partial.clear();
+        self.state.changes.clear();
+        self.record.changes = 0;
+    }
+
     pub(super) fn update_changes(&mut self, next: Option<&Review>) {
         let mut rows = change_rows(next, self.review.as_ref(), &self.state.changes);
         let old: BTreeMap<_, _> = self
@@ -22,7 +32,9 @@ impl Task {
             .collect();
         let mut choices = BTreeMap::new();
         for (c, row) in next.iter().flat_map(|r| &r.changes).zip(&mut rows) {
-            if self.record.review_only {
+            if self.record.review_only
+                || (self.record.review_origin == ReviewOrigin::Unverified && self.review.is_none())
+            {
                 row.selected = false;
                 continue;
             }
@@ -31,6 +43,7 @@ impl Task {
                     .get(&c.path)
                     .is_some_and(|o| o.before == c.before && o.after == c.after)
                 {
+                    row.selected = true;
                     row.partial = true;
                     choices.insert(c.path.clone(), selected.clone());
                 } else {
@@ -199,5 +212,66 @@ mod tests {
         task.update_changes(Some(&stale));
         assert!(task.partial.is_empty());
         assert!(!task.state.changes[0].selected);
+    }
+
+    #[test]
+    fn follow_up_requires_new_choices_even_if_the_same_files_reappear() {
+        let review = Review {
+            changes: vec![change("a", "1")],
+            exclusions: Default::default(),
+        };
+        let mut task = Task::default();
+        task.update_changes(Some(&review));
+        task.review = Some(review.clone());
+        task.toggle_whole("0");
+        task.discard_review();
+        task.update_changes(Some(&review));
+        assert!(!task.state.changes[0].selected);
+    }
+
+    #[test]
+    fn audit_selection_reopen() {
+        let mut task = Task::default();
+        let review = Review {
+            changes: vec![change("a", "1"), change("b", "2")],
+            exclusions: Default::default(),
+        };
+        task.update_changes(Some(&review));
+        task.review = Some(review);
+        task.state.selected_change = Some("1".into());
+        task.show_parts("1", parts());
+        task.toggle_part("1", 0);
+        task.toggle_whole("0");
+        assert!(task.state.changes[1].partial);
+        let mut loaded = Task {
+            record: serde_json::from_slice(&serde_json::to_vec(&task.record).unwrap()).unwrap(),
+            ..Default::default()
+        };
+        loaded.update_changes(task.review.as_ref());
+        assert!(
+            loaded
+                .state
+                .changes
+                .iter()
+                .all(|row| !row.selected && !row.partial)
+        );
+        loaded.review = task.review;
+        loaded.toggle_whole("0");
+        let unchanged = loaded.review.clone();
+        loaded.update_changes(unchanged.as_ref());
+        assert!(loaded.state.changes[0].selected);
+        assert!(!loaded.state.changes[1].selected);
+        let changed = Review {
+            changes: vec![change("a", "new"), change("b", "2"), change("c", "3")],
+            exclusions: Default::default(),
+        };
+        loaded.update_changes(Some(&changed));
+        assert!(
+            loaded
+                .state
+                .changes
+                .iter()
+                .all(|row| !row.selected && !row.partial)
+        );
     }
 }

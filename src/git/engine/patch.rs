@@ -34,6 +34,7 @@ fn inspect(base: &Snapshot, change: &Change) -> Result<Diff> {
         )?
         .1
     } else {
+        cmd.args(["--ignore-submodules=dirty", "--submodule=short"]);
         if change.staged {
             cmd.arg("--cached");
         }
@@ -47,6 +48,9 @@ fn inspect(base: &Snapshot, change: &Change) -> Result<Diff> {
         && std::str::from_utf8(&bytes).is_ok()
         && !text.contains("\nold mode ")
         && !text.contains("\nnew mode ")
+        && !text
+            .lines()
+            .any(|line| line.starts_with("index ") && line.ends_with(" 160000"))
         && !text.contains("\ndiff --git ")
     {
         let starts: Vec<_> = text
@@ -96,6 +100,13 @@ pub(super) fn toggle(
         }
         write(cmd.arg("-"), Some(bytes))
     } else if change.staged {
+        // A pathspec for a deleted file can also select a staged replacement
+        // directory. Require its children to be unstaged individually first.
+        if base.changes.iter().any(|other| {
+            other.staged && other.path != change.path && other.path.starts_with(&change.path)
+        }) {
+            return Err(tr::git::UNSUPPORTED_ENTRY.get().into());
+        }
         let mut cmd = git(&base.root);
         if base.head.is_some() {
             cmd.args(["restore", "--staged", "--"]);
@@ -104,6 +115,18 @@ pub(super) fn toggle(
         }
         write(cmd.arg(&change.path), None)
     } else {
-        write(git(&base.root).args(["add", "--"]).arg(&change.path), None)
+        // update-index accepts exact paths, unlike add's recursive pathspecs.
+        // Never use --replace here: that could evict other index entries.
+        let mode = if change.code == 'D' {
+            "--force-remove"
+        } else {
+            "--add"
+        };
+        write(
+            git(&base.root)
+                .args(["update-index", mode, "--"])
+                .arg(&change.path),
+            None,
+        )
     }
 }

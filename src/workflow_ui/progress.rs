@@ -110,9 +110,10 @@ impl Rove {
                 .map(|p| caption(p, &self.home))
                 .unwrap_or_default()
         };
+        let activity = self.undo.activity_id();
         let can_undo = s.finished
             && s.can_undo
-            && self.undo.available()
+            && activity.is_some()
             && !self.overlay_open()
             && self.operation_queue.is_empty();
         let queued = self.operation_queue.len();
@@ -217,9 +218,11 @@ impl Rove {
                                 .child(glyph(Icon::Undo, ACCENT))
                                 .child(tr::workflow::UNDO.get())
                                 .child(key(hotkey!(primary, "Z")))
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.undo_file_operation(w, cx)),
-                                ),
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if activity.is_some() && this.undo.activity_id() == activity {
+                                        this.undo_file_operation(w, cx);
+                                    }
+                                })),
                         )
                     })
                     .when(

@@ -77,7 +77,7 @@ def check_app(app, version):
         require((resources / src.name).read_bytes() == src.read_bytes(),
                 f"Missing or modified resource: {src.name}")
     binary = exe.read_bytes()
-    require(version.encode() in binary, "Wrong executable version")
+    require(f"ROVE_BUILD_VERSION[{version}]".encode() in binary, "Wrong executable version")
     for marker in (b"/Users/", b"/private/var/folders/", b"/private/tmp/", os.fsencode(ROOT)):
         require(marker not in binary, "A machine-specific build path remains in the binary")
     private_command("/usr/bin/codesign", "--verify", "--strict", app,
