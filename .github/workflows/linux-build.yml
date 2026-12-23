@@ -78,8 +78,10 @@ jobs:
           EXPECTED_ARCH: ${{ inputs.arch }}
         run: |
           test "$(uname -m)" = "$EXPECTED_ARCH"
-          commit=$(git rev-parse HEAD)
-          test "$commit" = "$(git rev-parse --verify "$GITHUB_SHA^{commit}")"
+          # The host runner owns the bind mount. Trust only this checkout for these two reads.
+          commit=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse --verify HEAD)
+          event_commit=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse --verify "$GITHUB_SHA^{commit}")
+          test "$commit" = "$event_commit"
           ./scripts/build-linux.sh --archive
           python3 -I scripts/release_linux.py "$EXPECTED_ARCH"
           cd dist

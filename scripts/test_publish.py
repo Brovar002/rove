@@ -20,9 +20,9 @@ WORKFLOW = (ROOT / ".github/workflows/macos.yml").read_text()
 LINUX = (ROOT / ".github/workflows/linux-build.yml").read_text()
 
 
-def step(name):
+def step(name, workflow=WORKFLOW):
     """Read one literal run block so the tests execute the same commands as CI."""
-    body = WORKFLOW.split(f"        id: {name}\n", 1)[1].split("        run: |\n", 1)[1]
+    body = workflow.split(f"        id: {name}\n", 1)[1].split("        run: |\n", 1)[1]
     lines = []
     for line in body.splitlines():
         if line.strip() and not line.startswith(" " * 10):
@@ -89,7 +89,6 @@ class SigningPolicyTests(unittest.TestCase):
         self.assertEqual(WORKFLOW.count("contents: write"), 1)
         self.assertIn("contents: write", publish)
         self.assertIn("steps.package.outputs.manifest", LINUX)
-        self.assertIn("git rev-parse --verify \"$GITHUB_SHA^{commit}\"", LINUX)
         self.assertNotIn("tags:", (ROOT / ".github/workflows/linux.yml").read_text())
         self.assertLess(LINUX.index("scripts/release_linux.py"), LINUX.index("scripts/linux-smoke.sh"))
         self.assertLess(LINUX.index("scripts/linux-smoke.sh"), LINUX.index("actions/upload-artifact"))
@@ -200,6 +199,49 @@ class LinuxArchiveTests(unittest.TestCase):
             with self.subTest(defect=defect), self.assertRaises(ValueError):
                 release_linux.verify_archive(self.package("aarch64", **defect), "aarch64", self.version)
         self.assertFalse((self.root / "outside").exists())
+
+
+class LinuxCheckoutTests(unittest.TestCase):
+    def test_package_verifies_foreign_checkout_without_trusting_other_repositories(self):
+        # Exercise the actual POSIX shell commands, including the annotated tag case.
+        commands, boundary, _ = step("package", LINUX).partition("./scripts/build-linux.sh --archive")
+        self.assertTrue(boundary)
+        with tempfile.TemporaryDirectory(prefix="rove checkout ") as folder:
+            root = Path(folder).resolve()
+            repo = root / "repo"
+            env = {"HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", "PATH": "/usr/bin:/bin",
+                   "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                   "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+            subprocess.run(["git", "init", "-q", str(repo)], env=env, check=True)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+            git("commit", "-qm", "base", "--allow-empty")
+            old = git("rev-parse", "HEAD")
+            git("commit", "-qm", "release", "--allow-empty")
+            head = git("rev-parse", "HEAD")
+            git("tag", "-a", "v1", "-m", "annotated")
+            tag = git("rev-parse", "refs/tags/v1")
+            # Git's test switch models a runner-owned checkout without sudo or chown.
+            env.update(GIT_TEST_ASSUME_DIFFERENT_OWNER="1",
+                       EXPECTED_ARCH=subprocess.check_output(["uname", "-m"], text=True).strip())
+
+            def verify(sha, workspace=repo):
+                return subprocess.run(
+                    ["/bin/sh", "-ec", commands + 'printf "%s" "$commit"'], cwd=repo,
+                    env=dict(env, GITHUB_SHA=sha, GITHUB_WORKSPACE=str(workspace)),
+                    capture_output=True, text=True,
+                )
+
+            for sha in (head, tag):
+                result = verify(sha)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, head)
+            self.assertNotEqual(verify(old).returncode, 0)
+            self.assertNotEqual(verify("0" * 40).returncode, 0)
+            self.assertNotEqual(verify(head, root).returncode, 0)
+            self.assertFalse((root / ".gitconfig").exists())
 
 
 class ReleaseTests(unittest.TestCase):
