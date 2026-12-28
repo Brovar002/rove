@@ -32,10 +32,7 @@ impl LivePanels {
                         let mut refresh = false;
                         for side in &mut this.panes {
                             let tab = side.tab_mut();
-                            if tab.archive.is_none()
-                                && tab.remote.is_none()
-                                && changes.contains(&tab.path)
-                            {
+                            if tab.is_folder() && changes.contains(&tab.path) {
                                 tab.dirty = true;
                                 refresh = true;
                             }
@@ -64,7 +61,7 @@ impl LivePanels {
 }
 
 fn pending_local_change(tab: &Tab) -> bool {
-    tab.dirty && !tab.loading && tab.remote.is_none() && tab.archive.is_none()
+    tab.dirty && !tab.loading && tab.is_folder()
 }
 
 impl Rove {
@@ -77,7 +74,7 @@ impl Rove {
                 .panes
                 .iter()
                 .map(|p| p.tab())
-                .filter(|t| t.archive.is_none() && t.remote.is_none())
+                .filter(|t| t.is_folder())
                 .map(|t| &t.path);
             if !self.live.watched.iter().eq(paths.clone()) {
                 self.live.watched = paths.cloned().collect();

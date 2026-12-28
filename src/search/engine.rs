@@ -1,9 +1,11 @@
 //! Streaming, cancellable traversal. The first matching line identifies each file.
+use crate::files::{self, FileEntry};
 use regex::{Regex, RegexBuilder, bytes};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
+use std::num::NonZeroU16;
 use std::ops::Range;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,8 +17,7 @@ const MAX_DEPTH: usize = 128;
 
 #[derive(Debug)]
 pub(super) struct Hit {
-    pub path: PathBuf,
-    pub directory: bool,
+    pub entry: FileEntry,
     pub name_match: Option<Range<usize>>,
     pub excerpt: Option<Excerpt>,
 }
@@ -25,12 +26,13 @@ pub(super) struct Hit {
 pub(super) struct Excerpt {
     pub line: usize,
     pub offset: u64,
+    pub end: u64,
     pub text: String,
     pub highlight: Range<usize>,
 }
 
 #[derive(Debug, Default, Clone)]
-pub(super) struct Stats {
+pub(crate) struct Stats {
     pub checked: usize,
     pub inaccessible: usize,
     pub skipped: usize,
@@ -39,7 +41,7 @@ pub(super) struct Stats {
 }
 
 impl Stats {
-    fn failed(&mut self, path: &Path, error: io::Error) {
+    pub(super) fn failed(&mut self, path: &Path, error: io::Error) {
         self.inaccessible += 1;
         if self.first_error.is_none() {
             self.first_error = Some(format!("{} — {error}", path.display()));
@@ -53,7 +55,8 @@ pub(super) struct Batch {
     pub finished: bool,
 }
 
-pub(super) struct Query {
+#[derive(Clone, Debug)]
+pub(crate) struct Query {
     pub name: String,
     pub text: String,
     pub case_sensitive: bool,
@@ -132,6 +135,7 @@ pub(super) fn saved_match(
 impl Excerpt {
     fn new(buffer: &[u8], line_offset: usize, byte_offset: u64, found: Range<usize>) -> Self {
         let offset = byte_offset + found.start as u64;
+        let end = byte_offset + found.end as u64;
         let before = &buffer[..found.start];
         let after = &buffer[found.end..];
         let number = line_offset + 1 + before.iter().filter(|byte| **byte == b'\n').count();
@@ -167,6 +171,7 @@ impl Excerpt {
         Self {
             line: number,
             offset,
+            end,
             text,
             highlight,
         }
@@ -174,7 +179,7 @@ impl Excerpt {
 }
 
 enum Content {
-    Match(Excerpt),
+    Match(Excerpt, FileEntry),
     Miss,
     Binary,
 }
@@ -209,12 +214,10 @@ fn first_match(
             return Ok(Content::Binary);
         }
         if let Some(found) = matcher.find(&buffer[..len]) {
-            return Ok(Content::Match(Excerpt::new(
-                &buffer[..len],
-                line_offset,
-                byte_offset,
-                found.range(),
-            )));
+            return Ok(Content::Match(
+                Excerpt::new(&buffer[..len], line_offset, byte_offset, found.range()),
+                file_entry(path.to_owned(), &metadata),
+            ));
         }
         let consumed = len.saturating_sub(overlap);
         byte_offset += consumed as u64;
@@ -228,6 +231,82 @@ fn first_match(
     Ok(Content::Miss)
 }
 
+/// Retain the identity of the object that was actually matched. An operation
+/// on a panel must be able to detect replacement between search and transfer.
+fn file_entry(path: PathBuf, metadata: &Metadata) -> FileEntry {
+    let is_dir = metadata.is_dir();
+    FileEntry {
+        name: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        identity: Some((metadata.dev(), metadata.ino())),
+        mode: NonZeroU16::new(metadata.mode() as u16),
+        is_dir,
+        is_symlink: false,
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+        kind: files::classify(&path, is_dir),
+        path,
+    }
+}
+
+/// F4 publishes a fresh inode. Recheck just this file, including for
+/// name-only searches, before another action can reuse its identity.
+pub(super) fn edited(
+    path: &Path,
+    text: &str,
+    bom: bool,
+    query: &Query,
+) -> io::Result<Option<(FileEntry, Option<Excerpt>)>> {
+    let excerpt = if query.text.is_empty() {
+        None
+    } else {
+        let Some(found) =
+            saved_match(text, bom, &query.text, query.case_sensitive).map_err(io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        Some(found)
+    };
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let changed = || io::Error::other(crate::tr::editor::EXTERNAL_CHANGES.get());
+    let prefix: &[u8] = if bom { b"\xef\xbb\xbf" } else { b"" };
+    if !metadata.is_file() || metadata.len() != (prefix.len() + text.len()) as u64 {
+        return Err(changed());
+    }
+    let mut buffer = vec![0; BLOCK];
+    for part in [prefix, text.as_bytes()] {
+        for expected in part.chunks(BLOCK) {
+            let read = &mut buffer[..expected.len()];
+            file.read_exact(read)?;
+            if read != expected {
+                return Err(changed());
+            }
+        }
+    }
+    let current = fs::symlink_metadata(path)?;
+    if (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ) != (
+        current.dev(),
+        current.ino(),
+        current.ctime(),
+        current.ctime_nsec(),
+    ) {
+        return Err(changed());
+    }
+    Ok(Some((file_entry(path.to_owned(), &metadata), excerpt)))
+}
+
 /// The emitter controls backpressure. Returning false stops traversal immediately.
 pub(super) fn run(
     root: PathBuf,
@@ -236,13 +315,23 @@ pub(super) fn run(
     mut emit: impl FnMut(Batch) -> bool,
 ) -> Result<(), String> {
     let query = query.compile()?;
-    let first = fs::read_dir(&root).map_err(|e| {
-        crate::tr::search::OpenFailed {
-            error: &e,
-            path: &root.display(),
-        }
-        .render()
-    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let first = fs::symlink_metadata(&root)
+        .and_then(|meta| {
+            if !meta.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            fs::read_dir(&root)
+        })
+        .map_err(|e| {
+            crate::tr::search::OpenFailed {
+                error: &e,
+                path: &root.display(),
+            }
+            .render()
+        })?;
     let mut stack = vec![(root, first)];
     let mut stats = Stats::default();
     let mut hits = Vec::new();
@@ -317,9 +406,9 @@ pub(super) fn run(
         // A selective name search rejects most entries. Allocate their
         // full paths only for directory traversal and accepted names.
         let path = entry.path();
-        let excerpt = if let Some(content) = &query.content {
+        let (excerpt, item) = if let Some(content) = &query.content {
             match first_match(&path, content, query.overlap, &mut buffer, cancel) {
-                Ok(Content::Match(excerpt)) => Some(excerpt),
+                Ok(Content::Match(excerpt, item)) => (Some(excerpt), item),
                 Ok(Content::Miss) => continue,
                 Ok(Content::Binary) => {
                     stats.skipped += 1;
@@ -331,11 +420,23 @@ pub(super) fn run(
                 }
             }
         } else {
-            None
+            // DirEntry::metadata does not follow symlinks. Reject a type
+            // change after enumeration instead of exporting the replacement.
+            match entry.metadata() {
+                Ok(meta)
+                    if (kind.is_dir() && meta.is_dir()) || (kind.is_file() && meta.is_file()) =>
+                {
+                    (None, file_entry(path, &meta))
+                }
+                Ok(_) => continue,
+                Err(error) => {
+                    stats.failed(&path, error);
+                    continue;
+                }
+            }
         };
         hits.push(Hit {
-            path,
-            directory: kind.is_dir(),
+            entry: item,
             name_match,
             excerpt,
         });
@@ -427,7 +528,7 @@ mod tests {
         assert_eq!(stats.inaccessible, 1);
         assert!(stats.first_error.unwrap().contains("locked"));
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, tree.0.join("visible.txt"));
+        assert_eq!(hits[0].entry.path, tree.0.join("visible.txt"));
         let (hits, stats) = tree.find("*.txt", "", false, false);
         assert_eq!(hits.len(), 2);
         assert_eq!(stats.inaccessible, 0);
@@ -464,7 +565,7 @@ mod tests {
         assert_eq!(tree.find("*.txt", "зима", true, false).0.len(), 0);
         assert_eq!(tree.find("*.txt", "", false, false).0.len(), 2);
         assert_eq!(tree.find("", "зима", false, false).0.len(), 2);
-        assert!(tree.find("апк", "", false, false).0[0].directory);
+        assert!(tree.find("апк", "", false, false).0[0].entry.is_dir);
     }
 
     #[test]
@@ -521,5 +622,172 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 1);
+    }
+
+    fn panel_query(name: &str, text: &str) -> Query {
+        Query {
+            name: name.into(),
+            text: text.into(),
+            case_sensitive: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn panel_recalls_original_hits_and_refreshes_only_on_request() {
+        use crate::search::{PanelResults, rerun};
+        let f = Fixture::new();
+        let docs = f.0.join("docs");
+        let archive = f.0.join("другое");
+        fs::create_dir(&docs).unwrap();
+        fs::create_dir(&archive).unwrap();
+        let left = docs.join("Report.TXT");
+        let right = archive.join("Report.TXT");
+        fs::write(&left, "\u{feff}title\r\n  Needle").unwrap();
+        fs::write(&right, "★\n\nNEEDLE").unwrap();
+        symlink(&right, f.0.join("Symlink.txt")).unwrap();
+        let query = panel_query("*.txt", "needle");
+        let (hits, stats) = f.find(&query.name, &query.text, false, false);
+        assert_eq!(hits.len(), 2);
+        let refreshed = rerun(f.0.clone(), query.clone(), &AtomicBool::new(false)).unwrap();
+        let meta = left.metadata().unwrap();
+        fs::remove_file(&left).unwrap();
+        // Sending the visible rows to the panel must never rescan the tree.
+        let panel = PanelResults::snapshot(query.clone(), &hits, stats, false);
+        assert!(!panel.partial);
+        assert_eq!(panel.entries.len(), 2);
+        let a = "\u{feff}title\r\n  ".len() as u64;
+        let b = "★\n\n".len() as u64;
+        assert_eq!(panel.matches[&left], (2, a..a + 6));
+        assert_eq!(panel.matches[&right], (3, b..b + 6));
+        assert_eq!(panel.matches, refreshed.matches);
+        let entry = panel.entries.iter().find(|e| e.path == left).unwrap();
+        assert_eq!(entry.name, "Report.TXT");
+        assert_eq!(entry.identity, Some((meta.dev(), meta.ino())));
+        assert_eq!(entry.size, meta.len());
+        assert_eq!(entry.mode, NonZeroU16::new(meta.mode() as u16));
+        assert_eq!(entry.modified, meta.modified().ok());
+        assert_eq!(entry.kind, files::FileKind::Document);
+        assert!(!entry.is_dir && !entry.is_symlink);
+        let next = rerun(f.0.clone(), query, &AtomicBool::new(false)).unwrap();
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.entries[0].path, right);
+        assert!(!next.matches.contains_key(&left));
+        assert!(rerun(f.0.clone(), next.query, &AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn name_panel_retains_flags_directories_and_empty_refresh() {
+        let f = Fixture::new();
+        let dir = f.0.join(".cache").join("Match.TXT");
+        fs::create_dir_all(&dir).unwrap();
+        let file = f.0.join("Match.txt");
+        fs::write(&file, b"name only").unwrap();
+        let query = Query {
+            case_sensitive: true,
+            hidden: true,
+            ..panel_query("*.TXT", "")
+        };
+        let refresh =
+            || crate::search::rerun(f.0.clone(), query.clone(), &AtomicBool::new(false)).unwrap();
+        let panel = refresh();
+        assert!(panel.query.hidden && panel.query.case_sensitive);
+        assert_eq!(panel.entries.len(), 1);
+        assert_eq!(panel.entries[0].path, dir);
+        assert!(panel.entries[0].is_dir);
+        assert!(panel.matches.is_empty());
+        fs::remove_dir(&dir).unwrap();
+        let empty = refresh();
+        assert!(empty.entries.is_empty() && !empty.partial);
+        let link = f.0.join("link");
+        symlink(dir.parent().unwrap(), &link).unwrap();
+        assert!(crate::search::rerun(link, query, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn stopped_and_limited_results_cannot_look_complete() {
+        use crate::search::PanelResults;
+        let f = Fixture::new();
+        for n in 0..96 {
+            fs::write(f.0.join(n.to_string()), "").unwrap();
+        }
+        let query = panel_query("*", "");
+        let mut hits = Vec::new();
+        let mut stats = Stats::default();
+        run(
+            f.0.clone(),
+            query.clone(),
+            &AtomicBool::new(false),
+            |batch| {
+                assert!(!batch.finished);
+                hits.extend(batch.hits);
+                stats = batch.stats;
+                hits.is_empty()
+            },
+        )
+        .unwrap();
+        let stopped = PanelResults::snapshot(query.clone(), &hits, stats.clone(), true);
+        assert!(stopped.partial && !stopped.entries.is_empty());
+        assert!(stopped.entries.len() < 96);
+        assert_eq!(stopped.stats.checked, stats.checked);
+        stats.limit = true;
+        assert!(PanelResults::snapshot(query.clone(), &hits, stats.clone(), false).partial);
+        stats.limit = false;
+        stats.inaccessible = 1;
+        assert!(PanelResults::snapshot(query, &hits, stats, false).partial);
+    }
+
+    #[test]
+    fn edited_result_gets_new_identity_and_new_first_match() {
+        let f = Fixture::new();
+        let file = f.0.join("file.txt");
+        let temp = f.0.join("saved");
+        let content = panel_query("*.txt", "needle");
+        fs::write(&file, "needle").unwrap();
+        let previous = file.metadata().unwrap().ino();
+        fs::write(&temp, "\u{feff}first\r\nneedle").unwrap();
+        fs::rename(&temp, &file).unwrap();
+        let (entry, excerpt) = edited(&file, "first\r\nneedle", true, &content)
+            .unwrap()
+            .unwrap();
+        assert_ne!(entry.identity.unwrap().1, previous);
+        assert_eq!(entry.identity.unwrap().1, file.metadata().unwrap().ino());
+        let excerpt = excerpt.unwrap();
+        assert_eq!((excerpt.line, excerpt.offset), (2, 10));
+        assert!(edited(&file, "other\r\nneedle", true, &content).is_err());
+        let (by_name, excerpt) = edited(&file, "first\r\nneedle", true, &panel_query("file", ""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry, by_name);
+        assert!(excerpt.is_none());
+        fs::write(&file, "no longer here").unwrap();
+        assert!(
+            edited(&file, "no longer here", false, &content)
+                .unwrap()
+                .is_none()
+        );
+        symlink(&file, &temp).unwrap();
+        assert!(edited(&temp, "no longer here", false, &panel_query("*", "")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_paths_even_with_identical_lossy_labels() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let f = Fixture::new();
+        let a = f.0.join(OsStr::from_bytes(b"bad-\xFF"));
+        let b = f.0.join(OsStr::from_bytes(b"bad-\xFE"));
+        fs::write(&a, b"test").unwrap();
+        fs::write(&b, b"line\ntest").unwrap();
+        let p = crate::search::rerun(
+            f.0.clone(),
+            panel_query("*", "test"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(p.entries.len(), 2);
+        assert_eq!(p.entries[0].name, p.entries[1].name);
+        assert_eq!(p.matches[&a], (1, 0..4));
+        assert_eq!(p.matches[&b], (2, 5..9));
     }
 }

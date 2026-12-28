@@ -2,6 +2,7 @@ mod history;
 mod performance;
 mod projection;
 mod reconcile;
+pub(crate) mod results;
 use crate::everyday::RenameDraft;
 use crate::files::{self, FileEntry};
 use crate::input::{InputEvent, TextInput};
@@ -692,6 +693,7 @@ pub(crate) struct Tab {
     pub remote: Option<crate::remote::RemoteTab>,
     pub dirty: bool,
     pub archive: Option<crate::panel_tools::ArchiveView>,
+    pub results: Option<results::Results>,
     pub path: PathBuf,
     history: Vec<history::Visit>,
     pub history_position: usize,
@@ -729,6 +731,7 @@ impl Tab {
             remote: None,
             dirty: false,
             archive: None,
+            results: None,
             history: vec![history::Visit::new(path.clone())],
             path,
             history_position: 0,
@@ -789,6 +792,9 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
+        if let Some(results) = &self.results {
+            return results.label();
+        }
         if let Some(remote) = &self.remote {
             return remote.authority.clone();
         }
@@ -810,6 +816,9 @@ impl Tab {
     pub fn listed_entry(&self, path: &Path) -> Option<&FileEntry> {
         if let Some(entry) = self.current_entry().filter(|e| e.path == path) {
             return Some(entry);
+        }
+        if self.results.is_some() {
+            return self.entries.iter().find(|e| e.path == path);
         }
         if !self.ordered || path.parent() != Some(&self.path) {
             return None;
@@ -1498,7 +1507,7 @@ impl Rove {
             if window.is_window_active() && this.live.disabled {
                 for pane in 0..2 {
                     let tab = this.panes[pane].tab();
-                    if tab.archive.is_none() && tab.remote.is_none() && !tab.loading {
+                    if tab.is_folder() && !tab.loading {
                         this.reload(pane, cx);
                     }
                 }
@@ -1792,6 +1801,7 @@ impl Rove {
             tab.saved_cursor()
         };
         tab.archive = None;
+        tab.results = None;
         tab.remote = None;
         tab.dirty = false;
         tab.path = path;
@@ -1820,6 +1830,10 @@ impl Rove {
         remembered: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        if self.panes[pane].tab().results.is_some() {
+            self.refresh_results(pane, reveal, cx);
+            return;
+        }
         if self.panes[pane].tab().remote.is_some() {
             self.refresh_remote(pane, cx);
             return;
@@ -2087,7 +2101,12 @@ impl Rove {
         self.panes[pane]
             .filter_input
             .update(cx, |input, cx| input.set_text(value, cx));
-        self.reload(pane, cx);
+        // Switching tabs must not rescan a recursive content search.
+        if self.panes[pane].tab().results.is_none() || self.panes[pane].tab().dirty {
+            self.reload(pane, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn cycle_tab(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2105,6 +2124,13 @@ impl Rove {
         cx: &mut Context<Self>,
     ) {
         if self.keep_connection(pane, index, cx) {
+            return;
+        }
+        if self.panes[pane].tabs.len() == 1
+            && index == 0
+            && self.panes[pane].tab().results.is_some()
+        {
+            self.close_results(pane, window, cx);
             return;
         }
         let state = &mut self.panes[pane];
@@ -2171,6 +2197,15 @@ impl Rove {
         }
         if self.rename.is_some() {
             self.dismiss_rename(window, cx);
+            return;
+        }
+        if !self.commands_open
+            && !self.overlay_open()
+            && self.focus.is_focused(window)
+            && self.panes[self.active].tab_mut().stop_results()
+        {
+            self.status = Some(crate::tr::common::STOPPED.get().into());
+            cx.notify();
             return;
         }
         if !self.commands_open && self.focus.is_focused(window) && self.file_clipboard.cancel_cut()
@@ -2340,7 +2375,8 @@ impl Rove {
             self.open_transfers(window, cx);
             return;
         }
-        if self.handle_remote_command(command, window, cx)
+        if self.handle_result_command(command, window, cx)
+            || self.handle_remote_command(command, window, cx)
             || self.handle_archive_command(command, window, cx)
         {
             cx.notify();
@@ -2532,10 +2568,7 @@ impl Rove {
     }
 
     pub fn focus_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay_open()
-            || self.panes[self.active].tab().archive.is_some()
-            || self.panes[self.active].tab().remote.is_some()
-        {
+        if self.overlay_open() || !self.panes[self.active].tab().is_folder() {
             return;
         }
         self.commands_open = false;
@@ -2547,7 +2580,7 @@ impl Rove {
     }
 
     pub fn run_shell(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.panes[self.active].tab().remote.is_some() {
+        if !self.panes[self.active].tab().is_folder() {
             return;
         }
         if self.shell_running {

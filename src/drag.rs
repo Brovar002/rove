@@ -150,11 +150,7 @@ pub(crate) fn handoff(event: &DragMoveEvent<LocalDrag>, window: &mut Window, cx:
 impl Rove {
     fn local_drag_allowed(&self, pane: usize) -> bool {
         let tab = self.panes[pane].tab();
-        !self.overlay_open()
-            && !self.commands_open
-            && tab.archive.is_none()
-            && tab.remote.is_none()
-            && tab.error.is_none()
+        !self.overlay_open() && !self.commands_open && tab.is_folder() && tab.error.is_none()
     }
 
     pub(crate) fn drag_row(

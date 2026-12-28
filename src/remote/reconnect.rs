@@ -54,6 +54,7 @@ impl RemoteTab {
         // targets into the next connection, even if the names still match.
         tab.set_all_marks(false);
         tab.archive = None;
+        tab.results = None;
         tab.remote = Some(next);
         resume
     }

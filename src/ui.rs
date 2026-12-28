@@ -1,5 +1,6 @@
 mod chrome;
 mod labels;
+mod results;
 pub(crate) use labels::RowLabels;
 pub(crate) mod file_menu;
 pub(crate) mod navigation;
@@ -145,9 +146,21 @@ impl Rove {
                         let focused = active && selected;
                         let label = navigation::fit_name(
                             &tab.title(),
-                            if state.tabs.len() > 1 { 16 } else { 22 },
+                            if tab.results.is_some() {
+                                24
+                            } else if state.tabs.len() > 1 {
+                                16
+                            } else {
+                                22
+                            },
                         );
-                        let location = if let Some(remote) = &tab.remote {
+                        let location = if let Some(panel) = &tab.results {
+                            format!(
+                                "{} · {}",
+                                panel.label(),
+                                crate::workflow_ui::clean(&tab.path)
+                            )
+                        } else if let Some(remote) = &tab.remote {
                             remote.location()
                         } else if let Some(view) = &tab.archive {
                             view.label()
@@ -208,25 +221,23 @@ impl Rove {
                                     }))
                                     .child(slot.to_string()),
                             )
-                            .when(
-                                self.places.icons
-                                    && (tab.remote.is_some() || tab.archive.is_some()),
-                                |s| {
-                                    s.child(icon(
-                                        if tab.remote.is_some() {
-                                            Icon::Server
-                                        } else {
-                                            Icon::Package
-                                        },
-                                        rgb(if focused { CURSOR } else { DIRECTORY }).into(),
-                                    ))
-                                },
-                            )
+                            .when(self.places.icons && !tab.is_folder(), |s| {
+                                s.child(icon(
+                                    if tab.results.is_some() {
+                                        Icon::Search
+                                    } else if tab.remote.is_some() {
+                                        Icon::Server
+                                    } else {
+                                        Icon::Package
+                                    },
+                                    rgb(if focused { CURSOR } else { DIRECTORY }).into(),
+                                ))
+                            })
                             .child(
                                 div()
                                     .id(("tab-name", tab.id))
                                     .truncate()
-                                    .max_w(px(164.))
+                                    .max_w(px(if tab.results.is_some() { 190. } else { 164. }))
                                     .min_w(px(24.))
                                     .when(selected, |s| s.font_weight(FontWeight::SEMIBOLD))
                                     .child(label)
@@ -302,7 +313,7 @@ impl Rove {
                 )
                 .when(
                     tab.remote.as_ref().map_or(
-                        tab.history_position == 0 && tab.archive.is_none(),
+                        tab.history_position == 0 && tab.archive.is_none() && tab.results.is_none(),
                         |remote| !remote.has_back(),
                     ),
                     |style| style.opacity(0.35),
@@ -316,7 +327,11 @@ impl Rove {
                 button(
                     ("parent", pane),
                     Icon::ChevronUp,
-                    crate::tr::panels::PARENT_FOLDER_HINT.get(),
+                    if tab.results.is_some() {
+                        crate::tr::results_panel::CLOSE.get()
+                    } else {
+                        crate::tr::panels::PARENT_FOLDER_HINT.get()
+                    },
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.activate(pane, window, cx);
@@ -368,12 +383,19 @@ impl Rove {
                             )
                             .child(split_path_label(&remote.directory, self.active == pane))
                     })
-                    .when(tab.archive.is_none() && tab.remote.is_none(), |row| {
-                        row.child(self.breadcrumbs(pane, cx))
+                    .when_some(tab.results.as_ref(), |row, panel| {
+                        row.cursor_pointer()
+                            .child(results::heading(panel, &tab.path, &self.home))
                     })
+                    .when(tab.is_folder(), |row| row.child(self.breadcrumbs(pane, cx)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active = pane;
-                        this.execute(Command::FocusPath, window, cx);
+                        let action = if this.panes[pane].tab().results.is_some() {
+                            Command::Search
+                        } else {
+                            Command::FocusPath
+                        };
+                        this.execute(action, window, cx);
                     }))
                     .into_any_element()
             }))
@@ -401,7 +423,7 @@ impl Rove {
                         this.execute(Command::FocusFilter, window, cx);
                     })),
             )
-            .when(tab.archive.is_none() && tab.remote.is_none(), |row| {
+            .when(tab.is_folder(), |row| {
                 let marked = self.places.favorites.iter().any(|b| b.0 == tab.path);
                 row.child(
                     div()
@@ -429,7 +451,11 @@ impl Rove {
                 button(
                     ("refresh", pane),
                     Icon::Refresh,
-                    crate::tr::panels::REFRESH_HINT.get(),
+                    if tab.results.is_some() {
+                        crate::tr::results_panel::REFRESH.get()
+                    } else {
+                        crate::tr::panels::REFRESH_HINT.get()
+                    },
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.activate(pane, window, cx);
@@ -524,27 +550,36 @@ impl Rove {
                     this.set_sort(pane, Sort::Size, window, cx)
                 })),
             )
-            .child(
-                detail_cell(
-                    DATE_WIDTH,
-                    label(crate::tr::panels::MODIFIED.get(), Sort::Modified),
-                    if tab.sort == Sort::Modified {
-                        DIRECTORY
-                    } else {
-                        MUTED
-                    },
+            .when(tab.results.is_some(), |bar| {
+                bar.child(detail_cell(
+                    results::WIDTH,
+                    crate::tr::results_panel::FOLDER.get(),
+                    MUTED,
+                ))
+            })
+            .when(tab.results.is_none(), |bar| {
+                bar.child(
+                    detail_cell(
+                        DATE_WIDTH,
+                        label(crate::tr::panels::MODIFIED.get(), Sort::Modified),
+                        if tab.sort == Sort::Modified {
+                            DIRECTORY
+                        } else {
+                            MUTED
+                        },
+                    )
+                    .id(("sort-date", pane))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| Hint(crate::tr::panels::SORT_BY_DATE_HINT.get()))
+                            .into()
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(TEXT)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_sort(pane, Sort::Modified, window, cx)
+                    })),
                 )
-                .id(("sort-date", pane))
-                .tooltip(|_, cx| {
-                    cx.new(|_| Hint(crate::tr::panels::SORT_BY_DATE_HINT.get()))
-                        .into()
-                })
-                .cursor_pointer()
-                .hover(|style| style.text_color(rgb(TEXT)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_sort(pane, Sort::Modified, window, cx)
-                })),
-            )
+            })
     }
 
     fn parent_row(&self, pane: usize, cx: &Context<Self>) -> impl IntoElement {
@@ -590,18 +625,18 @@ impl Rove {
                                 d.child(icon(Icon::Parent, rgb(color).into()))
                             }),
                     )
-                    .child(
-                        if self.panes[pane]
-                            .tab()
-                            .archive
-                            .as_ref()
-                            .is_some_and(|view| view.directory.as_os_str().is_empty())
-                        {
-                            crate::tr::panels::ARCHIVE_PARENT_ROW.get()
-                        } else {
-                            ".."
-                        },
-                    ),
+                    .child(if self.panes[pane].tab().results.is_some() {
+                        crate::tr::results_panel::CLOSE.get()
+                    } else if self.panes[pane]
+                        .tab()
+                        .archive
+                        .as_ref()
+                        .is_some_and(|view| view.directory.as_os_str().is_empty())
+                    {
+                        crate::tr::panels::ARCHIVE_PARENT_ROW.get()
+                    } else {
+                        ".."
+                    }),
             )
             .child(detail_cell(EXT_WIDTH, String::new(), color))
             .child(detail_cell(
@@ -609,7 +644,15 @@ impl Rove {
                 crate::tr::common::PARENT_TAG.get(),
                 color,
             ))
-            .child(detail_cell(DATE_WIDTH, String::new(), color))
+            .child(detail_cell(
+                if self.panes[pane].tab().results.is_some() {
+                    results::WIDTH
+                } else {
+                    DATE_WIDTH
+                },
+                String::new(),
+                color,
+            ))
             .map(|el| self.drag_parent(el, pane, cx))
             .map(|el| self.with_file_menu(el, pane, file_menu::Hit::Parent, cx))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -662,7 +705,7 @@ impl Rove {
         } else {
             MUTED
         };
-        let badge = if tab.archive.is_none() && tab.remote.is_none() {
+        let badge = if tab.is_folder() {
             tab.git.badge(&entry.path)
         } else {
             None
@@ -671,7 +714,11 @@ impl Rove {
             - self.name_gutter()
             - EXT_WIDTH
             - SIZE_WIDTH
-            - DATE_WIDTH
+            - if tab.results.is_some() {
+                results::WIDTH
+            } else {
+                DATE_WIDTH
+            }
             - 10.
             - if badge.is_some() { 21. } else { 0. };
         let labels = self.row_labels.get(
@@ -770,7 +817,12 @@ impl Rove {
                     details_color
                 },
             ))
-            .child(detail_cell(DATE_WIDTH, labels.date, details_color))
+            .when(tab.results.is_some(), |item| {
+                item.child(results::origin(pane, row, tab, &entry.path, details_color))
+            })
+            .when(tab.results.is_none(), |item| {
+                item.child(detail_cell(DATE_WIDTH, labels.date, details_color))
+            })
             .map(|el| self.drag_row(el, pane, row, cx))
             .map(|el| self.with_file_menu(el, pane, file_menu::Hit::Row(row), cx))
             .on_click(cx.listener(move |this, event, window, cx| {
@@ -821,6 +873,8 @@ impl Rove {
                         crate::tr::panels::AWAITING_FOLDER_ACCESS.get()
                     } else if tab.loading || tab.projecting() {
                         crate::tr::panels::READING_FOLDER.get()
+                    } else if tab.results.is_some() && tab.filter.is_empty() {
+                        crate::tr::results_panel::EMPTY.get()
                     } else if tab.filter.is_empty() {
                         crate::tr::panels::EMPTY_FOLDER.get()
                     } else {
@@ -1579,8 +1633,16 @@ impl Render for Rove {
                             .is_some_and(|tab| !self.terminal_visible || tab.issue.is_some()),
                         |view| view.child(self.remote_bar(cx)),
                     )
+                    .when_some(
+                        self.panes[self.active]
+                            .tab()
+                            .results
+                            .as_ref()
+                            .filter(|_| !self.terminal_visible && !self.ai_visible),
+                        |view, panel| view.child(self.result_actions(panel, cx)),
+                    )
                     .when(
-                        self.panes[self.active].tab().archive.is_none()
+                        self.panes[self.active].tab().is_folder()
                             && !self.terminal_visible
                             && !self.ai_visible
                             && self.panes[self.active].tab().remote.is_none(),

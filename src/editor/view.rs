@@ -1,5 +1,9 @@
 use super::*;
-use crate::theme::rgb;
+use crate::{
+    kit::{self, Tip, Tone},
+    theme::rgb,
+    tr::{common, editor_extra as labels},
+};
 
 struct Row {
     start: usize,
@@ -13,22 +17,16 @@ impl Row {
     fn new(doc: &Document, index: usize, y: Pixels, window: &mut Window) -> Self {
         let range = doc.line(index);
         let source = &doc.text[range.clone()];
-        let mut expanded = String::with_capacity(source.len());
-        let mut tabs = Vec::new();
-        let mut previous = 0;
-        let mut column = 0;
-        for (byte, _) in source.match_indices('\t') {
-            let part = &source[previous..byte];
-            column += buffer::columns(part);
-            expanded.push_str(part);
-            let spaces = 4 - column % 4;
-            expanded.push_str(&" ".repeat(spaces));
-            tabs.push((byte, expanded.len()));
-            column += spaces;
-            previous = byte + 1;
-        }
-        expanded.push_str(&source[previous..]);
-        let line = shape(expanded, TEXT, 13., window);
+        let (expanded, tabs) = expand_tabs(source);
+        let line = doc.syntax.with_spans(doc, index, |spans| {
+            if spans.is_empty() {
+                return shape(expanded, TEXT, 13., window);
+            }
+            let runs = styled_runs(expanded.len(), &tabs, spans);
+            window
+                .text_system()
+                .shape_line(expanded.into(), px(13.), &runs, None)
+        });
         let number = shape(
             (index + 1).to_string(),
             if index == doc.row() { ACCENT } else { MUTED },
@@ -46,14 +44,7 @@ impl Row {
     }
     fn x(&self, offset: usize) -> Pixels {
         let local = offset.clamp(self.start, self.end) - self.start;
-        let i = self.tabs.partition_point(|(byte, _)| *byte < local);
-        let extra = if i == 0 {
-            0
-        } else {
-            let (byte, end) = self.tabs[i - 1];
-            end - (byte + 1)
-        };
-        self.line.x_for_index(local + extra)
+        self.line.x_for_index(expanded_index(&self.tabs, local))
     }
     fn offset(&self, x: Pixels) -> usize {
         if x <= px(0.) {
@@ -81,15 +72,65 @@ impl Row {
     }
 }
 
-fn shape(text: String, color: u32, size: f32, window: &mut Window) -> ShapedLine {
-    let run = TextRun {
-        len: text.len(),
+fn expand_tabs(source: &str) -> (String, Vec<(usize, usize)>) {
+    let mut expanded = String::with_capacity(source.len());
+    let mut tabs = Vec::new();
+    let mut previous = 0;
+    let mut column = 0;
+    for (byte, _) in source.match_indices('\t') {
+        let part = &source[previous..byte];
+        column += buffer::columns(part);
+        expanded.push_str(part);
+        let spaces = 4 - column % 4;
+        expanded.push_str(&" ".repeat(spaces));
+        tabs.push((byte, expanded.len()));
+        column += spaces;
+        previous = byte + 1;
+    }
+    expanded.push_str(&source[previous..]);
+    (expanded, tabs)
+}
+
+/// GPUI styles and cursor geometry both refer to the displayed UTF-8 bytes.
+fn expanded_index(tabs: &[(usize, usize)], offset: usize) -> usize {
+    let i = tabs.partition_point(|(byte, _)| *byte < offset);
+    if i == 0 {
+        return offset;
+    }
+    let (byte, end) = tabs[i - 1];
+    offset + end - (byte + 1)
+}
+
+fn run(len: usize, color: u32) -> TextRun {
+    TextRun {
+        len,
         font: font(crate::platform::MONO_FONT),
         color: rgb(color).into(),
         background_color: None,
         underline: None,
         strikethrough: None,
-    };
+    }
+}
+fn styled_runs(len: usize, tabs: &[(usize, usize)], spans: &[syntax::Span]) -> Vec<TextRun> {
+    let mut runs = Vec::with_capacity(2 * spans.len() + 1);
+    let mut cursor = 0;
+    for span in spans {
+        let start = expanded_index(tabs, span.range.start);
+        let end = expanded_index(tabs, span.range.end);
+        if cursor < start {
+            runs.push(run(start - cursor, TEXT));
+        }
+        runs.push(run(end - start, span.color()));
+        cursor = end;
+    }
+    if cursor < len {
+        runs.push(run(len - cursor, TEXT));
+    }
+    runs
+}
+
+fn shape(text: String, color: u32, size: f32, window: &mut Window) -> ShapedLine {
+    let run = run(text.len(), color);
     window
         .text_system()
         .shape_line(text.into(), px(size), &[run], None)
@@ -102,6 +143,7 @@ pub(super) struct Layout {
     first: usize,
     visible: usize,
     horizontal: Pixels,
+    hits: Vec<Range<usize>>,
 }
 impl Layout {
     fn new(editor: &FileEditor, rect: Bounds<Pixels>, window: &mut Window) -> Self {
@@ -133,7 +175,15 @@ impl Layout {
                 horizontal = x - width;
             }
         }
+        let hits = if matches!(editor.tool, Tool::Find | Tool::Replace)
+            && let Some(matches) = &editor.matches
+        {
+            matches.visible(doc, first..first + rows.len())
+        } else {
+            Vec::new()
+        };
         Self {
+            hits,
             rect,
             left,
             rows,
@@ -177,7 +227,7 @@ impl Layout {
                         self.rect.size.height,
                     ),
                 ),
-                rgb(0x12181e),
+                rgb(PANEL),
             ));
             window.paint_quad(fill(
                 Bounds::new(
@@ -193,7 +243,7 @@ impl Layout {
                             point(self.rect.left(), row.y),
                             size(self.rect.size.width, px(ROW)),
                         ),
-                        rgb(0x192630),
+                        rgb(0x1b252e),
                     ));
                     window.paint_quad(fill(
                         Bounds::new(point(self.rect.left(), row.y), size(px(2.), px(ROW))),
@@ -208,7 +258,20 @@ impl Layout {
                 );
             }
             window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                let mut hits = self.hits.iter().peekable();
                 for (i, row) in self.rows.iter().enumerate() {
+                    while let Some(hit) = hits.next_if(|item| item.start < row.end) {
+                        if *hit != selection {
+                            let x = row.x(hit.start);
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(start_x + x, row.y + px(ROW - 2.)),
+                                    size((row.x(hit.end) - x).max(px(1.)), px(1.)),
+                                ),
+                                rgb(WARM),
+                            ));
+                        }
+                    }
                     if !selection.is_empty()
                         && selection.start <= row.end
                         && selection.end > row.start
@@ -225,7 +288,7 @@ impl Layout {
                                 point(start_x + x, row.y),
                                 size((end - x).max(px(1.)), px(ROW)),
                             ),
-                            rgb(if focused { 0x275674 } else { 0x334759 }),
+                            rgb(if focused { 0x254556 } else { 0x1c3746 }),
                         ));
                     }
                     let _ = row.line.paint(point(start_x, row.y), px(ROW), window, cx);
@@ -279,12 +342,167 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div>
         .cursor_pointer()
         .border_1()
         .border_color(rgb(if primary { 0x397b9a } else { LINE }))
-        .bg(rgb(if primary { 0x1c3746 } else { 0x151b21 }))
-        .text_color(rgb(if primary { 0x98d8f6 } else { TEXT }))
+        .bg(rgb(if primary { 0x1c3746 } else { PANEL }))
+        .text_color(rgb(if primary { ACCENT } else { TEXT }))
         .hover(|style| style.bg(rgb(0x253b4b)))
         .child(label)
 }
 impl FileEditor {
+    fn tool_strip(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let field = |view: &Entity<TextInput>| {
+            let focused = view.read(cx).focus_handle.is_focused(window);
+            div()
+                .min_w_0()
+                .flex_1()
+                .max_w(px(360.))
+                .border_1()
+                .border_color(rgb(if focused { ACCENT } else { LINE }))
+                .child(view.clone())
+        };
+        let row = div()
+            .flex_none()
+            .h(px(42.))
+            .px_3()
+            .flex()
+            .gap_2()
+            .items_center()
+            .bg(rgb(BASE))
+            .border_b_1()
+            .border_color(rgb(LINE));
+        let close = kit::button("editor-tool-close", Tone::Quiet)
+            .child("Esc")
+            .on_click(cx.listener(|editor, _, _, cx| {
+                editor.hide_find();
+                cx.notify();
+            }));
+        if self.tool == Tool::GoTo {
+            return row
+                .child(div().text_color(rgb(ACCENT)).child(labels::LOCATION.get()))
+                .child(field(&self.location))
+                .child(
+                    kit::button("editor-jump", Tone::Primary)
+                        .child(labels::GO_TO.get())
+                        .child("↵")
+                        .on_click(cx.listener(|editor, _, _, cx| {
+                            let target = editor.location.read(cx).text();
+                            editor.go_to(&target);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(if self.invalid_location {
+                            0xf49e9a
+                        } else {
+                            MUTED
+                        }))
+                        .child(labels::bad_location(&self.doc.rows())),
+                )
+                .child(close)
+                .into_any_element();
+        }
+        let matches = self
+            .matches
+            .as_ref()
+            .filter(|m| m.revision == self.doc.revision);
+        let count = matches.map_or(0, |m| m.count);
+        let ordinal = matches
+            .and_then(|m| m.selected(&self.doc))
+            .map_or(0, |i| i + 1);
+        let (hint, color) = if let Some(error) = self.tool_error {
+            (error.to_string(), 0xf49e9a)
+        } else if let Some(done) = self.replaced {
+            (labels::replaced(&done), 0x89debf)
+        } else if self.query.is_empty() {
+            (String::new(), MUTED)
+        } else if count == 0 {
+            (common::NO_MATCHES.get().into(), WARM)
+        } else {
+            (format!("{ordinal}/{count}"), ACCENT)
+        };
+        row.child(field(&self.find))
+            .child(
+                kit::button(
+                    "editor-case",
+                    if self.sensitive {
+                        Tone::Active
+                    } else {
+                        Tone::Standard
+                    },
+                )
+                .child("Aa")
+                .tooltip(|_, cx| cx.new(|_| Tip(labels::MATCH_CASE.get().into())).into())
+                .on_click(cx.listener(|editor, _, _, cx| {
+                    editor.sensitive = !editor.sensitive;
+                    editor.matches = None;
+                    editor.find_match(false, true);
+                    cx.notify();
+                })),
+            )
+            .child(
+                kit::button("editor-prev", Tone::Standard)
+                    .child("↑")
+                    .tooltip(|_, cx| cx.new(|_| Tip(hotkey!(shift, "G").into())).into())
+                    .on_click(cx.listener(|editor, _, _, cx| {
+                        editor.find_match(true, false);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                kit::button("editor-next", Tone::Standard)
+                    .child("↓")
+                    .tooltip(|_, cx| cx.new(|_| Tip(hotkey!(primary, "G").into())).into())
+                    .on_click(cx.listener(|editor, _, _, cx| {
+                        editor.find_match(false, false);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(118.))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(rgb(color))
+                    .child(hint.clone())
+                    .id("editor-match-info")
+                    .tooltip(move |_, cx| cx.new(|_| Tip(hint.clone().into())).into()),
+            )
+            .when(self.tool == Tool::Replace, |row| {
+                let tone = if count > 0 {
+                    Tone::Active
+                } else {
+                    Tone::Disabled
+                };
+                row.child(field(&self.replacement))
+                    .child(
+                        kit::button("editor-do-replace", tone)
+                            .child(common::REPLACE.get())
+                            .child("↵")
+                            .on_click(cx.listener(|editor, _, _, cx| {
+                                let value = editor.replacement.read(cx).text();
+                                editor.replace_matches(&value, false);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        kit::button("editor-replace-all", tone)
+                            .child(labels::REPLACE_ALL.get())
+                            .child(kit::key(hotkey!(primary, "↵")))
+                            .on_click(cx.listener(|editor, _, _, cx| {
+                                let value = editor.replacement.read(cx).text();
+                                editor.replace_matches(&value, true);
+                                cx.notify();
+                            })),
+                    )
+            })
+            .when(self.tool == Tool::Find, |row| row.child(div().flex_1()))
+            .child(close)
+            .into_any_element()
+    }
+
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.snapshot.is_none() {
             return div()
@@ -480,9 +698,16 @@ impl Render for FileEditor {
             .font_family(crate::platform::MONO_FONT)
             .text_size(px(12.))
             .line_height(px(ROW))
-            .key_context("RoveEditor")
+            .key_context(if self.tool == Tool::Replace {
+                "RoveEditor EditorReplace"
+            } else {
+                "RoveEditor"
+            })
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::key))
+            .on_action(
+                cx.listener(|editor, _: &crate::app::FocusPath, w, cx| editor.open_location(w, cx)),
+            )
             .on_action(
                 cx.listener(|editor, _: &crate::app::FocusFilter, window, cx| {
                     editor.open_find(window, cx);
@@ -541,11 +766,30 @@ impl Render for FileEditor {
                             button(
                                 "editor-find",
                                 crate::tr::common::FIND_HINT.get(),
-                                self.searching,
+                                self.tool == Tool::Find,
                             )
                             .on_click(
                                 cx.listener(|editor, _, window, cx| editor.open_find(window, cx)),
                             ),
+                        )
+                        .child(
+                            kit::button(
+                                "editor-replace",
+                                if self.tool == Tool::Replace {
+                                    Tone::Active
+                                } else {
+                                    Tone::Quiet
+                                },
+                            )
+                            .child(common::REPLACE.get())
+                            .child(kit::key(if cfg!(target_os = "linux") {
+                                "Ctrl+H"
+                            } else {
+                                hotkey!(alt, "F")
+                            }))
+                            .on_click(cx.listener(
+                                |editor, _, w, cx| editor.open_search(Tool::Replace, w, cx),
+                            )),
                         )
                         .child(
                             button("editor-save", crate::tr::editor::SAVE_SHORTCUT.get(), dirty)
@@ -560,60 +804,8 @@ impl Render for FileEditor {
                             ),
                     ),
             )
-            .when(self.searching, |element| {
-                element.child(
-                    div()
-                        .flex_none()
-                        .h(px(40.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .border_b_1()
-                        .border_color(rgb(LINE))
-                        .child(div().w(px(360.)).child(self.find.clone()))
-                        .child(
-                            button(
-                                "editor-prev",
-                                hotkey!("↑  ⇧⌘", "↑  Ctrl+Shift+", "G"),
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                |editor, _, _, cx| {
-                                    editor.find_match(true, false);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            button("editor-next", hotkey!("↓  ⌘", "↓  Ctrl+", "G"), false)
-                                .on_click(cx.listener(|editor, _, _, cx| {
-                                    editor.find_match(false, false);
-                                    cx.notify();
-                                })),
-                        )
-                        .when(!self.query.is_empty() && !self.found, |element| {
-                            element.child(
-                                div()
-                                    .text_color(rgb(WARM))
-                                    .child(crate::tr::common::NO_MATCHES.get()),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(
-                            button(
-                                "editor-hide-find",
-                                crate::tr::editor::CLOSE_SEARCH.get(),
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                |editor, _, _, cx| {
-                                    editor.hide_find();
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                )
+            .when(self.tool != Tool::Closed, |element| {
+                element.child(self.tool_strip(window, cx))
             })
             .child(
                 div()
@@ -667,25 +859,73 @@ impl Render for FileEditor {
                     .child(div().text_color(rgb(ACCENT)).child("F2"))
                     .child(crate::tr::editor::SAVE.get())
                     .child(div().text_color(rgb(ACCENT)).child(hotkey!(primary, "Z")))
-                    .child(crate::tr::common::CANCEL.get())
+                    .child(crate::tr::workflow::UNDO.get())
                     .child(div().text_color(rgb(ACCENT)).child("Esc"))
                     .child(crate::tr::common::CLOSE.get())
                     .child(div().flex_1())
                     .when(self.snapshot.is_some(), |footer| {
-                        footer.child(encoding).child(eol).child(
-                            div().text_color(rgb(TEXT)).child(
-                                crate::tr::editor::CursorPosition {
-                                    column: &(self.doc.column() + 1),
-                                    line: &(row + 1),
-                                    lines: &self.doc.rows(),
-                                }
-                                .render(),
-                            ),
-                        )
+                        footer
+                            .child(div().text_color(rgb(ACCENT)).child(self.doc.syntax.name()))
+                            .child(encoding)
+                            .child(eol)
+                            .child(
+                                kit::button(
+                                    "editor-goto",
+                                    if self.tool == Tool::GoTo {
+                                        Tone::Active
+                                    } else {
+                                        Tone::Quiet
+                                    },
+                                )
+                                .child(
+                                    crate::tr::editor::CursorPosition {
+                                        column: &(self.doc.column() + 1),
+                                        line: &(row + 1),
+                                        lines: &self.doc.rows(),
+                                    }
+                                    .render(),
+                                )
+                                .child(kit::key(hotkey!(primary, "L")))
+                                .tooltip(|_, cx| {
+                                    cx.new(|_| Tip(labels::LOCATION.get().into())).into()
+                                })
+                                .on_click(
+                                    cx.listener(|editor, _, w, cx| editor.open_location(w, cx)),
+                                ),
+                            )
                     }),
             )
             .when(self.confirm.is_some(), |element| {
                 element.child(self.confirmation(cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expand_tabs, expanded_index, styled_runs};
+    use crate::editor::{buffer::Document, syntax::Highlighter};
+    use std::path::Path;
+    #[test]
+    fn syntax_runs_share_the_cursor_tab_map() {
+        let text = "\tfn\tпривет() { \"\t🦀\"; }";
+        let (expanded, tabs) = expand_tabs(text);
+        assert_eq!(expanded, "    fn  привет() { \"    🦀\"; }");
+        let mut doc = Document::open(text, 1).unwrap();
+        doc.syntax = Highlighter::new(Path::new("source.rs"));
+        assert_eq!(expanded_index(&tabs, 1), 4);
+        assert_eq!(expanded_index(&tabs, 4), 8);
+        assert_eq!(expanded_index(&tabs, text.len()), expanded.len());
+        doc.syntax.with_spans(&doc, 0, |spans| {
+            let runs = styled_runs(expanded.len(), &tabs, spans);
+            assert_eq!(runs[0].len, 4);
+            assert_eq!(runs[1].len, 2);
+            let mut start = 0;
+            for run in runs {
+                start += run.len;
+                assert!(expanded.is_char_boundary(start));
+            }
+            assert_eq!(start, expanded.len());
+        });
     }
 }

@@ -53,7 +53,8 @@ The table uses macOS shortcuts. On Linux, use **Ctrl** for Command and **Alt** f
 | --- | --- |
 | `Tab` · `Enter` · `⌫` | Switch panes, open the selected item, go to the parent folder |
 | `Space` · `F5` · `F6` | Mark items, copy or move to the opposite pane |
-| `Ctrl Q` · `F3` · `F4` | Preview in the other pane, view or edit |
+| `Ctrl Q` · `F3` · `F4` | Preview in the other pane, [view a file](docs/guide.md#preview-and-viewer) or [edit text](docs/guide.md#editor) |
+| `⌥F7` · `⌥P` | Search a folder tree and work with the matches in a [search tab](docs/guide.md#search-tabs) |
 | `⌘P` · `⌘K` | Find a file or search for a command in either language |
 | `⌘⇧S` · `⌘I` | Open SFTP connections or change permissions on a remote item |
 | `F12` | Pause a transfer, reorder the queue or inspect [recent operations](docs/guide.md#background-operations) |

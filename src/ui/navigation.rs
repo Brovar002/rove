@@ -297,7 +297,10 @@ impl Rove {
             width
         };
         let readonly = tab.archive.is_some();
-        let rights = tab.current_entry().and_then(|e| e.permissions());
+        let rights = tab
+            .current_entry()
+            .filter(|_| tab.results.is_none())
+            .and_then(|e| e.permissions());
         let count = characters + formatted.chars().count();
         let free = panel_width - 64. - (count as f32 * 6.7) - if readonly { 82. } else { 0. };
         let rights = rights.filter(|_| free >= 165.);
@@ -326,7 +329,14 @@ impl Rove {
                 div().flex_1().text_right().min_w_0().truncate().child(
                     tab.current_entry()
                         .filter(|_| name_limit > 5)
-                        .map(|e| fit_name(&e.name, name_limit))
+                        .map(|e| {
+                            if tab.results.is_some() {
+                                let path = e.path.strip_prefix(&tab.path).unwrap_or(&e.path);
+                                fit_name(&crate::workflow_ui::clean(path), name_limit)
+                            } else {
+                                fit_name(&e.name, name_limit)
+                            }
+                        })
                         .unwrap_or_default(),
                 ),
             )

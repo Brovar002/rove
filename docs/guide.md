@@ -60,9 +60,26 @@ Press the Search button, `⌘⇧F` or `⌥F7` to search the active folder and it
 
 - `Enter` in a field starts a search. `⌘Enter` also starts it. `⌘I` toggles case sensitivity and `⌥H` toggles hidden entries.
 - In the results, `Enter` reveals the item in a pane. `F3` opens the viewer and `F4` opens the editor. Both jump to the first content match when searching inside files.
+- Press `⌥P` (**To panel**) to put the current results in a new tab in the active pane. The original folder stays open. If a scan is still running, the tab contains the hits received so far.
 - `Esc` interrupts a scan or closes the search window.
 
 Each field accepts up to 4,096 bytes. Search returns up to 10,000 results and descends up to 128 levels. It skips symbolic links and special files. During a content search, a zero byte in a block read from a file marks it as binary.
+
+### Search tabs
+
+For example, search for `*.rs` containing `fn main`, then press `⌥P`. The **Folder** column shows each file’s relative folder and the line of its first match. A dot means the search root. Hover over the location to see the full path.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Select a file in its containing folder or open a directory. The results stay in their own tab. |
+| `F3` / `F4` | View or edit at the first content match. In the viewer, `F4` carries a selected match into the editor. |
+| `Space`, then `F5` / `F6` | Mark files across folders and copy or move them to the opposite local folder. Check the full paths in the confirmation. |
+| `F2` / `F8` | Rename a file or a group in one folder, or send selected items to the Trash. |
+| `⌘F` / `⌥F7` | Filter the current list by name or edit the original search. |
+| `⌘R` / `Esc` | Repeat the recursive search or stop the refresh. |
+| `⌘W` / `⌫` | Close the results tab. |
+
+A search tab references real local paths. File operations affect the originals. Choose a regular folder as the destination and mark a folder separately from its contents. Rove rejects overlapping sources. A partial list can also indicate inaccessible folders or the result limit. Refresh after external changes. Search queries and hit lists are temporary and stay out of the saved session.
 
 ### Find duplicates
 
@@ -90,11 +107,31 @@ The scan skips symbolic links, files with multiple hard links, other mounted dev
 
 `Ctrl Q` temporarily replaces the opposite pane with a preview. Move the cursor to inspect text, images, binary data or the first 128 entries in a folder. `Esc` or `Ctrl Q` restores the pane. `F3` opens the full viewer.
 
-The viewer reads text and hex in 64 KiB pages. `Page Up` and `Page Down` change pages. `⌘⇧H` toggles hex. `⌘F` searches the current page, `⌘G` finds the next match and `⌘⇧G` finds the previous one. Page keys also work in the search field. The first `Esc` leaves search and returns focus to the page. Press it again to return to the files. Images are limited to 32 MiB and 16 megapixels. Animated files show their first frame.
+Rove reads text and hex in 64 KiB pages with a small overlap for characters and matches that cross a boundary. The first page uses line numbers. Later pages show row numbers relative to the page, prefixed with `+`. The status bar shows absolute byte offsets.
+
+| Key | Action |
+| --- | --- |
+| `Page Up` / `Page Down` | Previous or next page, including while searching |
+| `⌘Home` / `⌘End` | First or last page |
+| `F7` or `⌘F` | Search across the entire file. Text search ignores case and treats the query literally. |
+| `Enter` / `⇧Enter` in search, or `⌘G` / `⌘⇧G` | Next or previous match, wrapping at the ends |
+| `⌘L` | Jump to a zero-based byte offset, such as `65536` or `0x10000` |
+| `⌘⇧H` | Toggle hex. Search for byte pairs such as `ff 00 41` in this mode. |
+| `F8` | Choose Auto, UTF‑8, Windows‑1251, KOI8‑R, UTF‑16LE or UTF‑16BE with the arrow keys and press `Enter` |
+| `⌘⇧L` | Follow the end of a local text log. Repeat to stop. |
+| `F4` | Edit eligible local UTF‑8 text at the selected match or visible position |
+| `Esc` | Leave the current tool, then close the viewer |
+
+The search query is limited to 1,024 UTF‑8 bytes. Auto checks for a byte order mark and otherwise uses UTF‑8 for text. Choose a legacy encoding explicitly. The choice affects the view only. Following a log also handles truncation and replacement of the file at the same path. SFTP and archive previews are temporary snapshots. Images are limited to 32 MiB and 16 megapixels. Animated files show their first frame.
 
 ### Editor
 
-`F4` opens regular UTF-8 files up to 4 MiB with lines up to 64 KiB. The editor supports selection, multiline paste, undo (`⌘Z`), redo (`⌘⇧Z` or `⌘Y`) and search (`⌘F`, `⌘G`, `⌘⇧G`).
+`F4` opens regular UTF‑8 files up to 4 MiB with lines up to 64 KiB. Line numbers and the status bar track the cursor. The file name selects syntax highlighting for Rust, JavaScript, TypeScript, Python, shell scripts, C/C++, Go, JSON, YAML, TOML and SQL. Other files use plain text.
+
+- **Jump.** Press `⌘L` or click the position in the status bar. Enter a line or a line and column such as `42:8`. Both start at one.
+- **Find.** Press `⌘F` and enter a single line of text. Toggle **Aa** to match case. Use `⌘G` and `⌘⇧G` to move between literal matches.
+- **Replace.** Press `⌘⌥F` on Mac or `Ctrl+H` on Linux. Use `Tab` to switch fields. In the replacement field, `Enter` replaces one match and `⌘Enter` replaces all matches. On Linux use `Ctrl+Enter`. Leave the replacement empty to delete matches.
+- **Undo.** A full replacement counts as one edit. Use `⌘Z` to undo or `⌘⇧Z` to redo. Press `Esc` to leave the tool and return to the text.
 
 Use `⌘S` or `F2` to save. Closing with `Esc`, `⌘W` or `⌘Q` prompts you about unsaved edits. Rove preserves the byte order mark, original line endings and standard file permissions. Before replacing a local file it checks that the owner and group will be preserved. If the file changed on disk, the editor keeps your edits in memory and stops the save. It refuses to open symbolic links and hard-linked files for writing.
 

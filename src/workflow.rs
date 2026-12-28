@@ -113,6 +113,9 @@ fn operation_sources(tab: &Tab, kind: OperationKind) -> Result<Vec<PathBuf>, Str
             .map_err(|error| error.to_string())?;
     }
     let sources = selection_paths(tab);
+    if tab.results.is_some() && crate::app::results::overlapping(&sources) {
+        return Err(crate::tr::results_panel::NESTED.get().into());
+    }
     if sources.is_empty() {
         return Err(crate::tr::workflow::SELECTION_REQUIRED.get().into());
     }
@@ -130,27 +133,46 @@ impl From<Sort> for SavedSort {
     }
 }
 
+// Keep temporary queries and their text out of the saved session. If the
+// last normal tab was closed, restore the search root as a regular folder.
+fn saved_tabs(tabs: &[Tab]) -> impl Iterator<Item = (usize, &Tab)> {
+    let temporary_only = tabs.iter().all(|tab| tab.results.is_some());
+    tabs.iter()
+        .enumerate()
+        .filter(move |(i, tab)| tab.results.is_none() || (temporary_only && *i == 0))
+}
+
+fn saved_slot(tabs: &[Tab], active: usize) -> usize {
+    saved_tabs(tabs)
+        .take_while(|(i, _)| *i <= active)
+        .count()
+        .saturating_sub(1)
+}
+
 fn tabs_match(saved: &PaneState, tabs: &[Tab], active_tab: usize) -> bool {
-    saved.active_tab == active_tab
-        && saved.tabs.len() == tabs.len()
-        && saved.tabs.iter().zip(tabs).all(|(stored, tab)| {
-            stored.path == tab.path
-                && stored.sort == tab.sort.into()
-                && stored.descending == tab.descending
-        })
+    saved.active_tab == saved_slot(tabs, active_tab)
+        && saved.tabs.len() == saved_tabs(tabs).count()
+        && saved
+            .tabs
+            .iter()
+            .zip(saved_tabs(tabs))
+            .all(|(stored, (_, tab))| {
+                stored.path == tab.path
+                    && stored.sort == tab.sort.into()
+                    && stored.descending == tab.descending
+            })
 }
 
 fn snapshot_tabs(tabs: &[Tab], active_tab: usize) -> PaneState {
     PaneState {
-        tabs: tabs
-            .iter()
-            .map(|tab| TabState {
+        tabs: saved_tabs(tabs)
+            .map(|(_, tab)| TabState {
                 path: tab.path.clone(),
                 sort: tab.sort.into(),
                 descending: tab.descending,
             })
             .collect(),
-        active_tab,
+        active_tab: saved_slot(tabs, active_tab),
     }
 }
 
@@ -292,8 +314,7 @@ impl Rove {
         use crate::operations::volume::{self, Expected};
         let path = volume::folder(kind, destination)?;
         for tab in self.panes.iter().map(|pane| pane.tab()) {
-            if tab.archive.is_none()
-                && tab.remote.is_none()
+            if tab.is_folder()
                 && tab.path == path
                 && let Some(id) = tab.directory_id
             {
@@ -424,6 +445,21 @@ impl Rove {
             return;
         };
         let cut = pending.cut();
+        let touched = match &pending.work {
+            Work::Local(job) => {
+                let mut roots = Vec::new();
+                if job.request.kind != OperationKind::Trash {
+                    roots.push(job.request.destination.clone());
+                }
+                if matches!(job.request.kind, OperationKind::Move | OperationKind::Trash) {
+                    roots.extend(job.request.sources.iter().cloned());
+                }
+                roots
+            }
+            Work::Transfer(_, copy) if !copy.upload => vec![copy.local.clone()],
+            Work::Transfer(..) => Vec::new(),
+            Work::Sync { plan, .. } => vec![plan.local.clone()],
+        };
         let job = match self.transfers.begin(pending) {
             Work::Local(QueuedOperation {
                 request, expected, ..
@@ -495,8 +531,15 @@ impl Rove {
                                     this.start_next_operation(cx);
                                     if !this.quitting {
                                         // Establish the next owner before polling a shared SFTP wire.
-                                        this.reload(0, cx);
-                                        this.reload(1, cx);
+                                        if !touched.is_empty() {
+                                            this.invalidate_results(&touched);
+                                        }
+                                        for pane in 0..2 {
+                                            let tab = this.panes[pane].tab();
+                                            if tab.results.is_none() || tab.dirty {
+                                                this.reload(pane, cx);
+                                            }
+                                        }
                                     }
                                 }
                                 if changed || finished {
@@ -611,32 +654,58 @@ impl Rove {
         else {
             return;
         };
-        self.preview_path(path, None, window, cx);
+        let range = self.panes[self.active]
+            .tab()
+            .results
+            .as_ref()
+            .and_then(|p| p.position(&path))
+            .map(|(_, range)| range);
+        self.preview_path(path, range, window, cx);
     }
 
     pub fn preview_path(
         &mut self,
         path: PathBuf,
-        offset: Option<u64>,
+        range: Option<std::ops::Range<u64>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| match offset {
-            Some(offset) => FileViewer::open_at(path, offset, cx),
-            None => FileViewer::open(path, cx),
+        let tab = self.panes[self.active].tab();
+        let can_edit = tab.archive.is_none()
+            && tab.remote.is_none()
+            && self.tools.preview.is_none()
+            && !self.tools.panel_open()
+            && (self.search.is_some()
+                || tab
+                    .current_entry()
+                    .is_some_and(|e| e.path == path && !e.is_symlink));
+        let view = cx.new(|cx| {
+            let mut view = match range {
+                Some(hit) => FileViewer::open_match(path, hit, cx),
+                None => FileViewer::open(path, cx),
+            };
+            view.can_edit = can_edit;
+            view
         });
-        self.viewer_subscription =
-            Some(
-                cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-                    if matches!(event, ViewerEvent::Close) {
-                        this.viewer = None;
-                        this.viewer_subscription = None;
-                        this.tools.preview = None;
-                        this.restore_list_focus(window, cx);
-                        cx.notify();
+        self.viewer_subscription = Some(cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event, window, cx| {
+                if matches!(event, ViewerEvent::Edit(..)) && (!can_edit || this.has_conflict()) {
+                    return;
+                }
+                this.viewer = None;
+                this.viewer_subscription = None;
+                this.tools.preview = None;
+                match event {
+                    ViewerEvent::Close => this.restore_list_focus(window, cx),
+                    ViewerEvent::Edit(path, offset) => {
+                        this.edit_at_byte(path.clone(), *offset, window, cx)
                     }
-                }),
-            );
+                }
+                cx.notify();
+            },
+        ));
         view.read(cx).focus_handle.focus(window);
         self.viewer = Some(view);
         cx.notify();
@@ -666,6 +735,12 @@ impl Rove {
 
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay_open() {
+            return;
+        }
+        if self.panes[self.active].tab().results.is_some() {
+            if self.terminal_visible {
+                self.hide_terminal(window, cx);
+            }
             return;
         }
         let target = match self.terminal_target() {
@@ -881,7 +956,7 @@ impl Rove {
     }
 
     pub fn run_in_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay_open() || self.panes[self.active].tab().remote.is_some() {
+        if self.overlay_open() || !self.panes[self.active].tab().is_folder() {
             return;
         }
         let command = self.shell_input.read(cx).text();
@@ -1132,6 +1207,38 @@ mod tests {
             assert!(!tabs_match(&saved, &tabs, 1));
             assert!(tabs_match(&snapshot_tabs(&tabs, 1), &tabs, 1));
         }
+    }
+
+    #[test]
+    fn search_queries_are_session_only_and_regular_tabs_keep_their_slot() {
+        let mut results = Tab::new(2, "/first".into());
+        results.results = Some(crate::app::results::Results {
+            query: crate::search::Query {
+                name: "private".into(),
+                text: "test".into(),
+                case_sensitive: false,
+                hidden: false,
+            },
+            matches: Default::default(),
+            partial: true,
+            stats: Default::default(),
+        });
+        let tabs = [
+            Tab::new(1, "/first".into()),
+            results,
+            Tab::new(3, "/last".into()),
+        ];
+        let saved = snapshot_tabs(&tabs, 2);
+        assert_eq!(saved.active_tab, 1);
+        assert_eq!(saved.tabs.len(), 2);
+        assert_eq!(saved.tabs[1].path, Path::new("/last"));
+        assert!(tabs_match(&saved, &tabs, 2));
+        let in_results = snapshot_tabs(&tabs, 1);
+        assert_eq!(in_results.active_tab, 0);
+        assert!(tabs_match(&in_results, &tabs, 1));
+        let last = snapshot_tabs(&tabs[1..2], 0);
+        assert_eq!(last.tabs.len(), 1);
+        assert_eq!(last.tabs[0].path, Path::new("/first"));
     }
 
     #[test]

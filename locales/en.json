@@ -627,7 +627,6 @@
   },
   "editor": {
     "binary_file": "Binary file. Press F3 to view it.",
-    "close_search": "Close search  Esc",
     "cursor_position": "Ln %{line} / %{lines}   Col %{column}",
     "discard_changes": "Don’t save  ⌘D",
     "external_changes": "The file changed on disk. Your edits are still in the editor. Copy them before closing.",
@@ -1395,12 +1394,11 @@
     "undone": "Undone · %{count}"
   },
   "viewer": {
-    "current_line": "Line %{line} of %{total}",
     "empty_file": "Empty file",
     "external_preview_required": "In-app preview requires an image under 32 MiB. Open it in an external app.",
     "file_unavailable": "File unavailable",
-    "find_label": "Find on current page",
-    "find_placeholder": "Find on this page…",
+    "find_label": "Entire file",
+    "find_placeholder": "Find in file…",
     "hex": "Hex",
     "image": "Image",
     "image_decode_failed": "Could not decode image. %{error}",
@@ -1810,5 +1808,52 @@
     "copy_excluded": "Excluded items",
     "copy_notice": "Use Original ↔ Copy to inspect the full copy. Check for private data before allowing access.",
     "quit_unsaved": "Quit without saving"
+  },
+  "editor_extra": {
+    "go_to": "Go to",
+    "location": "Line or line:column",
+    "bad_location": "Enter a line between 1 and %{lines} and an optional column.",
+    "replace_with": "Replace with…",
+    "replace_all": "Replace all",
+    "replaced": "Replaced %{count}",
+    "match_case": "Match case",
+    "shorter_query": "Shorten the query or enable Match case.",
+    "plain_text": "Plain text"
+  },
+  "viewer_extra": {
+    "encoding": "Encoding",
+    "auto": "Auto",
+    "edit": "F4  Edit",
+    "follow": "Follow",
+    "following": "Live",
+    "jump": "Go to byte",
+    "jump_prompt": "Byte offset, e.g. 4096 or 0x1000",
+    "jump_range": "Enter an offset between 0 and %{end}.",
+    "hit_byte": "Byte %{offset}",
+    "wrap": "Wrapped",
+    "searching": "Searching · %{percent}%",
+    "query_limit": "Use at most 1,024 UTF-8 bytes.",
+    "hex_prompt": "Hex bytes, e.g. FF 00 A1",
+    "hex_invalid": "Enter pairs of hex digits.",
+    "changed": "The file changed. Search again.",
+    "waiting": "Waiting for the log…",
+    "invalid_encoding": "Invalid code units replaced",
+    "choose_hint": "← →   Enter   Esc"
+  },
+  "search_extra": {
+    "to_panel_hint": "⌥P  To panel"
+  },
+  "results_panel": {
+    "nested": "Mark the folder or its contents separately.",
+    "folder": "Folder",
+    "open_folder": "Show in folder",
+    "close": "Close results",
+    "partial": "Partial",
+    "refresh": "Repeat search",
+    "refine": "Edit search",
+    "unavailable": "Open a regular folder for this action.",
+    "destination": "Choose a destination folder in the other pane.",
+    "summary": "%{checked} checked · %{skipped} skipped",
+    "empty": "No results. Edit the search or refresh."
   }
 }

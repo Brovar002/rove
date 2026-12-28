@@ -147,6 +147,7 @@ impl Rove {
                     return;
                 }
                 if report.moved.is_empty() {
+                    this.invalidate_results(&[]);
                     for pane in 0..2 {
                         if this.panes[pane].tab().remote.is_none()
                             && this.panes[pane].tab().archive.is_none()

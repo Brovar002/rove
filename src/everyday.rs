@@ -204,7 +204,9 @@ impl Rove {
     }
 
     pub fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.panes[self.active].tab().current_entry() else {
+        let tab = self.panes[self.active].tab_mut();
+        tab.focus_rename_target();
+        let Some(entry) = tab.current_entry() else {
             self.status = Some(crate::tr::clipboard::SELECTION_REQUIRED.get().into());
             return;
         };
@@ -284,9 +286,11 @@ impl Rove {
                     Err(error) => {
                         draft.saving = false;
                         draft.error = Some(error.to_string());
+                        let tab = this.panes[draft.pane].tab();
                         if !this.has_conflict()
-                            && this.panes[draft.pane].tab().path
-                                == draft.source.parent().unwrap_or(Path::new(""))
+                            && (tab.path == draft.source.parent().unwrap_or(Path::new(""))
+                                || (tab.results.is_some()
+                                    && tab.current_entry().is_some_and(|e| e.path == draft.source)))
                         {
                             this.rename = Some(draft);
                             this.rename_input.read(cx).focus_handle.focus(window);
@@ -327,6 +331,12 @@ impl Rove {
         pairs: &[(PathBuf, PathBuf)],
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_results(
+            &pairs
+                .iter()
+                .flat_map(|(a, b)| [a.clone(), b.clone()])
+                .collect::<Vec<_>>(),
+        );
         let moved: std::collections::HashMap<_, _> = pairs
             .iter()
             .map(|(from, to)| (from.as_path(), to.as_path()))
@@ -363,6 +373,12 @@ impl Rove {
         let Some(parent) = changes.first().and_then(|(old, _)| old.parent()) else {
             return;
         };
+        self.invalidate_results(
+            &changes
+                .iter()
+                .flat_map(|(a, b)| [a.clone(), b.clone()])
+                .collect::<Vec<_>>(),
+        );
         let changes: std::collections::HashMap<_, _> = changes
             .iter()
             .map(|(old, new)| (old.as_path(), new.as_path()))
@@ -390,7 +406,7 @@ impl Rove {
                 let previous = tab.path.clone();
                 remap(&mut tab.path);
                 tab.remap_history(remap);
-                if tab.remote.is_some() {
+                if tab.remote.is_some() || tab.results.is_some() {
                     continue;
                 }
                 if let Some(view) = &tab.archive {
@@ -457,23 +473,37 @@ impl Rove {
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.panes[self.active].tab().path.clone();
-        let search = cx.new(|cx| FileSearch::new(root, self.show_hidden, cx));
+        let search = cx.new(|cx| match &self.panes[self.active].tab().results {
+            Some(panel) => FileSearch::for_query(root.clone(), panel.query.clone(), cx),
+            None => FileSearch::new(root.clone(), self.show_hidden, cx),
+        });
         self.search_subscription =
             Some(
-                cx.subscribe_in(&search, window, |this, _, event, window, cx| {
+                cx.subscribe_in(&search, window, move |this, _, event, window, cx| {
                     if this.has_conflict() || this.editor.is_some() || this.viewer.is_some() {
                         return;
                     }
                     match event {
                         SearchEvent::Close => this.close_foreground(window, cx),
+                        SearchEvent::Panel(snapshot, cursor) => {
+                            if let Some(data) = snapshot.take() {
+                                this.show_search_results(
+                                    root.clone(),
+                                    data,
+                                    cursor.as_deref(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
                         SearchEvent::Duplicates(hidden) => {
                             this.open_duplicates(*hidden, window, cx);
                         }
-                        SearchEvent::Preview(path, offset) => {
-                            this.preview_path(path.clone(), *offset, window, cx)
+                        SearchEvent::Preview(path, range) => {
+                            this.preview_path(path.clone(), range.clone(), window, cx)
                         }
-                        SearchEvent::Edit(path, line) => {
-                            this.edit_path(path.clone(), *line, window, cx)
+                        SearchEvent::Edit(path, offset) => {
+                            this.edit_at_byte(path.clone(), *offset, window, cx)
                         }
                         SearchEvent::Reveal(path) => {
                             if let Some(parent) = path.parent() {
@@ -509,26 +539,26 @@ impl Rove {
             .current_entry()
             .filter(|entry| !entry.is_dir)
         {
-            self.edit_path(entry.path.clone(), 1, window, cx);
+            let path = entry.path.clone();
+            if let Some(offset) = self.panes[self.active].tab().match_offset(&path) {
+                self.edit_at_byte(path, offset, window, cx);
+            } else {
+                let editor = cx.new(|cx| FileEditor::new(path, cx));
+                self.show_editor(editor, window, cx);
+            }
         } else {
             self.status = Some(crate::tr::clipboard::TEXT_FILE_REQUIRED.get().into());
         }
     }
 
-    fn edit_path(
+    pub(crate) fn edit_at_byte(
         &mut self,
         path: PathBuf,
-        line: usize,
+        offset: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = cx.new(|cx| {
-            if line <= 1 {
-                FileEditor::new(path, cx)
-            } else {
-                FileEditor::at(path, line, cx)
-            }
-        });
+        let editor = cx.new(|cx| FileEditor::at_byte(path, offset, cx));
         self.show_editor(editor, window, cx);
     }
 
@@ -545,6 +575,9 @@ impl Rove {
                     match event {
                         EditorEvent::Saved => {
                             saved = true;
+                            if let Some((path, _, _)) = editor.read(cx).saved_document() {
+                                this.invalidate_results(&[path]);
+                            }
                             this.reload(0, cx);
                             this.reload(1, cx);
                             this.status =
@@ -559,7 +592,7 @@ impl Rove {
                                 && let Some((path, text, bom)) = editor.read(cx).saved_document()
                             {
                                 search.update(cx, |search, cx| {
-                                    search.refresh_edited(&path, &text, bom, cx)
+                                    search.refresh_edited(&path, text, bom, cx)
                                 });
                             }
                             this.editor = None;

@@ -8,11 +8,14 @@ pub(crate) enum Location {
     Local,
     Archive,
     Remote,
+    Results,
 }
 
 impl Location {
     fn of(tab: &Tab) -> Self {
-        if tab.remote.is_some() {
+        if tab.results.is_some() {
+            Self::Results
+        } else if tab.remote.is_some() {
             Self::Remote
         } else if tab.archive.is_some() {
             Self::Archive
@@ -78,7 +81,7 @@ impl CommandContext {
     pub(crate) fn copy_label(self) -> Option<Message> {
         use Location::*;
         match (self.here, self.there) {
-            (Local, Local) => Some(tr::panels::COPY_TO_PANE),
+            (Local | Results, Local) => Some(tr::panels::COPY_TO_PANE),
             (Local, Remote) => Some(tr::shortcuts::UPLOAD),
             (Remote, Local) => Some(tr::shortcuts::DOWNLOAD),
             (Archive, Local) => Some(tr::common::EXTRACT),
@@ -88,6 +91,12 @@ impl CommandContext {
 
     pub(crate) fn label(self, cmd: Command, fallback: Message) -> Message {
         match cmd {
+            Command::Open if self.here == Location::Results => tr::results_panel::OPEN_FOLDER,
+            Command::Parent | Command::Back if self.here == Location::Results => {
+                tr::results_panel::CLOSE
+            }
+            Command::Search if self.here == Location::Results => tr::results_panel::REFINE,
+            Command::Refresh if self.here == Location::Results => tr::results_panel::REFRESH,
             Command::Copy => self.copy_label().unwrap_or(fallback),
             Command::Terminal if self.here == Location::Remote => tr::ssh::COMMAND,
             Command::Trash if self.here == Location::Remote => tr::remote_trash::TRASH,
@@ -101,6 +110,32 @@ impl CommandContext {
         use Location::*;
         if self.overlay {
             return Err(tr::common::FILE_OPERATION_BUSY.get());
+        }
+        if self.there == Results && matches!(command, Copy | Move | Compare | Sync) {
+            return Err(tr::results_panel::DESTINATION.get());
+        }
+        if self.here == Results {
+            // A query is a collection of local sources, never a writable directory.
+            match command {
+                Refresh | Search | FocusFilter | FocusPath | CloseTab | NewTab | Back | Parent
+                | SwapPanes | Transfers | Recovery | Settings | Language | Places => return Ok(()),
+                Copy | Move if self.there != Local => {
+                    return Err(tr::results_panel::DESTINATION.get());
+                }
+                Undo if self.writing => return Err(tr::common::FILE_OPERATION_BUSY.get()),
+                BulkRename | Rename if self.writing => {
+                    return Err(tr::common::FILE_OPERATION_BUSY.get());
+                }
+                Copy | Move | Rename | BulkRename | Edit | Trash | Preview | Open | SideView
+                | Reveal | CopyPath | CopySelection | CutSelection | Undo => {
+                    if !self.source_ready || (!self.target_ready && matches!(command, Copy | Move))
+                    {
+                        return Err(tr::file_menu::STALE.get());
+                    }
+                    return Ok(());
+                }
+                _ => return Err(tr::results_panel::UNAVAILABLE.get()),
+            }
         }
         let local = self.here == Local;
         let command = if command == Rename && self.multiple && local {
@@ -162,6 +197,7 @@ impl CommandContext {
                 Archive => tr::panels::EXTRACT_HINT.get(),
                 Remote => tr::remote::SUPPORTED_ACTIONS.get(),
                 Local => tr::remote::NOT_CONNECTED.get(),
+                Results => tr::results_panel::UNAVAILABLE.get(),
             });
         }
         // Background transfers can accept more jobs. Exclusive tools and
@@ -193,8 +229,8 @@ mod tests {
     #[test]
     fn command_surfaces_agree_for_each_pane_and_overlay() {
         let keys = Shortcuts::default();
-        for here in [Local, Archive, Remote] {
-            for there in [Local, Archive, Remote] {
+        for here in [Local, Archive, Remote, Results] {
+            for there in [Local, Archive, Remote, Results] {
                 let ready = CommandContext::panes(here, there);
                 for context in [
                     ready,
@@ -232,20 +268,75 @@ mod tests {
                     }
                 }
                 let allowed = |cmd| ready.check(cmd).is_ok();
-                assert_eq!(allowed(Command::Move), here == Local && there == Local);
+                assert_eq!(
+                    allowed(Command::Move),
+                    matches!(here, Local | Results) && there == Local
+                );
                 assert_eq!(
                     allowed(Command::Copy),
                     there == Local || here == Local && there == Remote
                 );
                 assert_eq!(
                     allowed(Command::Compare),
-                    here != Archive && there != Archive && (here == Local || there == Local)
+                    matches!(here, Local | Remote)
+                        && matches!(there, Local | Remote)
+                        && (here == Local || there == Local)
                 );
                 assert_eq!(allowed(Command::Permissions), here == Remote);
                 assert_eq!(allowed(Command::Trash), here != Archive);
                 assert_eq!(allowed(Command::Git), here == Local);
             }
         }
+    }
+
+    #[test]
+    fn search_tab_allows_file_commands_but_cannot_receive_writes() {
+        let results = CommandContext::panes(Results, Local);
+        for command in [
+            Command::Search,
+            Command::Edit,
+            Command::Preview,
+            Command::Trash,
+            Command::Move,
+            Command::Copy,
+            Command::Rename,
+            Command::SideView,
+            Command::Refresh,
+        ] {
+            assert!(results.check(command).is_ok(), "{command:?}");
+        }
+        for command in [
+            Command::Paste,
+            Command::CreateDirectory,
+            Command::Sync,
+            Command::Pack,
+            Command::Organize,
+            Command::Git,
+            Command::Codex,
+        ] {
+            assert!(results.check(command).is_err(), "{command:?}");
+        }
+        assert!(
+            CommandContext {
+                multiple: true,
+                ..results
+            }
+            .check(Command::Rename)
+            .is_ok()
+        );
+        assert!(
+            CommandContext {
+                source_ready: false,
+                ..results
+            }
+            .check(Command::Trash)
+            .is_err()
+        );
+        assert!(
+            CommandContext::panes(Results, Results)
+                .check(Command::Copy)
+                .is_err()
+        );
     }
 
     #[test]

@@ -4497,6 +4497,7 @@ dependencies = [
  "alacritty_terminal",
  "async-channel 2.5.0",
  "chrono",
+ "encoding_rs",
  "getrandom 0.3.4",
  "gpui",
  "icu_normalizer",

@@ -304,7 +304,7 @@ impl Rove {
                 .panes
                 .iter()
                 .flat_map(|p| &p.tabs)
-                .any(|t| t.remote.is_some() || t.archive.is_some())
+                .any(|t| !t.is_folder())
             {
                 Some(tr::navigation::LOCAL_TABS_REQUIRED.get())
             } else {

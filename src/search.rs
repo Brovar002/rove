@@ -1,10 +1,15 @@
 //! Alt+F7. Search stays alive underneath F3/F4 so a result can be checked in place.
 mod engine;
+mod panel;
+pub(crate) use engine::{Query, Stats};
+pub(crate) use panel::{PanelResults, rerun};
 
 use crate::input::{InputEvent, TextInput};
 use crate::theme::rgb;
-use engine::{Batch, Hit, Query, Stats};
+use engine::{Batch, Hit};
 use gpui::{prelude::*, *};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{
@@ -36,6 +41,7 @@ actions!(
         ToggleHidden,
         FocusSearch,
         RevealResult,
+        SendToPanel,
         PreviewResult,
         EditResult,
         Up,
@@ -61,6 +67,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-h", ToggleHidden, search),
         KeyBinding::new("secondary-f", FocusSearch, search),
         KeyBinding::new("enter", RevealResult, results),
+        KeyBinding::new("alt-p", SendToPanel, search),
         KeyBinding::new("f3", PreviewResult, search),
         KeyBinding::new("f4", EditResult, search),
         KeyBinding::new("up", Up, search),
@@ -72,13 +79,14 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-#[derive(Clone, Debug)]
-pub enum SearchEvent {
+#[derive(Debug)]
+pub(crate) enum SearchEvent {
+    Panel(RefCell<Option<PanelResults>>, Option<PathBuf>),
     Close,
     Duplicates(bool),
     Reveal(PathBuf),
-    Preview(PathBuf, Option<u64>),
-    Edit(PathBuf, usize),
+    Preview(PathBuf, Option<Range<u64>>),
+    Edit(PathBuf, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +112,8 @@ pub struct FileSearch {
     stats: Stats,
     cancellation: Arc<AtomicBool>,
     focus_pending: bool,
+    editing: HashMap<PathBuf, Arc<()>>,
+    panel_pending: bool,
 }
 
 impl EventEmitter<SearchEvent> for FileSearch {}
@@ -149,44 +159,121 @@ impl FileSearch {
             stats: Stats::default(),
             cancellation: Arc::new(AtomicBool::new(false)),
             focus_pending: false,
+            editing: HashMap::new(),
+            panel_pending: false,
         }
+    }
+
+    pub(crate) fn for_query(root: PathBuf, query: Query, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(root, query.hidden, cx);
+        view.case_sensitive = query.case_sensitive;
+        for (field, text) in view.fields.iter().zip([query.name, query.text]) {
+            field.update(cx, |input, cx| {
+                input.set_text(text, cx);
+                input.select_contents(cx);
+            });
+        }
+        view
     }
 
     pub fn focus_prompt(&self, window: &mut Window, cx: &App) {
-        self.fields[0].read(cx).focus_handle.focus(window);
+        let field = usize::from(
+            self.fields[0].read(cx).text().is_empty() && !self.fields[1].read(cx).text().is_empty(),
+        );
+        self.fields[field].read(cx).focus_handle.focus(window);
     }
 
-    /// Keep the original cursor and query. Only recheck the document returned
-    /// by the editor, even if the directory walk is still streaming results.
+    fn query(&self, cx: &App) -> Query {
+        Query {
+            name: self.fields[0].read(cx).text(),
+            text: self.fields[1].read(cx).text(),
+            case_sensitive: self.case_sensitive,
+            hidden: self.hidden,
+        }
+    }
+
+    fn send_to_panel(&mut self, cx: &mut Context<Self>) {
+        if self.results.is_empty() {
+            return;
+        }
+        if !self.editing.is_empty() {
+            self.panel_pending = true;
+            return;
+        }
+        let current = self
+            .results
+            .get(self.cursor)
+            .map(|hit| hit.entry.path.clone());
+        let results = PanelResults::snapshot(
+            self.query(cx),
+            &self.results,
+            self.stats.clone(),
+            self.phase != Phase::Finished,
+        );
+        cx.emit(SearchEvent::Panel(RefCell::new(Some(results)), current));
+    }
+
+    /// A delayed edit belongs to one query and file, even if the user
+    /// moves the cursor, edits another result, or starts a new search.
     pub(crate) fn refresh_edited(
         &mut self,
         path: &std::path::Path,
-        text: &str,
+        text: Arc<str>,
         bom: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(hit) = self
-            .results
-            .get_mut(self.cursor)
-            .filter(|hit| hit.path == path && hit.excerpt.is_some())
-        else {
+        if !self.results.iter().any(|hit| hit.entry.path == path) {
             return;
-        };
-        let query = self.fields[1].read(cx).text();
-        match engine::saved_match(text, bom, &query, self.case_sensitive) {
-            Ok(Some(excerpt)) => hit.excerpt = Some(excerpt),
-            Ok(None) => {
-                self.results.remove(self.cursor);
-                self.cursor = self.cursor.min(self.results.len().saturating_sub(1));
-            }
-            Err(message) => self.error = Some(message),
         }
-        cx.notify();
+        let token = Arc::new(());
+        let path = path.to_owned();
+        self.editing.insert(path.clone(), token.clone());
+        let query = self.query(cx);
+        let source = path.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { engine::edited(&source, &text, bom, &query) });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |view, cx| {
+                if !view
+                    .editing
+                    .get(&path)
+                    .is_some_and(|t| Arc::ptr_eq(t, &token))
+                {
+                    return;
+                }
+                view.editing.remove(&path);
+                if let Some(index) = view.results.iter().position(|hit| hit.entry.path == path) {
+                    if let Ok(Some((entry, excerpt))) = result {
+                        let hit = &mut view.results[index];
+                        hit.entry = entry;
+                        hit.excerpt = excerpt;
+                    } else {
+                        if let Err(error) = result {
+                            view.stats.failed(&path, error);
+                        }
+                        view.results.remove(index);
+                        if index < view.cursor {
+                            view.cursor -= 1;
+                        }
+                        view.cursor = view.cursor.min(view.results.len().saturating_sub(1));
+                    }
+                }
+                if view.editing.is_empty() && std::mem::take(&mut view.panel_pending) {
+                    view.send_to_panel(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.cancellation.store(true, Ordering::Relaxed);
         self.results.clear();
+        self.editing.clear();
+        self.panel_pending = false;
         self.phase = Phase::Idle;
         self.stats = Stats::default();
         self.error = None;
@@ -196,6 +283,7 @@ impl FileSearch {
     }
 
     fn escape(&mut self, cx: &mut Context<Self>) {
+        self.panel_pending = false;
         if self.phase == Phase::Running {
             self.cancellation.store(true, Ordering::Relaxed);
             self.phase = Phase::Stopped;
@@ -207,12 +295,7 @@ impl FileSearch {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         self.reset(cx);
-        let query = Query {
-            name: self.fields[0].read(cx).text(),
-            text: self.fields[1].read(cx).text(),
-            case_sensitive: self.case_sensitive,
-            hidden: self.hidden,
-        };
+        let query = self.query(cx);
         if query.name.is_empty() && query.text.is_empty() {
             self.error = Some(crate::tr::search::QUERY_REQUIRED.get().into());
             return;
@@ -319,21 +402,27 @@ impl FileSearch {
 
     fn reveal(&self, cx: &mut Context<Self>) {
         if let Some(hit) = self.results.get(self.cursor) {
-            cx.emit(SearchEvent::Reveal(hit.path.clone()));
+            cx.emit(SearchEvent::Reveal(hit.entry.path.clone()));
         }
     }
 
     fn open(&self, edit: bool, cx: &mut Context<Self>) {
-        if let Some(hit) = self.results.get(self.cursor).filter(|hit| !hit.directory) {
+        if let Some(hit) = self
+            .results
+            .get(self.cursor)
+            .filter(|hit| !hit.entry.is_dir)
+        {
             if edit {
                 cx.emit(SearchEvent::Edit(
-                    hit.path.clone(),
-                    hit.excerpt.as_ref().map_or(1, |excerpt| excerpt.line),
+                    hit.entry.path.clone(),
+                    hit.excerpt.as_ref().map_or(0, |excerpt| excerpt.offset),
                 ));
             } else {
                 cx.emit(SearchEvent::Preview(
-                    hit.path.clone(),
-                    hit.excerpt.as_ref().map(|excerpt| excerpt.offset),
+                    hit.entry.path.clone(),
+                    hit.excerpt
+                        .as_ref()
+                        .map(|excerpt| excerpt.offset..excerpt.end),
                 ));
             }
         }
@@ -456,17 +545,11 @@ impl FileSearch {
     fn result_row(&self, index: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
         let hit = &self.results[index];
         let active = index == self.cursor;
-        let mut name = hit
-            .path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-            .replace(['\n', '\r', '\t'], " ");
-        if hit.directory {
+        let mut name = hit.entry.name.replace(['\n', '\r', '\t'], " ");
+        if hit.entry.is_dir {
             name.push('/');
         }
-        let relative = hit.path.parent().unwrap_or(&self.root);
+        let relative = hit.entry.path.parent().unwrap_or(&self.root);
         let relative = relative.strip_prefix(&self.root).unwrap_or(relative);
         let directory = if relative.as_os_str().is_empty() {
             "./".to_owned()
@@ -500,7 +583,7 @@ impl FileSearch {
                     .min_w_0()
                     .px_2()
                     .truncate()
-                    .text_color(rgb(if hit.directory && !active {
+                    .text_color(rgb(if hit.entry.is_dir && !active {
                         0x9db7c7
                     } else {
                         text
@@ -598,7 +681,7 @@ impl FileSearch {
 
     fn footer(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let hit = self.results.get(self.cursor);
-        let is_file = hit.is_some_and(|hit| !hit.directory);
+        let is_file = hit.is_some_and(|hit| !hit.entry.is_dir);
         let status = match self.phase {
             Phase::Idle => crate::tr::search::INCLUDES_SUBFOLDERS.get(),
             Phase::Running => crate::tr::search::SEARCHING.get(),
@@ -663,7 +746,7 @@ impl FileSearch {
                                 .truncate()
                                 .text_size(px(11.))
                                 .text_color(rgb(MUTED))
-                                .child(hit.path.display().to_string()),
+                                .child(hit.entry.path.display().to_string()),
                         )
                     }),
             )
@@ -689,9 +772,21 @@ impl FileSearch {
                             .when(!is_file, |a| a.opacity(0.4))
                             .on_click(cx.listener(|view, _, _, cx| view.open(true, cx))),
                     )
-                    .child(div().flex_1())
+                    .child(
+                        action(
+                            "search-panel",
+                            crate::tr::search_extra::TO_PANEL_HINT.get(),
+                            hit.is_some(),
+                        )
+                        .when(hit.is_none(), |a| a.opacity(0.4))
+                        .on_click(cx.listener(|view, _, _, cx| view.send_to_panel(cx))),
+                    )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .child(crate::tr::search::NAVIGATION_HINT.get()),
@@ -756,6 +851,7 @@ impl Render for FileSearch {
                 view.focus_prompt(window, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|view, _: &SendToPanel, _, cx| view.send_to_panel(cx)))
             .on_action(cx.listener(|view, _: &RevealResult, _, cx| view.reveal(cx)))
             .on_action(cx.listener(|view, _: &PreviewResult, _, cx| view.open(false, cx)))
             .on_action(cx.listener(|view, _: &EditResult, _, cx| view.open(true, cx)))

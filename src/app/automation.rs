@@ -216,11 +216,7 @@ pub(super) fn init(cx: &mut App) {
 }
 
 fn ready(tab: &Tab) -> bool {
-    tab.archive.is_none()
-        && tab.remote.is_none()
-        && !tab.loading
-        && !tab.projecting()
-        && tab.error.is_none()
+    tab.is_folder() && !tab.loading && !tab.projecting() && tab.error.is_none()
 }
 
 impl Rove {

@@ -211,10 +211,16 @@ impl Shortcut {
         }
         match self {
             Self::Terminal if context.here == Location::Remote => Some(tr::ssh::LABEL.get()),
-            Self::Rename if context.here == Location::Local && context.multiple => {
+            Self::Rename
+                if matches!(context.here, Location::Local | Location::Results)
+                    && context.multiple =>
+            {
                 Some(tr::shortcuts::BATCH_RENAME.get())
             }
-            Self::Copy if context.here != Location::Local || context.there != Location::Local => {
+            Self::Copy
+                if !matches!(context.here, Location::Local | Location::Results)
+                    || context.there != Location::Local =>
+            {
                 context.copy_label().map(crate::i18n::Message::get)
             }
             _ => Some(self.label()),

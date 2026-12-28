@@ -106,7 +106,7 @@ fn organize_entries(tab: &crate::app::Tab) -> Vec<crate::files::FileEntry> {
 }
 
 impl Rove {
-    fn local_tool_ready(&mut self, cx: &mut Context<Self>) -> bool {
+    fn local_tool_ready(&mut self, allow_results: bool, cx: &mut Context<Self>) -> bool {
         let tab = self.panes[self.active].tab();
         if self.operation_job.is_some()
             || !self.operation_queue.is_empty()
@@ -116,7 +116,8 @@ impl Rove {
             self.status = Some(crate::tr::common::FILE_OPERATION_BUSY.get().into());
         } else if tab.remote.is_some()
             || tab.archive.is_some()
-            || tab.directory_id.is_none()
+            || (tab.directory_id.is_none() && !(allow_results && tab.results.is_some()))
+            || tab.dirty
             || tab.loading
             || tab.error.is_some()
         {
@@ -134,7 +135,7 @@ impl Rove {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.local_tool_ready(cx) {
+        if !self.local_tool_ready(false, cx) {
             return;
         }
         let root = self.panes[self.active].tab().path.clone();
@@ -186,7 +187,7 @@ impl Rove {
     }
 
     pub(crate) fn open_organizer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.local_tool_ready(cx) {
+        if !self.local_tool_ready(false, cx) {
             return;
         }
         let tab = self.panes[self.active].tab();
@@ -225,7 +226,7 @@ impl Rove {
     }
 
     pub fn open_bulk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.local_tool_ready(cx) {
+        if !self.local_tool_ready(true, cx) {
             return;
         }
         let tab = self.panes[self.active].tab();
@@ -241,6 +242,14 @@ impl Rove {
         };
         if entries.is_empty() {
             self.status = Some(crate::tr::panels::BATCH_RENAME_HINT.get().into());
+            return;
+        }
+        if entries
+            .iter()
+            .any(|entry| entry.path.parent() != entries[0].path.parent())
+        {
+            self.status = Some(crate::tr::bulk::MIXED_PARENT_FOLDERS.get().into());
+            cx.notify();
             return;
         }
         let presets = self.places.rename_presets.clone();
@@ -454,6 +463,7 @@ impl Rove {
                         {
                             directory.clear();
                         }
+                        tab.results = None;
                         tab.archive = Some(ArchiveView {
                             index,
                             directory,

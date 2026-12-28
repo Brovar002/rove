@@ -41,6 +41,7 @@ impl Options {
         };
         let CommandContext { here, there, .. } = self.context;
         let local = here == Local;
+        let local_item = matches!(here, Local | Results);
         if matches!(self.scope, Scope::Directory | Scope::Parent) {
             if self.scope == Scope::Parent
                 && let Some(label) = self.parent
@@ -133,7 +134,7 @@ impl Options {
 
         let single = self.scope == Scope::Item;
         if single {
-            if local || self.directory && !(here == Remote && self.symlink) {
+            if local_item || self.directory && !(here == Remote && self.symlink) {
                 rows.add(
                     0,
                     Open,
@@ -142,7 +143,9 @@ impl Options {
                     } else {
                         Icon::Arrow
                     },
-                    if self.archive {
+                    if here == Results && !self.directory {
+                        crate::tr::results_panel::OPEN_FOLDER.get()
+                    } else if self.archive {
                         panels::BROWSE_ARCHIVE.get()
                     } else {
                         panels::OPEN.get()
@@ -181,7 +184,7 @@ impl Options {
             {
                 rows.add(0, Edit, Icon::Edit, panels::EDIT.get(), "F4");
             }
-            if local && (!self.symlink || self.peek) {
+            if local_item && (!self.symlink || self.peek) {
                 rows.add(
                     0,
                     SideView,
@@ -202,7 +205,7 @@ impl Options {
             }
             rows.add(1, Move, Icon::Move, panels::MOVE_TO_PANE.get(), "F6");
         }
-        if local || (single && here == Remote) {
+        if local_item || (single && here == Remote) {
             rows.add(
                 1,
                 if single { Rename } else { BulkRename },
@@ -246,7 +249,7 @@ impl Options {
                 hotkey!(option, "F5"),
             );
         }
-        if local {
+        if local_item {
             rows.add(
                 2,
                 CopySelection,
@@ -274,7 +277,7 @@ impl Options {
                 },
                 hotkey!(shift, "C"),
             );
-            if local {
+            if local_item {
                 rows.add(2, Reveal, Icon::Folder, panels::SHOW_IN_FINDER.get(), "");
             }
         }
@@ -287,8 +290,8 @@ impl Options {
                 hotkey!(alt, "A"),
             );
         }
-        if local || here == Remote {
-            let label = if local {
+        if local_item || here == Remote {
+            let label = if local_item {
                 panels::TRASH_MENU.get()
             } else {
                 crate::tr::remote_trash::TRASH.get()

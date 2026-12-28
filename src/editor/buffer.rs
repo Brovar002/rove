@@ -44,6 +44,8 @@ pub(super) struct Document {
     pub marked: Option<Range<usize>>,
     pub newline: &'static str,
     pub goal: Option<usize>,
+    pub revision: u64,
+    pub syntax: super::syntax::Highlighter,
     starts: Vec<usize>,
     undo: VecDeque<Edit>,
     redo: Vec<Edit>,
@@ -125,6 +127,8 @@ impl Document {
     // Entries describe positions immediately after newlines. Keep all entries
     // outside this edit and adjust the suffix without scanning the whole file.
     fn apply_text(&mut self, range: Range<usize>, value: &str) {
+        self.syntax.invalidate(self.row_at(range.start));
+        self.revision = self.revision.wrapping_add(1);
         let first = self.starts.partition_point(|start| *start <= range.start);
         let last = self.starts.partition_point(|start| *start <= range.end);
         if value.len() != range.len() {
@@ -166,6 +170,40 @@ impl Document {
         let line = self.line(self.row());
         columns(&self.text[line.start..self.sel.caret.min(line.end)])
     }
+    /// One-based visual columns agree with the footer, including tabs and wide glyphs.
+    pub fn location(&self, value: &str) -> Option<usize> {
+        fn positive(s: &str) -> Option<usize> {
+            let s = s.trim();
+            s.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+            s.parse::<usize>().ok()?.checked_sub(1)
+        }
+        let (row, col) = value.split_once(':').unwrap_or((value, "1"));
+        let row = positive(row)?;
+        if row >= self.rows() {
+            return None;
+        }
+        let line = self.line(row);
+        Some(line.start + byte_at_column(&self.text[line], positive(col)?))
+    }
+
+    /// The viewer and search report raw file offsets. The BOM is not part
+    /// of the editor document. Never land inside CRLF or a grapheme cluster.
+    pub fn file_position(&self, offset: u64, bom: bool) -> usize {
+        let at = usize::try_from(offset.saturating_sub(if bom { 3 } else { 0 }))
+            .unwrap_or(usize::MAX)
+            .min(self.text.len());
+        let line = self.line(self.row_at(at));
+        if at >= line.end {
+            return line.end;
+        }
+        let column = self.text[line.clone()]
+            .grapheme_indices(true)
+            .take_while(|(i, _)| line.start + i <= at)
+            .last()
+            .map_or(0, |(i, _)| i);
+        line.start + column
+    }
+
     pub fn cursor_vertical(&mut self, delta: isize) -> usize {
         let col = self.goal.unwrap_or_else(|| self.column());
         self.goal = Some(col);
@@ -351,6 +389,61 @@ mod tests {
         assert_eq!(doc.rows(), 4);
         assert_eq!(doc.range_utf16(0..6), 0..6);
     }
+    #[test]
+    fn goto_visual_columns_validates_coordinates() {
+        let doc = Document::open("α\r\n\t日e\u{301}\n", 1).unwrap();
+        let base = doc.line(1).start;
+        for (input, position) in [
+            ("1", 0),
+            ("2", base),
+            ("2:2", base),
+            (" 2 : 5 ", base + 1),
+            ("2:6", base + 1),
+            ("2:7", base + 4),
+            ("2:999", doc.line(1).end),
+            ("3", doc.text.len()),
+        ] {
+            assert_eq!(doc.location(input), Some(position), "{input}");
+        }
+        for bad in [
+            "0",
+            "-1",
+            "1:0",
+            "4",
+            "2:1:0",
+            "foo",
+            "",
+            "2:",
+            "1x",
+            "99:9999999999999999999999",
+        ] {
+            assert_eq!(doc.location(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn raw_offsets_respect_unicode_bom_and_crlf() {
+        let doc = Document::open("αe\u{301}\r\n🦀!", 1).unwrap();
+        for (byte, expected) in [
+            (0, 0),
+            (1, 0),
+            (2, 2),
+            (3, 2),
+            (4, 2),
+            (5, 5),
+            (6, 5),
+            (7, 7),
+            (9, 7),
+            (11, 11),
+            (12, 12),
+        ] {
+            assert_eq!(doc.file_position(byte, false), expected);
+            assert_eq!(doc.file_position(byte + 3, true), expected);
+        }
+        assert_eq!(doc.file_position(2, true), 0);
+        assert_eq!(doc.file_position(u64::MAX, true), doc.text.len());
+    }
+
     #[test]
     fn cluster_navigation_ime_and_vertical_columns() {
         let mut doc = Document::open("🦀е\u{301}\r\nx\n\tq", 1).unwrap();

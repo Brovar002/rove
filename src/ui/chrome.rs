@@ -41,7 +41,7 @@ impl Rove {
         let wide = width >= px(1120.);
         let tab = self.panes[self.active].tab();
         let remote = tab.remote.is_some();
-        let local = !remote && tab.archive.is_none();
+        let local = tab.is_folder();
         let busy = self.ai.waiting() > 0 || self.ai.busy_count() > 0;
         div()
             .h(px(TITLE))
@@ -135,7 +135,7 @@ impl Rove {
                             cx.listener(|this, _, w, cx| this.execute(Command::Compare, w, cx)),
                         ),
                     )
-                    .when(local, |v| {
+                    .when(local || tab.results.is_some(), |v| {
                         v.child(
                             tool(
                                 "file-search",
@@ -215,30 +215,32 @@ impl Rove {
                             })),
                     )
                     .child(drag_space())
-                    .child(
-                        tool(
-                            "open-terminal",
-                            Icon::Terminal,
-                            if remote {
-                                tr::ssh::OPEN_HINT.get()
-                            } else {
-                                tr::panels::TERMINAL_HINT.get()
-                            },
-                            if self.terminal_visible {
-                                ACCENT
-                            } else {
-                                DIRECTORY
-                            },
-                        )
-                        .when(wide || remote, |s| {
-                            s.child(if remote {
-                                tr::ssh::LABEL.get()
-                            } else {
-                                tr::common::TERMINAL.get()
+                    .when(tab.results.is_none() || self.terminal_visible, |bar| {
+                        bar.child(
+                            tool(
+                                "open-terminal",
+                                Icon::Terminal,
+                                if remote {
+                                    tr::ssh::OPEN_HINT.get()
+                                } else {
+                                    tr::panels::TERMINAL_HINT.get()
+                                },
+                                if self.terminal_visible {
+                                    ACCENT
+                                } else {
+                                    DIRECTORY
+                                },
+                            )
+                            .when(wide || remote, |s| {
+                                s.child(if remote {
+                                    tr::ssh::LABEL.get()
+                                } else {
+                                    tr::common::TERMINAL.get()
+                                })
                             })
-                        })
-                        .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
-                    )
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
+                        )
+                    })
                     .when(local, |v| {
                         v.child(
                             tool("open-git", Icon::Git, tr::panels::GIT_HINT.get(), DIRECTORY)

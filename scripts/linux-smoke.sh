@@ -49,7 +49,7 @@ for desktop in x11 wayland; do
     name="Мой файл.txt"
     printf 'Rove %s\n' "$desktop" >"$base/input/$name"
     if [ "$desktop" = x11 ]; then
-        timeout 55s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
+        timeout 90s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
         app=$!
         await_window --name '^Rove$'
     else
@@ -57,7 +57,7 @@ for desktop in x11 wayland; do
         weston=$!
         await_window --class 'Weston Compositor'
         for _ in $(seq 1 80); do [ ! -S "$XDG_RUNTIME_DIR/wayland-window" ] || break; sleep .1; done
-        env -u DISPLAY WAYLAND_DISPLAY=wayland-window timeout 55s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
+        env -u DISPLAY WAYLAND_DISPLAY=wayland-window timeout 90s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
         app=$!
     fi
     # Wait for the text and both panes, not just a mapped or black surface.
@@ -149,6 +149,76 @@ URIS
     sleep .6
     xdotool key Escape
     sleep .5
+    # Search across a page boundary. Keep the results tab in the right pane,
+    # edit the second of two equal basenames, and verify an undo and a redo.
+    mkdir "$base/output/alpha" "$base/output/beta"
+    python3 - "$base" <<'FAR'
+from pathlib import Path
+import sys
+base = Path(sys.argv[1])
+data = b"head\r\n" + b"content line\r\n" * 5500 + b"needle 42\r\nneedle 43\r\n"
+(base / "output/alpha/report.rs").write_bytes(data)
+(base / "output/beta/report.rs").write_bytes(data)
+(base / "original").write_bytes(data)
+(base / "updated").write_bytes(data.replace(b"needle", b"tested"))
+FAR
+    sleep .8
+    xdotool key ctrl+shift+f
+    sleep .5
+    xdotool type --delay 35 'report.rs'
+    xdotool key Tab
+    xdotool type --delay 35 'needle'
+    xdotool key Return
+    sleep .7
+    xdotool key alt+p
+    sleep .6
+    xdotool key End
+    sleep .35
+    xdotool key F3
+    sleep .7
+    xdotool key F4
+    sleep .7
+    xdotool key ctrl+h
+    sleep .4
+    xdotool type --delay 35 'needle'
+    sleep .3
+    xdotool key Tab
+    xdotool type --delay 35 'tested'
+    sleep .4
+    xdotool key ctrl+Return
+    sleep .5
+    edited=$base/output/beta/report.rs
+    for cmd in apply ctrl+z ctrl+y; do
+        expected=$base/updated
+        if [ "$cmd" != apply ]; then
+            xdotool key "$cmd"
+            sleep .4
+        fi
+        if [ "$cmd" = ctrl+z ]; then expected=$base/original; fi
+        xdotool key ctrl+s
+        for _ in $(seq 1 50); do
+            if cmp -s "$expected" "$edited"; then break; fi
+            sleep .15
+        done
+        cmp "$expected" "$edited"
+        cmp "$base/original" "$base/output/alpha/report.rs"
+        sleep .4
+    done
+    xdotool key Escape
+    sleep .35
+    xdotool key Escape
+    sleep .8
+    xdotool key End
+    sleep .35
+    xdotool key F5
+    sleep .5
+    xdotool key Return
+    for _ in $(seq 1 50); do
+        if cmp -s "$base/original" "$base/input/report.rs"; then break; fi
+        sleep .15
+    done
+    cmp "$base/original" "$base/input/report.rs"
+    echo "$desktop: results tab, F3 to F4, replace all, undo, redo and copy passed"
     xdotool key F10
     wait "$app"
     app=

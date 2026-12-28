@@ -61,6 +61,11 @@ The [file manager guide](guide.md) uses macOS labels. On Linux, Command generall
 | --- | --- |
 | Switch panes, mark items | Tab, Space |
 | View or edit | F3, F4 |
+| [Search tab](guide.md#search-tabs) | Alt+F7, enter a query, Enter, Alt+P |
+| Viewer search, encoding, byte offset, follow log | F7, F8, Ctrl+L, Ctrl+Shift+L |
+| Viewer hex mode, next or previous hit | Ctrl+Shift+H, Ctrl+G, Ctrl+Shift+G |
+| Editor find, replace, go to line and column | Ctrl+F, Ctrl+H, Ctrl+L |
+| Replace one or all in the replacement field | Enter, Ctrl+Enter |
 | [Find duplicates](guide.md#find-duplicates) / review / move reviewed copies to Trash | Alt+F7 then Alt+D / F8 / Ctrl+Enter |
 | [Batch rename](guide.md#rename-templates-and-file-fields) / insert field / toggle regex | Ctrl+Shift+R / Ctrl+J / Ctrl+E |
 | [Organize files](guide.md#organize-files) / choose a rule / review | Ctrl+Shift+O / Alt+1 through Alt+4 / Ctrl+Enter |

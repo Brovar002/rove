@@ -229,7 +229,9 @@ impl Rove {
             hidden: self.show_hidden,
             peek: self.peek.on,
             can_mark: !tab.selection.is_empty(),
-            parent: if tab
+            parent: if tab.results.is_some() {
+                Some(crate::tr::results_panel::CLOSE.get())
+            } else if tab
                 .archive
                 .as_ref()
                 .is_some_and(|v| v.directory.as_os_str().is_empty())

@@ -1,6 +1,9 @@
 //! Native, line-oriented F4 editor for bounded UTF-8 files.
 mod buffer;
 mod file;
+mod find;
+mod syntax;
+mod tools;
 mod view;
 pub(crate) use file::MAX_BYTES;
 
@@ -32,6 +35,13 @@ pub fn init(cx: &mut App) {
         "cmd-s",
         "f2",
         "cmd-f",
+        "cmd-l",
+        "cmd-alt-f",
+        #[cfg(target_os = "linux")]
+        "ctrl-h",
+        "cmd-enter",
+        "shift-enter",
+        "shift-tab",
         "cmd-g",
         "cmd-shift-g",
         "cmd-d",
@@ -82,7 +92,10 @@ pub fn init(cx: &mut App) {
         "cmd-delete",
     ] {
         let context = match key {
-            "cmd-w" | "cmd-s" | "f2" | "cmd-f" | "cmd-g" | "cmd-shift-g" => "RoveEditor",
+            "cmd-w" | "cmd-s" | "f2" | "cmd-f" | "cmd-g" | "cmd-shift-g" | "cmd-alt-f"
+            | "ctrl-h" | "cmd-l" | "tab" => "RoveEditor",
+            "shift-tab" | "shift-enter" => "RoveEditor && RoveTextInput",
+            "cmd-enter" => "RoveEditor && EditorReplace",
             _ => "RoveEditor && !RoveTextInput",
         };
         cx.bind_keys([KeyBinding::new(
@@ -98,6 +111,19 @@ pub enum EditorEvent {
     Close,
     Saved,
     Quit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Closed,
+    Find,
+    Replace,
+    GoTo,
+}
+
+enum Position {
+    Line(usize),
+    Byte(u64),
 }
 
 pub struct FileEditor {
@@ -120,11 +146,17 @@ pub struct FileEditor {
     dragging: bool,
     follow: bool,
     find: Entity<TextInput>,
-    _subscription: Subscription,
-    searching: bool,
+    replacement: Entity<TextInput>,
+    location: Entity<TextInput>,
+    _subscriptions: Vec<Subscription>,
+    tool: Tool,
+    tool_error: Option<&'static str>,
     restore_focus: bool,
     query: String,
-    found: bool,
+    matches: Option<find::Matches>,
+    sensitive: bool,
+    replaced: Option<usize>,
+    invalid_location: bool,
 }
 impl EventEmitter<EditorEvent> for FileEditor {}
 impl Focusable for FileEditor {
@@ -152,7 +184,10 @@ impl FileEditor {
         Self::at(path, 1, cx)
     }
     pub fn at(path: PathBuf, line: usize, cx: &mut Context<Self>) -> Self {
-        Self::open(path, line, None, cx)
+        Self::open(path, Position::Line(line), None, cx)
+    }
+    pub fn at_byte(path: PathBuf, offset: u64, cx: &mut Context<Self>) -> Self {
+        Self::open(path, Position::Byte(offset), None, cx)
     }
     pub(crate) fn remote(
         path: PathBuf,
@@ -160,27 +195,52 @@ impl FileEditor {
         uri: String,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::open(path, 1, Some((session, uri)), cx)
+        Self::open(path, Position::Line(1), Some((session, uri)), cx)
     }
     fn open(
         path: PathBuf,
-        line: usize,
+        position: Position,
         remote: Option<(crate::sftp::Sftp, String)>,
         cx: &mut Context<Self>,
     ) -> Self {
         let (session, remote_uri) = remote.unzip();
         let find = cx.new(|cx| TextInput::new(crate::tr::editor::FIND_IN_TEXT.get(), cx));
-        let subscription = cx.subscribe(&find, |this: &mut Self, _, event, cx| {
-            match event {
-                InputEvent::Changed(query) => {
-                    this.query = query.clone();
-                    this.find_match(false, true);
+        let replacement =
+            cx.new(|cx| TextInput::new(crate::tr::editor_extra::REPLACE_WITH.get(), cx));
+        let location = cx.new(|cx| TextInput::new(crate::tr::editor_extra::LOCATION.get(), cx));
+        let subscriptions = vec![
+            cx.subscribe(&find, |this: &mut Self, _, event, cx| {
+                match event {
+                    InputEvent::Changed(query) => {
+                        this.query = query.clone();
+                        this.matches = None;
+                        this.find_match(false, true);
+                    }
+                    InputEvent::Submitted(_) => this.find_match(false, false),
+                    InputEvent::Cancelled => this.hide_find(),
                 }
-                InputEvent::Submitted(_) => this.find_match(false, false),
-                InputEvent::Cancelled => this.hide_find(),
-            }
-            cx.notify();
-        });
+                cx.notify();
+            }),
+            cx.subscribe(&replacement, |this: &mut Self, _, event, cx| {
+                match event {
+                    InputEvent::Submitted(value) => this.replace_matches(value, false),
+                    InputEvent::Cancelled => this.hide_find(),
+                    InputEvent::Changed(_) => {
+                        this.replaced = None;
+                        this.tool_error = None;
+                    }
+                }
+                cx.notify();
+            }),
+            cx.subscribe(&location, |this: &mut Self, _, event, cx| {
+                match event {
+                    InputEvent::Submitted(value) => this.go_to(value),
+                    InputEvent::Cancelled => this.hide_find(),
+                    InputEvent::Changed(_) => this.invalid_location = false,
+                }
+                cx.notify();
+            }),
+        ];
         let file_path = path.clone();
         let task = cx.background_executor().spawn(async move {
             let snapshot = match session {
@@ -188,7 +248,21 @@ impl FileEditor {
                 None => file::load(&file_path),
             }
             .map_err(|error| error.to_string())?;
-            let document = Document::open(&snapshot.text, line).map_err(str::to_owned)?;
+            let line = match position {
+                Position::Line(n) => n,
+                Position::Byte(_) => 1,
+            };
+            let mut document = Document::open(&snapshot.text, line).map_err(str::to_owned)?;
+            if let Position::Byte(offset) = position {
+                document.sel = Selection::at(document.file_position(offset, snapshot.bom));
+            }
+            document.syntax = syntax::Highlighter::new(&file_path);
+            // Prime the parser on the same worker as the file read if a
+            // search result opens deep inside a multiline comment/string.
+            document
+                .syntax
+                .with_spans(&document, document.row(), |_| {});
+
             Ok::<_, String>((snapshot, document))
         });
         cx.spawn(async move |entity, cx| {
@@ -227,11 +301,17 @@ impl FileEditor {
             dragging: false,
             follow: true,
             find,
-            _subscription: subscription,
-            searching: false,
+            replacement,
+            location,
+            _subscriptions: subscriptions,
+            tool: Tool::Closed,
             restore_focus: false,
             query: String::new(),
-            found: false,
+            matches: None,
+            sensitive: true,
+            replaced: None,
+            tool_error: None,
+            invalid_location: false,
         }
     }
     fn editable(&self) -> bool {
@@ -307,51 +387,6 @@ impl FileEditor {
             cx.emit(action);
         }
     }
-    fn hide_find(&mut self) {
-        self.searching = false;
-        self.restore_focus = true;
-    }
-    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editable() {
-            return;
-        }
-        self.searching = true;
-        self.find.read(cx).focus_handle.focus(window);
-        self.find_match(false, true);
-        cx.notify();
-    }
-    fn find_match(&mut self, back: bool, include_current: bool) {
-        if self.query.is_empty() {
-            self.found = false;
-            return;
-        }
-        let selected = self.doc.sel.range();
-        let start = if back || include_current {
-            selected.start
-        } else {
-            selected.end
-        };
-        let text = &self.doc.text;
-        let found = if back {
-            text[..start]
-                .rfind(&self.query)
-                .or_else(|| text.rfind(&self.query))
-        } else {
-            text[start..]
-                .find(&self.query)
-                .map(|pos| pos + start)
-                .or_else(|| text.find(&self.query))
-        };
-        self.found = found.is_some();
-        if let Some(pos) = found {
-            self.doc.sel = Selection {
-                anchor: pos,
-                caret: pos + self.query.len(),
-            };
-            self.doc.goal = None;
-            self.follow = true;
-        }
-    }
     fn splice(
         &mut self,
         range: Range<usize>,
@@ -375,6 +410,7 @@ impl FileEditor {
         );
         match self.doc.replace(range, inserted, new_selection) {
             Ok(()) => {
+                self.changed();
                 self.doc.marked = (marked && start < end).then_some(start..end);
                 self.follow = true;
                 self.just_saved = false;
@@ -406,7 +442,7 @@ impl FileEditor {
             }
             return;
         }
-        if key == "escape" && self.searching {
+        if key == "escape" && self.tool != Tool::Closed {
             self.hide_find();
             cx.notify();
             return;
@@ -432,7 +468,32 @@ impl FileEditor {
         self.follow = true;
         match key {
             "cmd-s" | "f2" => self.save(cx),
+            "cmd-l" => self.open_location(window, cx),
+            "cmd-alt-f" | "ctrl-h" => self.open_search(Tool::Replace, window, cx),
             "cmd-f" => self.open_find(window, cx),
+            "cmd-enter" if self.tool == Tool::Replace => {
+                let value = self.replacement.read(cx).text();
+                self.replace_matches(&value, true);
+            }
+            "tab" | "shift-tab"
+                if self.tool == Tool::Replace
+                    && (self.find.read(cx).focus_handle.is_focused(window)
+                        || self.replacement.read(cx).focus_handle.is_focused(window)) =>
+            {
+                let next = if self.find.read(cx).focus_handle.is_focused(window) {
+                    &self.replacement
+                } else {
+                    &self.find
+                };
+                next.update(cx, TextInput::select_contents);
+                next.read(cx).focus_handle.focus(window);
+            }
+            "tab" if self.tool != Tool::Closed && !self.focus_handle.is_focused(window) => {
+                self.hide_find()
+            }
+            "shift-enter" if matches!(self.tool, Tool::Find | Tool::Replace) => {
+                self.find_match(true, false)
+            }
             "cmd-g" | "cmd-shift-g" => {
                 if self.query.is_empty() {
                     self.open_find(window, cx)
@@ -442,6 +503,7 @@ impl FileEditor {
             }
             "cmd-z" | "cmd-shift-z" | "cmd-y" => {
                 self.doc.undo(key != "cmd-z");
+                self.changed();
                 self.just_saved = false;
                 self.error = None;
             }

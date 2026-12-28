@@ -10,6 +10,7 @@ publish = false
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 kamadak-exif = "0.6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+encoding_rs = "0.8"
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 # GPUI 0.2.2 pulls xattr 0.2.3, which needs the Linux ENOATTR alias removed in 0.2.190.
