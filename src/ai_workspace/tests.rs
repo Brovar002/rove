@@ -97,6 +97,8 @@ fn private_roots_and_their_aliases_are_rejected_before_task_creation() {
         ".rove-sftp-edit-42",
         ".rove-rename-42",
         ".rove-operation-1-2-3",
+        ".rove-zip-123",
+        ".rove-archive-abc",
     ]
     .into_iter()
     .enumerate()
@@ -139,6 +141,8 @@ fn known_secret_paths_caches_git_and_task_tmp_are_excluded_without_opening_them(
     fixture.write(".rove-sftp-edit-42/original", "earlier version");
     fixture.write(".rove-sftp-trash-42/file", "deleted file");
     fixture.write(".rove-rename-42/item", "before rename");
+    fixture.write(".rove-zip-123/version.zip", "undo");
+    fixture.write(".rove-archive-abc/content", "private");
     let workspace = fixture.prepare();
     for path in [
         ".env",
@@ -149,13 +153,15 @@ fn known_secret_paths_caches_git_and_task_tmp_are_excluded_without_opening_them(
         ".rove-ai-recovery-42",
         ".rove-sync-backup-42",
         ".rove-operation-1-2-3",
+        ".rove-zip-123",
+        ".rove-archive-abc",
         ".rove-sftp-edit-42",
         ".rove-sftp-trash-42",
         ".rove-rename-42",
     ] {
         assert!(!workspace.working_root.join(path).exists());
     }
-    assert_eq!(workspace.exclusions.total, 11);
+    assert_eq!(workspace.exclusions.total, 13);
     assert!(
         workspace
             .exclusions

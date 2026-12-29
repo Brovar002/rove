@@ -15,6 +15,9 @@ use std::sync::atomic::AtomicBool;
 // Only recognize names Rove actually generates. An ordinary file with the same
 // name, an explicitly selected root and unrelated dot directories still copy.
 fn private_folder(name: &OsStr) -> bool {
+    if crate::archive::private_directory(name) {
+        return true;
+    }
     let Some(name) = name.to_str().and_then(|s| s.strip_prefix(".rove-")) else {
         return false;
     };

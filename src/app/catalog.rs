@@ -34,6 +34,8 @@ pub(crate) struct CommandContext {
     pub writing: bool,
     pub overlay: bool,
     pub multiple: bool,
+    pub source_zip: bool,
+    pub target_zip: bool,
 }
 
 // A private stage makes the destination listing dirty until the active
@@ -64,6 +66,8 @@ impl Rove {
                 || self.ai.writing(),
             overlay: self.overlay_open(),
             multiple: tab.selection.len() > 1,
+            source_zip: tab.archive.as_ref().is_some_and(|v| v.writable()),
+            target_zip: other.archive.as_ref().is_some_and(|v| v.writable()),
         }
     }
 }
@@ -79,6 +83,8 @@ impl CommandContext {
             writing: false,
             overlay: false,
             multiple: false,
+            source_zip: false,
+            target_zip: false,
         }
     }
 
@@ -90,6 +96,7 @@ impl CommandContext {
             (Remote, Remote) => Some(tr::transfer_controls::RELAY),
             (Remote, Local) => Some(tr::shortcuts::DOWNLOAD),
             (Archive, Local) => Some(tr::common::EXTRACT),
+            (Local | Archive, Archive) if self.target_zip => Some(tr::zip_actions::ADD),
             _ => None,
         }
     }
@@ -105,6 +112,7 @@ impl CommandContext {
             Command::Copy => self.copy_label().unwrap_or(fallback),
             Command::Terminal if self.here == Location::Remote => tr::ssh::COMMAND,
             Command::Trash if self.here == Location::Remote => tr::remote_trash::TRASH,
+            Command::Trash if self.source_zip => tr::zip_actions::REMOVE,
             Command::CopyPath if self.here == Location::Remote => tr::file_menu::COPY_ADDRESS,
             _ => fallback,
         }
@@ -115,6 +123,50 @@ impl CommandContext {
         use Location::*;
         if self.overlay {
             return Err(tr::common::FILE_OPERATION_BUSY.get());
+        }
+        if command == CompareFiles {
+            if self.here == Archive
+                || self.there == Archive
+                || !self.source_ready
+                || !self.target_ready
+            {
+                return Err(tr::file_diff::SELECT.get());
+            }
+            return if self.writing {
+                Err(tr::common::FILE_OPERATION_BUSY.get())
+            } else {
+                Ok(())
+            };
+        }
+        if self.here == Archive || self.there == Archive {
+            let change = match command {
+                Copy if self.there == Archive
+                    && self.target_zip
+                    && matches!(self.here, Local | Archive) =>
+                {
+                    true
+                }
+                Move if (self.here == Local && self.target_zip)
+                    || (self.source_zip && (self.there == Local || self.target_zip)) =>
+                {
+                    true
+                }
+                Undo if self.here == Archive => true,
+                Edit | Rename | CreateDirectory | Trash if self.source_zip => true,
+                _ => false,
+            };
+            if change {
+                if self.writing {
+                    return Err(tr::common::FILE_OPERATION_BUSY.get());
+                }
+                return if self.source_ready
+                    && (self.target_ready || !matches!(command, Copy | Move))
+                {
+                    Ok(())
+                } else {
+                    Err(tr::file_menu::STALE.get())
+                };
+            }
         }
         if self.there == Results && matches!(command, Copy | Move | Compare | Sync) {
             return Err(tr::results_panel::DESTINATION.get());
@@ -161,6 +213,8 @@ impl CommandContext {
                 };
             }
             Permissions => self.here == Remote,
+            CompareFiles => unreachable!(),
+            SideView | BrowseArchive => local || self.here == Archive,
             Open | Preview | CopyPath => true,
             Reveal => self.here != Remote,
             Star | Rename | CreateDirectory | Trash | Edit | Undo => self.here != Archive,
@@ -193,9 +247,9 @@ impl CommandContext {
                 }
                 true
             }
-            BulkRename | Organize | Duplicates | Jump | Search | SideView | SaveWorkspace
-            | Pack | BrowseArchive | CopySelection | CutSelection | Paste | Git | Codex
-            | CodexTerminal | Claude | ClaudeTask | UserCommands | RecordMacro | PlayMacro => local,
+            BulkRename | Organize | Duplicates | Jump | Search | SaveWorkspace | Pack
+            | CopySelection | CutSelection | Paste | Git | Codex | CodexTerminal | Claude
+            | ClaudeTask | UserCommands | RecordMacro | PlayMacro => local,
         };
         if !supported {
             return Err(match self.here {
@@ -290,6 +344,92 @@ mod tests {
                 assert_eq!(allowed(Command::Permissions), here == Remote);
                 assert_eq!(allowed(Command::Trash), here != Archive);
                 assert_eq!(allowed(Command::Git), here == Local);
+            }
+        }
+    }
+
+    #[test]
+    fn zip_commands_and_labels_follow_the_write_target() {
+        let read = CommandContext::panes(Archive, Local);
+        let write = CommandContext {
+            source_zip: true,
+            ..read
+        };
+        let destination = CommandContext {
+            target_zip: true,
+            ..CommandContext::panes(Local, Archive)
+        };
+        for cmd in [
+            Command::Edit,
+            Command::Rename,
+            Command::Move,
+            Command::Trash,
+            Command::CreateDirectory,
+        ] {
+            assert!(read.check(cmd).is_err());
+            assert!(write.check(cmd).is_ok());
+            assert!(
+                CommandContext {
+                    writing: true,
+                    ..write
+                }
+                .check(cmd)
+                .is_err()
+            );
+        }
+        assert_eq!(
+            Shortcut::Trash.context_label(write),
+            Some(tr::zip_actions::DELETE.get())
+        );
+        assert_eq!(
+            Shortcut::Copy.context_label(destination),
+            Some(tr::zip_actions::ADD.get())
+        );
+        for cmd in [Command::SideView, Command::Copy, Command::Undo] {
+            assert!(read.check(cmd).is_ok());
+        }
+        for cmd in [Command::Copy, Command::Move] {
+            assert!(destination.check(cmd).is_ok());
+            assert!(
+                CommandContext {
+                    target_ready: false,
+                    ..destination
+                }
+                .check(cmd)
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn file_comparison_needs_two_current_sources() {
+        for here in [Local, Remote, Results, Archive] {
+            for there in [Local, Remote, Results, Archive] {
+                let ready = CommandContext::panes(here, there);
+                assert_eq!(
+                    ready.check(Command::CompareFiles).is_ok(),
+                    ![here, there].contains(&Archive)
+                );
+                for unavailable in [
+                    CommandContext {
+                        source_ready: false,
+                        ..ready
+                    },
+                    CommandContext {
+                        target_ready: false,
+                        ..ready
+                    },
+                    CommandContext {
+                        writing: true,
+                        ..ready
+                    },
+                    CommandContext {
+                        overlay: true,
+                        ..ready
+                    },
+                ] {
+                    assert!(unavailable.check(Command::CompareFiles).is_err());
+                }
             }
         }
     }

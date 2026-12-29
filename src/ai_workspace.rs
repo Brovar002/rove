@@ -616,6 +616,8 @@ fn is_rove_data(name: &str) -> bool {
     name.starts_with(".rove-ai-")
         || name.starts_with(".rove-sync-backup-")
         || name.starts_with(".rove-operation-")
+        || name.starts_with(".rove-zip-")
+        || name.starts_with(".rove-archive-")
         || name.starts_with(".rove-sftp-")
         || name.starts_with(".rove-rename-")
         || name == ".rove-tmp"

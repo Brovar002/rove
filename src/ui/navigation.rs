@@ -296,7 +296,7 @@ impl Rove {
             left = left.child(info);
             width
         };
-        let readonly = tab.archive.is_some();
+        let readonly = tab.archive.as_ref().is_some_and(|view| !view.writable());
         let rights = tab
             .current_entry()
             .filter(|_| tab.results.is_none())

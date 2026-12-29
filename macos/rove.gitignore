@@ -2,5 +2,7 @@
 .rove-ai-recovery-*/
 .rove-sync-backup-*/
 .rove-operation-*/
+.rove-zip-*/
+.rove-archive-*/
 .rove-sftp-*/
 .rove-rename-*/

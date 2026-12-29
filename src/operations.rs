@@ -781,7 +781,7 @@ fn execute(
             return Err(invalid(crate::tr::operations::ARCHIVE_IS_READ_ONLY.get()));
         }
         let destination = &folder.as_ref().unwrap().path;
-        let source_archive = fs::canonicalize(archive.path())?;
+        let source_archive = fs::canonicalize(archive.outer_path())?;
         for path in &request.sources {
             let target = destination.join(
                 path.file_name()
@@ -796,7 +796,7 @@ fn execute(
         {
             let mut state = shared.lock();
             state.snapshot.status = crate::tr::operations::EXTRACTING;
-            state.snapshot.current_path = Some(archive.path().to_owned());
+            state.snapshot.current_path = Some(archive.address().to_owned());
         }
         let extracted = archive.materialize_with_progress(
             &request.sources,
@@ -808,7 +808,7 @@ fn execute(
                 state.snapshot.total_bytes = total;
             },
         )?;
-        let mut display_root = archive.path().as_os_str().to_os_string();
+        let mut display_root = archive.address().as_os_str().to_os_string();
         display_root.push("!");
         let display_root =
             PathBuf::from(display_root).join(request.sources[0].parent().unwrap_or(Path::new("")));
@@ -1026,6 +1026,13 @@ fn pack_archive(
                 return Err(invalid(archive_actions::LIMITS.get()));
             }
             let name = manifest_path(&path, relative);
+            if stamp.is_directory()
+                && name
+                    .file_name()
+                    .is_some_and(crate::archive::private_directory)
+            {
+                return Err(invalid(crate::tr::zip_actions::PRIVATE_FOLDER.get()));
+            }
             let name = name
                 .strip_prefix(base)
                 .map_err(|_| invalid(archive_actions::INVALID_PATH.get()))?;

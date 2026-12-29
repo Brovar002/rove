@@ -33,6 +33,10 @@ fn conflict() -> io::Error {
 }
 
 fn regular(wire: &mut Wire, path: &Path, cancel: &AtomicBool) -> io::Result<Attr> {
+    inspect(wire, path, cancel, true)
+}
+
+fn inspect(wire: &mut Wire, path: &Path, cancel: &AtomicBool, editing: bool) -> io::Result<Attr> {
     remote_entry(path)?;
     let attr = wire.stat(path, cancel)?;
     if !attr.is_file() || wire.realpath(path, cancel)? != path {
@@ -45,17 +49,26 @@ fn regular(wire: &mut Wire, path: &Path, cancel: &AtomicBool) -> io::Result<Attr
     if size > MAX_BYTES as u64 {
         return Err(invalid(editor::FILE_TOO_LARGE.get()));
     }
-    if mode & 0o7000 != 0 {
+    if editing && mode & 0o7000 != 0 {
         return Err(invalid(msg::UNSAFE_MODE.get()));
     }
-    if mode & 0o200 == 0 {
+    if editing && mode & 0o200 == 0 {
         return Err(invalid(editor::READ_ONLY_FILE.get()));
     }
     Ok(attr)
 }
 
 fn read(wire: &mut Wire, path: &Path, cancel: &AtomicBool) -> io::Result<(Revision, Vec<u8>)> {
-    let before = regular(wire, path, cancel)?;
+    read_version(wire, path, cancel, true)
+}
+
+fn read_version(
+    wire: &mut Wire,
+    path: &Path,
+    cancel: &AtomicBool,
+    editing: bool,
+) -> io::Result<(Revision, Vec<u8>)> {
+    let before = inspect(wire, path, cancel, editing)?;
     let size = before.size.ok_or_else(conflict)? as usize;
     let handle = wire.open(path, false, false, cancel)?;
     let result = (|| {
@@ -216,7 +229,37 @@ impl RemoteDocument {
         path: &Path,
         cancel: &AtomicBool,
     ) -> io::Result<(Self, Vec<u8>)> {
-        let (version, bytes) = read(&mut *session.lock(cancel)?, path, cancel)?;
+        Self::open(session, path, cancel, true)
+    }
+
+    pub(crate) fn for_comparison(
+        session: Sftp,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<(Self, Vec<u8>)> {
+        Self::open(session, path, cancel, false)
+    }
+
+    pub(crate) fn writable(&self) -> bool {
+        self.version
+            .attr
+            .mode
+            .is_some_and(|mode| mode & 0o7000 == 0 && mode & 0o200 != 0)
+    }
+
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.session.same_session(&other.session)
+            && self.path == other.path
+            && self.version == other.version
+    }
+
+    fn open(
+        session: Sftp,
+        path: &Path,
+        cancel: &AtomicBool,
+        editing: bool,
+    ) -> io::Result<(Self, Vec<u8>)> {
+        let (version, bytes) = read_version(&mut *session.lock(cancel)?, path, cancel, editing)?;
         Ok((
             Self {
                 session,

@@ -25,6 +25,10 @@ unsafe extern "C" {
     fn archive_read_free(a: Handle) -> c_int;
     fn archive_read_support_format_zip_seekable(a: Handle) -> c_int;
     fn archive_read_support_format_tar(a: Handle) -> c_int;
+    fn archive_read_support_format_7zip(a: Handle) -> c_int;
+    fn archive_read_support_format_rar(a: Handle) -> c_int;
+    fn archive_read_support_format_rar5(a: Handle) -> c_int;
+    fn archive_read_add_passphrase(a: Handle, password: *const c_char) -> c_int;
     fn archive_read_support_filter_gzip(a: Handle) -> c_int;
     fn archive_read_support_filter_bzip2(a: Handle) -> c_int;
     fn archive_read_support_filter_xz(a: Handle) -> c_int;
@@ -60,6 +64,8 @@ pub(super) struct Reader<'a> {
     _locale: Locale,
     _file: PhantomData<&'a File>,
     sequential: bool,
+    unlocked: bool,
+    pub(super) encrypted: bool,
     expected: Option<usize>,
     count: usize,
 }
@@ -75,11 +81,19 @@ impl Drop for Reader<'_> {
 
 impl<'a> Reader<'a> {
     pub(super) fn new(file: &'a File, path: &Path, cancel: &AtomicBool) -> io::Result<Self> {
-        let format = Format::from_path(path)
-            .ok_or_else(|| invalid(crate::tr::archive::UNSUPPORTED_FORMAT.get()))?;
-        let zip = format == Format::Zip;
+        Self::with_password(file, path, cancel, None)
+    }
+
+    pub(super) fn with_password(
+        file: &'a File,
+        path: &Path,
+        cancel: &AtomicBool,
+        password: Option<&super::Password>,
+    ) -> io::Result<Self> {
+        let format = Format::from_path(path);
+        let zip = format == Some(Format::Zip);
         let expected = if zip {
-            Some(verify_zip(file, cancel)?)
+            Some(verify_zip(file, cancel, password.is_some())?)
         } else {
             None
         };
@@ -94,10 +108,15 @@ impl<'a> Reader<'a> {
                 _locale: locale,
                 _file: PhantomData,
                 sequential: false,
+                encrypted: false,
+                unlocked: password.is_some(),
                 expected,
                 count: 0,
             };
             let a = raw.as_ptr();
+            if let Some(key) = password {
+                reader.ok(archive_read_add_passphrase(a, key.0.as_ptr().cast()))?;
+            }
             if zip {
                 if expected == Some(0) {
                     return Ok(reader);
@@ -111,7 +130,7 @@ impl<'a> Reader<'a> {
                     c"mac-ext".as_ptr(),
                     ptr::null(),
                 ))?;
-            } else {
+            } else if let Some(format) = format {
                 reader.ok(archive_read_support_format_tar(a))?;
                 let filter = match format {
                     Format::TarGz => archive_read_support_filter_gzip(a),
@@ -121,6 +140,13 @@ impl<'a> Reader<'a> {
                 };
                 // ARCHIVE_WARN here can mean fallback to a subprocess. Fail closed.
                 reader.ok(filter)?;
+            } else if super::extension(path, "7z") {
+                reader.ok(archive_read_support_format_7zip(a))?;
+            } else if super::extension(path, "rar") {
+                reader.ok(archive_read_support_format_rar(a))?;
+                reader.ok(archive_read_support_format_rar5(a))?;
+            } else {
+                return Err(invalid(crate::tr::archive::UNSUPPORTED_FORMAT.get()));
             }
             reader.ok(archive_read_open_fd(a, file.as_raw_fd(), BLOCK))?;
             let filters = archive_filter_count(a);
@@ -149,6 +175,13 @@ impl<'a> Reader<'a> {
                     .collect::<String>()
             }
         };
+        let lower = message.to_ascii_lowercase();
+        if ["encrypt", "passphrase", "password"]
+            .iter()
+            .any(|key| lower.contains(key))
+        {
+            return Err(super::password_required(self.unlocked));
+        }
         Err(invalid(crate::tr::archive::read_failed(&message)))
     }
 
@@ -179,8 +212,9 @@ impl<'a> Reader<'a> {
             if entry.is_null() || self.count > MAX_ENTRIES {
                 return Err(invalid(crate::tr::archive::ENTRY_COUNT_LIMIT.get()));
             }
-            if archive_entry_is_encrypted(entry) != 0 {
-                return Err(invalid(crate::tr::archive::ENCRYPTED_ARCHIVE.get()));
+            self.encrypted = archive_entry_is_encrypted(entry) != 0;
+            if self.encrypted && !self.unlocked {
+                return Err(super::password_required(false));
             }
             let kind = archive_entry_filetype(entry);
             if !matches!(kind, libc::S_IFDIR | libc::S_IFREG)
@@ -272,7 +306,7 @@ fn le32(bytes: &[u8], at: usize) -> u32 {
 
 // Bound central-directory allocation before libarchive opens a seekable ZIP.
 // Check raw names here too, before a NUL could be truncated by C-string APIs.
-fn verify_zip(file: &File, cancel: &AtomicBool) -> io::Result<usize> {
+fn verify_zip(file: &File, cancel: &AtomicBool, unlocked: bool) -> io::Result<usize> {
     let len = file.metadata()?.len();
     let mut tail = vec![0; len.min(65535 + 22) as usize];
     let tail_offset = len - tail.len() as u64;
@@ -315,8 +349,8 @@ fn verify_zip(file: &File, cancel: &AtomicBool) -> io::Result<usize> {
             return Err(invalid(crate::tr::archive::ENTRY_SIZE_LIMIT.get()));
         }
         check_expansion(unpacked, packed)?;
-        if le16(bytes, 8) & 1 != 0 {
-            return Err(invalid(crate::tr::archive::ENCRYPTED_ZIP.get()));
+        if le16(bytes, 8) & 1 != 0 && !unlocked {
+            return Err(super::password_required(false));
         }
         let mode = (le32(bytes, 38) >> 16) as libc::mode_t & libc::S_IFMT;
         if !matches!(mode, 0 | libc::S_IFDIR | libc::S_IFREG) {
@@ -335,7 +369,7 @@ fn verify_zip(file: &File, cancel: &AtomicBool) -> io::Result<usize> {
         if !local.starts_with(b"PK\x03\x04")
             || le16(local, 26) as usize != name.len()
             || &local[30..] != name.as_bytes()
-            || le16(local, 6) & 1 != 0
+            || (le16(local, 6) ^ le16(bytes, 8)) & 1 != 0
             || start + local.len() as u64 + u64::from(le16(local, 28)) + packed > offset
         {
             return Err(invalid_zip());

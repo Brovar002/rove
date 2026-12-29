@@ -60,6 +60,7 @@ fn word_edge(text: &str, caret: usize, forward: bool) -> usize {
 pub struct TextInput {
     pub focus_handle: FocusHandle,
     content: SharedString,
+    password: bool,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -84,6 +85,7 @@ impl TextInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
+            password: false,
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -92,6 +94,37 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             scroll_offset: px(0.),
+        }
+    }
+
+    pub(crate) fn password(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        Self {
+            password: true,
+            ..Self::new(placeholder, cx)
+        }
+    }
+
+    fn visual(&self, byte: usize) -> usize {
+        if self.password {
+            self.offset_to_utf16(byte) * '•'.len_utf8()
+        } else {
+            byte
+        }
+    }
+
+    fn underlying(&self, visible: usize) -> usize {
+        if self.password {
+            utf16_to_byte(&self.content, visible / '•'.len_utf8())
+        } else {
+            visible
+        }
+    }
+
+    fn event_value(&self) -> String {
+        if self.password {
+            String::new()
+        } else {
+            self.text()
         }
     }
 
@@ -127,7 +160,7 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(InputEvent::Submitted(self.text()));
+        cx.emit(InputEvent::Submitted(self.event_value()));
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -258,6 +291,9 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.password {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -268,6 +304,9 @@ impl TextInput {
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.password {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -305,7 +344,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.scroll_offset)
+        self.underlying(line.closest_index_for_x(position.x - bounds.left() + self.scroll_offset))
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -374,6 +413,9 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
+        if self.password {
+            return None;
+        }
         Some(self.content[range].to_string())
     }
 
@@ -429,7 +471,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
         self.marked_range = None;
-        cx.emit(InputEvent::Changed(self.text()));
+        cx.emit(InputEvent::Changed(self.event_value()));
         cx.notify();
     }
 
@@ -466,7 +508,7 @@ impl EntityInputHandler for TextInput {
             None => end..end,
         };
         self.selection_reversed = false;
-        cx.emit(InputEvent::Changed(self.text()));
+        cx.emit(InputEvent::Changed(self.event_value()));
         cx.notify();
     }
 
@@ -481,11 +523,13 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start) - self.scroll_offset,
+                bounds.left() + last_layout.x_for_index(self.visual(range.start))
+                    - self.scroll_offset,
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end) - self.scroll_offset,
+                bounds.left() + last_layout.x_for_index(self.visual(range.end))
+                    - self.scroll_offset,
                 bounds.bottom(),
             ),
         ))
@@ -504,7 +548,7 @@ impl EntityInputHandler for TextInput {
         let last_layout = self.last_layout.as_ref()?;
         let utf8_index =
             last_layout.closest_index_for_x(point.x - bounds.left() + self.scroll_offset);
-        Some(self.offset_to_utf16(utf8_index))
+        Some(self.offset_to_utf16(self.underlying(utf8_index)))
     }
 }
 
@@ -562,9 +606,14 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
-        let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
+        let content = if input.password {
+            SharedString::from("•".repeat(input.content.encode_utf16().count()))
+        } else {
+            input.content.clone()
+        };
+        let visual = |range: &Range<usize>| input.visual(range.start)..input.visual(range.end);
+        let selected_range = visual(&input.selected_range);
+        let cursor = input.visual(input.cursor_offset());
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
@@ -581,7 +630,7 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+        let runs = if let Some(marked_range) = input.marked_range.as_ref().map(visual) {
             vec![
                 TextRun {
                     len: marked_range.start,
@@ -621,7 +670,7 @@ impl Element for TextElement {
         } else if cursor_pos > scroll_offset + visible_width {
             scroll_offset = cursor_pos - visible_width;
         }
-        let content_width = line.x_for_index(input.content.len());
+        let content_width = line.x_for_index(input.visual(input.content.len()));
         scroll_offset = scroll_offset.min((content_width - visible_width).max(px(0.)));
         let text_left = bounds.left() - scroll_offset;
         let (selection, cursor) = if selected_range.is_empty() {

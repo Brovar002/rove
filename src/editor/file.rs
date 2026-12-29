@@ -50,7 +50,7 @@ enum Origin {
 }
 
 #[derive(Clone)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     origin: Origin,
     pub text: std::sync::Arc<str>,
     pub bom: bool,
@@ -64,7 +64,72 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn backup(&self) -> Option<&Path> {
+    /// Read-only text is valid on either side of the diff. The regular
+    /// editor still requires a writable document when opening a file.
+    pub(crate) fn for_comparison(
+        path: &Path,
+        session: Option<Sftp>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<Self> {
+        if let Some(session) = session {
+            let (document, bytes) = RemoteDocument::for_comparison(session, path, cancel)?;
+            decode(&bytes, Origin::Remote(document))
+        } else {
+            read_snapshot(&regular(path, false)?)
+        }
+    }
+
+    pub(crate) fn local_identity(&self) -> Option<(u64, u64)> {
+        self.local_stamp().map(|s| (s.id.0, s.id.1))
+    }
+
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.bom == other.bom
+            && match (&self.origin, &other.origin) {
+                (Origin::Local(a), Origin::Local(b)) => a == b,
+                (Origin::Remote(a), Origin::Remote(b)) => a.same_revision(b),
+                _ => false,
+            }
+    }
+
+    pub(crate) fn writable(&self) -> bool {
+        match &self.origin {
+            Origin::Local(stamp) => stamp.mode & 0o222 != 0 && stamp.mode & 0o7000 == 0,
+            Origin::Remote(doc) => doc.writable(),
+        }
+    }
+
+    pub(crate) fn save_comparison(
+        &self,
+        path: &Path,
+        text: std::sync::Arc<str>,
+    ) -> io::Result<Self> {
+        if !self.writable() {
+            return Err(io::Error::other(crate::tr::editor::READ_ONLY_FILE.get()));
+        }
+        save(path, self, text)
+    }
+
+    /// Build the exact member bytes for a ZIP save. Publish the returned
+    /// document only after the archive update succeeds.
+    pub(super) fn with_text(&self, text: std::sync::Arc<str>) -> io::Result<(Self, Vec<u8>)> {
+        validate_text(&text, self.bom)?;
+        let bytes = if self.bom {
+            [BOM, text.as_bytes()].concat()
+        } else {
+            text.as_bytes().to_vec()
+        };
+        Ok((
+            Self {
+                text,
+                ..self.clone()
+            },
+            bytes,
+        ))
+    }
+
+    pub(crate) fn backup(&self) -> Option<&Path> {
         match &self.origin {
             Origin::Local(_) => None,
             Origin::Remote(doc) => doc.backup.as_deref(),
@@ -186,21 +251,24 @@ fn preserve_owner(file: &File, owner: (u32, u32)) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_text(text: &str, bom: bool) -> io::Result<()> {
+    if super::buffer::oversized_line(text) {
+        return Err(io::Error::other(crate::tr::editor::LINE_TOO_LONG.get()));
+    }
+    if text.len() + if bom { BOM.len() } else { 0 } > MAX_BYTES || text.as_bytes().contains(&0) {
+        return Err(io::Error::other(
+            crate::tr::editor::INVALID_FILE_CONTENT.get(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn save(
     path: &Path,
     expected: &Snapshot,
     text: std::sync::Arc<str>,
 ) -> io::Result<Snapshot> {
-    if super::buffer::oversized_line(&text) {
-        return Err(io::Error::other(crate::tr::editor::LINE_TOO_LONG.get()));
-    }
-    if text.len() + if expected.bom { BOM.len() } else { 0 } > MAX_BYTES
-        || text.as_bytes().contains(&0)
-    {
-        return Err(io::Error::other(
-            crate::tr::editor::INVALID_FILE_CONTENT.get(),
-        ));
-    }
+    validate_text(&text, expected.bom)?;
     let previous = match &expected.origin {
         Origin::Local(stamp) => *stamp,
         Origin::Remote(doc) => {

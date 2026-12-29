@@ -232,7 +232,7 @@ impl Work {
             Self::Local(op) => {
                 let r = &op.request;
                 let origin = if let Some(archive) = &r.archive {
-                    display(archive.path())
+                    display(archive.address())
                 } else {
                     r.sources.first().map_or_else(String::new, |p| display(p))
                 };

@@ -77,6 +77,7 @@ actions!(
         FindDuplicates,
         OrganizeFiles,
         CompareFolders,
+        CompareFiles,
         SyncFolders,
         ConnectSftp,
         DisconnectSftp,
@@ -140,10 +141,10 @@ pub(crate) fn file_enter_binding() -> KeyBinding {
 pub fn init(cx: &mut App) {
     crate::workflow_ui::controls::init(cx);
     let manager = Some(
-        "Rove && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
+        "Rove && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveFileDiff && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
     );
     let files = Some(
-        "Rove && !RoveTextInput && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
+        "Rove && !RoveTextInput && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveFileDiff && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
     );
     // Restrict numbered slots to the file panes. Agents owns ⌘1…⌘4 and
     // the PTY, text fields and modal windows keep their own bindings.
@@ -173,6 +174,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-m", RenameMany, files),
         KeyBinding::new("secondary-shift-o", OrganizeFiles, files),
         KeyBinding::new("secondary-shift-d", CompareFolders, files),
+        KeyBinding::new("alt-d", CompareFiles, files),
         KeyBinding::new("secondary-shift-y", SyncFolders, files),
         KeyBinding::new("secondary-shift-s", ConnectSftp, files),
         KeyBinding::new("secondary-i", ServerPermissions, files),
@@ -213,12 +215,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(
             "ctrl-`",
             OpenTerminal,
-            Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit"),
+            Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveFileDiff && !RoveRemote && !RoveGit"),
         ),
         KeyBinding::new(
             "secondary-shift-t",
             OpenTerminal,
-            Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit"),
+            Some("Rove && !RoveModal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveFileDiff && !RoveRemote && !RoveGit"),
         ),
         KeyBinding::new(crate::keymap::TERMINAL_CLOSE, CloseTerminal, Some("RoveTerminal")),
         KeyBinding::new("ctrl-tab", NextTerminal, Some("RoveTerminal")),
@@ -299,6 +301,7 @@ pub(crate) fn update_menus(cx: &mut App) {
                 MenuItem::action(crate::tr::organize::TITLE.get(), OrganizeFiles),
                 MenuItem::action(crate::tr::panels::SEARCH_MENU.get(), FindFiles),
                 MenuItem::action(crate::tr::duplicates::TITLE.get(), FindDuplicates),
+                MenuItem::action(crate::tr::file_diff::TITLE.get(), CompareFiles),
                 MenuItem::action(crate::tr::panels::COMPARE_FOLDERS.get(), CompareFolders),
                 MenuItem::action(crate::tr::panels::SYNC_FOLDERS_MENU.get(), SyncFolders),
                 MenuItem::separator(),
@@ -787,6 +790,7 @@ pub(crate) enum Command {
     Organize,
     Duplicates,
     Compare,
+    CompareFiles,
     Sync,
     Connect,
     Disconnect,
@@ -909,6 +913,11 @@ fn command_list(
             hotkey!(shift, "O"),
         ),
         (Command::Duplicates, crate::tr::duplicates::TITLE, ""),
+        (
+            Command::CompareFiles,
+            crate::tr::file_diff::TITLE,
+            hotkey!(option, "D"),
+        ),
         (
             Command::Compare,
             crate::tr::panels::COMPARE_FOLDERS,
@@ -1823,12 +1832,16 @@ impl Rove {
         if self.keep_connection(pane, index, cx) {
             return;
         }
-        if self.panes[pane].tabs.len() == 1
-            && index == 0
-            && self.panes[pane].tab().results.is_some()
-        {
-            self.close_results(pane, window, cx);
-            return;
+        if self.panes[pane].tabs.len() == 1 && index == 0 {
+            if self.panes[pane].tab().results.is_some() {
+                self.close_results(pane, window, cx);
+                return;
+            }
+            if self.panes[pane].tab().archive.is_some() {
+                self.activate(pane, window, cx);
+                self.leave_archive(cx);
+                return;
+            }
         }
         let state = &mut self.panes[pane];
         if !remove_tab(&mut state.tabs, &mut state.active_tab, index) {
@@ -2072,6 +2085,10 @@ impl Rove {
             self.open_transfers(window, cx);
             return;
         }
+        if command == Command::CompareFiles {
+            self.open_file_diff(window, cx);
+            return;
+        }
         if self.handle_result_command(command, window, cx)
             || self.handle_remote_command(command, window, cx)
             || self.handle_archive_command(command, window, cx)
@@ -2098,6 +2115,7 @@ impl Rove {
             Command::BulkRename => self.open_bulk(window, cx),
             Command::Duplicates => self.open_duplicates(self.show_hidden, window, cx),
             Command::Organize => self.open_organizer(window, cx),
+            Command::CompareFiles => unreachable!(),
             Command::Compare | Command::Sync => {
                 self.open_compare(matches!(command, Command::Sync), window, cx)
             }

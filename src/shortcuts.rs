@@ -210,6 +210,7 @@ impl Shortcut {
             return None;
         }
         match self {
+            Self::Trash if context.source_zip => Some(tr::zip_actions::DELETE.get()),
             Self::Terminal if context.here == Location::Remote => Some(tr::ssh::LABEL.get()),
             Self::Rename
                 if matches!(context.here, Location::Local | Location::Results)

@@ -4,6 +4,7 @@ use crate::app::Rove;
 use crate::operations::journal::{Batch, MAX_ACTIONS, Report};
 use gpui::{Context, Window};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -12,7 +13,8 @@ use std::sync::{
 // Group transactions retain their own rollback logic. In particular a
 // two-name swap cannot be undone by independent filesystem renames.
 enum Entry {
-    Files(Batch),
+    Zip(Option<Box<crate::archive::transaction::Undo>>),
+    Files(Batch, Option<PathBuf>),
     Rename(crate::bulk::Undo),
     Organize(crate::organize::Undo),
 }
@@ -20,7 +22,8 @@ enum Entry {
 impl Entry {
     fn len(&self) -> usize {
         match self {
-            Self::Files(x) => x.len(),
+            Self::Zip(x) => usize::from(x.is_some()),
+            Self::Files(x, _) => x.len(),
             Self::Rename(x) => x.len(),
             Self::Organize(x) => x.len(),
         }
@@ -28,7 +31,8 @@ impl Entry {
 
     fn apply(&mut self, cancel: &AtomicBool) -> Report {
         let result = match self {
-            Self::Files(batch) => return batch.apply(cancel),
+            Self::Zip(_) => unreachable!(),
+            Self::Files(batch, _) => return batch.apply(cancel),
             Self::Rename(x) => x.apply(cancel),
             Self::Organize(x) => x.apply(cancel),
         };
@@ -73,16 +77,29 @@ impl History {
     }
 
     pub fn push(&mut self, batch: Batch, activity: bool) -> Result<(), &'static str> {
+        self.push_files(batch, activity, None)
+    }
+
+    pub(crate) fn push_files(
+        &mut self,
+        batch: Batch,
+        activity: bool,
+        archive: Option<PathBuf>,
+    ) -> Result<(), &'static str> {
         if batch.unavailable() {
             self.activity = None;
             return Err(crate::tr::file_fixes::UNDO_MISSING.get());
         }
         let recorded = batch.len() > 0;
-        self.record(Entry::Files(batch));
+        self.record(Entry::Files(batch, archive));
         if activity {
             self.activity = recorded.then_some(self.revision);
         }
         Ok(())
+    }
+
+    pub(crate) fn zip(&mut self, undo: crate::archive::transaction::Undo) {
+        self.record(Entry::Zip(Some(Box::new(undo))));
     }
 
     pub fn renamed(&mut self, undo: crate::bulk::Undo) {
@@ -106,6 +123,15 @@ impl History {
         }
     }
 
+    // Ctrl+Z in an archive must never reverse an unrelated local job.
+    pub(crate) fn for_archive(&self, path: &Path) -> bool {
+        match self.stack.back() {
+            Some(Entry::Zip(Some(undo))) => undo.path() == path,
+            Some(Entry::Files(_, Some(origin))) => origin == path,
+            _ => false,
+        }
+    }
+
     pub fn available(&self) -> bool {
         !self.busy() && !self.stack.is_empty()
     }
@@ -118,6 +144,13 @@ impl Rove {
         }
         if self.operation_job.is_some() || !self.operation_queue.is_empty() || self.ai.writing() {
             self.status = Some(crate::tr::undo::OPERATIONS_PENDING.get().into());
+            cx.notify();
+            return;
+        }
+        if let Some(view) = self.panes[self.active].tab().archive.as_ref()
+            && !self.undo.for_archive(view.index.address())
+        {
+            self.status = Some(crate::tr::zip_actions::ZIP_ONLY.get().into());
             cx.notify();
             return;
         }
@@ -134,17 +167,42 @@ impl Rove {
         self.operation_snapshot = None;
         self.focus.focus(window);
         let work = cx.background_executor().spawn(async move {
-            let report = batch.apply(&cancel);
-            (report, batch)
+            let (report, restored) = if let Entry::Zip(Some(undo)) = &mut batch {
+                match undo.apply(&cancel) {
+                    Ok(archive) => {
+                        batch = Entry::Zip(None);
+                        (
+                            Report {
+                                count: 1,
+                                ..Default::default()
+                            },
+                            Some(archive),
+                        )
+                    }
+                    Err(e) => (
+                        Report {
+                            error: Some(e),
+                            ..Default::default()
+                        },
+                        None,
+                    ),
+                }
+            } else {
+                (batch.apply(&cancel), None)
+            };
+            (report, batch, restored)
         });
         cx.spawn(async move |view, cx| {
-            let (report, batch) = work.await;
+            let (report, batch, restored) = work.await;
             let _ = view.update(cx, |this, cx| {
                 this.undo.cancel = None;
                 let organized = matches!(batch, Entry::Organize(_));
                 this.undo.record(batch);
                 if this.quitting {
                     return;
+                }
+                if let Some(archive) = restored {
+                    this.install_zip(archive, cx);
                 }
                 if report.moved.is_empty() {
                     this.invalidate_results(&[]);
@@ -194,9 +252,15 @@ mod tests {
             Batch::renamed(&dir.join("old"), &path, (m.dev(), m.ino()))
         };
         let mut history = History::default();
-        history.push(rename("a"), true).unwrap();
+        let archive = dir.join("source.zip");
+        history
+            .push_files(rename("a"), true, Some(archive.clone()))
+            .unwrap();
+        assert!(history.for_archive(&archive));
+        assert!(!history.for_archive(&dir.join("other.zip")));
         let old = history.activity_id().unwrap();
         history.push(rename("b"), false).unwrap();
+        assert!(!history.for_archive(&archive));
         assert_eq!(history.activity_id(), None);
         history.push(rename("c"), true).unwrap();
         assert_ne!(history.activity_id().unwrap(), old);

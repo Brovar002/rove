@@ -99,7 +99,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !n
 }
 
-fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut result = Vec::new();
     let mut central = Vec::new();
     for (name, content) in entries {

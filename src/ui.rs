@@ -1249,6 +1249,7 @@ impl Render for Rove {
             self.dialog_focus.focus(window);
         } else if !conflict
             && self.operation_draft.is_none()
+            && self.tools.zip.is_none()
             && self.dialog_focus.is_focused(window)
         {
             if let Some(dialog) = &self.automation.dialog {
@@ -1374,6 +1375,9 @@ impl Render for Rove {
             }))
             .on_action(cx.listener(|this, _: &RenameMany, window, cx| {
                 this.execute(Command::BulkRename, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CompareFiles, window, cx| {
+                this.execute(Command::CompareFiles, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CompareFolders, window, cx| {
                 this.execute(Command::Compare, window, cx)
@@ -1662,7 +1666,7 @@ impl Render for Rove {
                             el.child(
                                 div()
                                     .flex_none()
-                                    .h(px(52.))
+                                    .h(px(36.))
                                     .px_3()
                                     .flex()
                                     .gap_3()
@@ -1687,7 +1691,7 @@ impl Render for Rove {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(rgb(MUTED))
-                                            .child(crate::tr::panels::ARCHIVE_KEYS.get()),
+                                            .child(view.hint()),
                                     )
                                     .child(
                                         div()
@@ -1768,6 +1772,16 @@ impl Render for Rove {
                         .child(bulk),
                 )
             })
+            .when_some(self.tools.file_diff.clone(), |view, diff| {
+                view.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgb(BASE))
+                        .child(diff),
+                )
+            })
             .when_some(self.tools.compare.clone(), |view, compare| {
                 view.child(
                     div()
@@ -1777,6 +1791,9 @@ impl Render for Rove {
                         .bg(rgb(BASE))
                         .child(compare),
                 )
+            })
+            .when_some(self.tools.zip.as_ref(), |view, dialog| {
+                view.child(self.zip_overlay(dialog, cx))
             })
             .when_some(self.tools.worker.as_ref(), |view, (label, _)| {
                 view.child(

@@ -26,8 +26,12 @@ const DIRECTORY: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | l
 
 impl Extraction {
     pub(crate) fn new() -> io::Result<Self> {
-        let parent = fs::canonicalize(std::env::temp_dir())?;
-        let template = parent.join("rove-archive-XXXXXXXX");
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    pub(super) fn new_in(parent: &Path) -> io::Result<Self> {
+        let parent = fs::canonicalize(parent)?;
+        let template = parent.join(".rove-archive-XXXXXXXX");
         let mut bytes = CString::new(template.as_os_str().as_bytes())
             .map_err(|_| invalid(crate::tr::archive::INVALID_TEMPORARY_FOLDER.get()))?
             .into_bytes_with_nul();

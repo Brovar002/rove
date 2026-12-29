@@ -396,6 +396,10 @@ impl Rove {
     }
 
     pub fn confirm_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tools.zip.is_some() && !self.has_conflict() {
+            self.confirm_zip(window, cx);
+            return;
+        }
         if self
             .operation_snapshot
             .as_ref()
@@ -520,6 +524,10 @@ impl Rove {
             return;
         };
         let cut = pending.cut();
+        let archive_origin = match &pending.work {
+            Work::Local(job) => job.request.archive.as_ref().map(|a| a.address().to_owned()),
+            _ => None,
+        };
         let touched = match &pending.work {
             Work::Local(job) => {
                 let mut roots = Vec::new();
@@ -591,8 +599,11 @@ impl Rove {
                                     {
                                         this.hide_finished_activity(id, cx);
                                     }
-                                    if let Err(message) = this.undo.push(job.take_undo(), true)
-                                        && !this.operation_errors.iter().any(|e| e == message)
+                                    if let Err(message) = this.undo.push_files(
+                                        job.take_undo(),
+                                        true,
+                                        archive_origin.clone(),
+                                    ) && !this.operation_errors.iter().any(|e| e == message)
                                     {
                                         this.operation_errors.push(message.into());
                                     }
@@ -728,6 +739,10 @@ impl Rove {
     }
 
     pub fn dismiss_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tools.zip.is_some() && !self.has_conflict() {
+            self.dismiss_zip(window, cx);
+            return;
+        }
         if self.has_conflict() {
             self.resolve_conflict(ConflictChoice::Cancel, window, cx);
             return;
@@ -1217,6 +1232,9 @@ impl Rove {
         self.live.stop();
         self.undo.cancel();
         self.stop_remote();
+        if let Some(diff) = &self.tools.file_diff {
+            diff.read(cx).cancel();
+        }
         if let Some(compare) = &self.tools.compare {
             compare.read(cx).cancel_sync();
         }

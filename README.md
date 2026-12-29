@@ -53,7 +53,8 @@ The table uses macOS shortcuts. On Linux, use **Ctrl** for Command and **Alt** f
 | --- | --- |
 | `Tab` · `Enter` · `⌫` | Switch panes, open the selected item, go to the parent folder |
 | `Space` · `F5` · `F6` | Mark items, copy or move to the opposite pane |
-| `Ctrl Q` · `F3` · `F4` | Preview in the other pane, [view a file](docs/guide.md#preview-and-viewer) or [edit text](docs/guide.md#editor) |
+| `Ctrl Q` · `F3` · `F4` | [Preview in the opposite pane](docs/guide.md#preview-and-viewer), open the viewer or [edit text](docs/guide.md#editor) |
+| `⌥D` | [Compare two text files](docs/guide.md#compare-files) and copy a change in either direction |
 | `⌥F7` · `⌥P` | Search a folder tree and work with the matches in a [search tab](docs/guide.md#search-tabs) |
 | `⌘P` · `⌘K` | Find a file or search for a command in either language |
 | `⌘⇧S` · `⌘I` | Open SFTP connections or change permissions on a remote item |
@@ -72,7 +73,8 @@ Some Mac keyboards require `Fn` for function keys. You can also click the functi
 - **Sort local files.** [Find exact duplicates](docs/guide.md#find-duplicates), use `F2` to [rename marked files](docs/guide.md#rename-templates-and-file-fields) or press `⌘⇧O` to [organize them into folders](docs/guide.md#organize-files). These actions run locally, including when reading photo dates.
 - **Go from a match to an edit.** Search for text with `⌥F7` and press `⌥P` to keep the results in a tab. Use `F3` to inspect a hit and `F4` to edit a local UTF-8 file at that match.
 - **Copy just what you need.** Press `F5`, then `Enter`. Open [transfer options](docs/guide.md#transfer-options) with `⌥O` or `Alt+O` to filter a tree, skip identical files or resume an interrupted copy. Copy between two SFTP panes without creating a local copy. After a restart, press `F12` to review interrupted and waiting transfers.
-- **Compare two trees.** Inspect content differences with `⌘⇧D`. Review a one-way sync with `⌘⇧Y` between local folders or [over SFTP](docs/guide.md#sync-with-an-sftp-folder). Browse and extract [ZIP and TAR archives](docs/guide.md#archives) from the same panes.
+- **Compare two trees.** Inspect content differences with `⌘⇧D`. Review a one-way sync with `⌘⇧Y` between local folders or [over SFTP](docs/guide.md#sync-with-an-sftp-folder).
+- **Work inside an archive.** Open [ZIP, TAR, 7z or RAR](docs/guide.md#archives) with `Enter`. Use `Ctrl Q` to look inside files as you move through the list. Use `F4` to edit text inside a writable ZIP. To add files, switch to the other pane and press `F5`.
 - **Edit on a server.** Save an [SFTP profile](docs/guide.md#sftp), open a UTF-8 file with `F4` and save with `⌘S`. Rove keeps the previous version on the server. After a disconnect, review the destination before retrying.
 - **Stay in the repository.** Review [Git changes](docs/guide.md#local-git) by hunk, inspect history and resolve conflicts. Record [panel macros](docs/guide.md#custom-commands-and-macros) or run a command in the [active folder](docs/guide.md#command-line-and-terminal).
 - **Review an agent's work.** Select local files and press `⌘⇧A`. Give Codex or Claude Code a working copy, compare its edits and choose which hunks to apply. A [workflow](docs/agents.md#choose-a-workflow) can have one agent implement a change and the other review it.

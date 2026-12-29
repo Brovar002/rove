@@ -16,6 +16,7 @@ mod duplicates;
 mod editor;
 mod everyday;
 mod file_clipboard;
+mod file_diff;
 mod files;
 mod git;
 mod i18n;
@@ -87,6 +88,7 @@ fn main() {
         duplicates::init(cx);
         organize::init(cx);
         compare::init(cx);
+        file_diff::init(cx);
         remote::init(cx);
         terminal::init(cx);
         viewer::init(cx);

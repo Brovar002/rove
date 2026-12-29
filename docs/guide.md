@@ -28,7 +28,7 @@ Right-click a row to see its actions. On macOS, Control-click opens the same men
 - Right-click a marked row to work on the group. Right-click a different row to act on that item alone. Dismissing the menu leaves your marks intact. Starting a single-item transfer from an unmarked row clears the other marks.
 - `Shift F10` uses the marked items even if `Space` moved the cursor to the next row. With no marks, it uses the cursor.
 - A local folder can open in a new tab or in the opposite local pane. The latter keeps the original pane active.
-- Right-click empty space for actions on the current folder. Archives expose read-only actions and extraction. SFTP actions depend on the selected item and the other pane.
+- Right-click empty space for actions on the current folder. See [Archives](#archives) for operations inside a ZIP. SFTP actions depend on the selected item and the other pane.
 
 `Page Up` and `Page Down` use the number of rows that fit in the pane. Hold `Shift` and use `↑` or `↓` to extend a selection. Reverse direction to shrink it without removing earlier marks. `⌘⌥A` clears the active pane's marks.
 
@@ -105,7 +105,11 @@ The scan skips symbolic links, files with multiple hard links, other mounted dev
 
 ### Preview and viewer
 
-`Ctrl Q` temporarily replaces the opposite pane with a preview. Move the cursor to inspect text, images, binary data or the first 128 entries in a folder. `Esc` or `Ctrl Q` restores the pane. `F3` opens the full viewer.
+Press `Ctrl Q` to turn the opposite pane into a **quick view**. Keep the cursor in the file list and use `↑` and `↓` to inspect each item. Press `Ctrl Q` again or `Esc` to restore the pane. Use `F3` to open the full file viewer.
+
+- **Files and search results.** Preview text, binary data or images. In a text search tab the preview jumps to the match. On SFTP use `F3` to fetch a file explicitly.
+- **Folders and archives.** Preview up to 128 entries. For an archive larger than 128 MiB, use `Enter` to browse it. Inside an open archive, quick view can read individual files up to 32 MiB.
+- **PDFs.** Quick view renders the first page locally using `sips` on macOS or [`pdftoppm` on Linux](linux.md#optional-tools). The input limit is 32 MiB and the renderer has eight seconds to finish.
 
 Rove reads text and hex in 64 KiB pages with a small overlap for characters and matches that cross a boundary. The first page uses line numbers. Later pages show row numbers relative to the page, prefixed with `+`. The status bar shows absolute byte offsets.
 
@@ -139,7 +143,7 @@ Use `⌘S` or `F2` to save. Closing with `Esc`, `⌘W` or `⌘Q` prompts you abo
 
 ### Copy, move, create and delete
 
-`F5` copies to the opposite pane, `F6` moves, `F7` creates a folder and `F8` moves items to the Trash. Before confirming a copy, move or deletion, scroll through the full list with the mouse or `Page Up` and `Page Down`. Items from a single folder share a path heading. In the destination field, `~` means your home folder.
+In a local folder, `F5` copies to the opposite pane, `F6` moves, `F7` creates a folder and `F8` moves items to the Trash. Before confirming a copy, move or deletion, scroll through the full list with the mouse or `Page Up` and `Page Down`. Items from a single folder share a path heading. In the destination field, `~` means your home folder.
 
 The untouched destination of a copy or move retains its original file-system path, including unusual bytes and line breaks. Rove escapes these characters in the input. Editing that input supplies a new path.
 
@@ -219,13 +223,13 @@ Recovery covers retained files, not a replay of every user action. A completed s
 **Disk errors.** When a transfer runs out of space, hits a disk quota or loses its destination, Rove stops that batch. Check which items already completed before retrying. Cross-volume moves compare ordinary file bytes and symlink targets before recycling the source. This extra read can take time. If verification fails, Rove keeps the source.
 
 
-Press `⌘Z` in a file pane to undo the last available local operation. The session keeps up to 32 operations and 16,384 individual actions in total. Undo covers local copy, paste, move, single and batch rename, file organization, folder creation, archive creation and archive extraction. Undoing a copy moves the copy to the Trash.
+Press `⌘Z` in a file pane to undo the last available local operation. The session keeps up to 32 operations and 16,384 individual actions in total. Undo covers local copy, paste, move, single and batch rename, file organization, folder creation, archive creation, extraction and [ZIP changes](#editing-a-zip). Undoing a local file copy moves the copy to the Trash.
 
 Rove can restore deleted or replaced items, including duplicates, when the system returns an accessible Trash path. If an item has changed or its name is occupied, undo can stop. You can also restore items from the Trash in Finder, dragging them back if needed.
 
 A cancelled batch can still have undoable changes. If a batch replaces the same destination twice, Rove cannot reliably undo both versions. Rove reports that this batch has no undo entry and keeps earlier entries. In this case `⌘Z` refers to the previous recorded operation. The activity strip only offers Undo while the displayed operation is the most recent entry. Use **Keep both** to preserve both versions.
 
-SFTP, folder sync and agent edits have separate behavior and do not enter this undo history. See [sync backups](#compare-and-sync) and [agent recovery](agents.md#review-and-apply-changes).
+[File comparison](#compare-files), SFTP, folder sync and agent edits have their own recovery options outside this undo history. See [sync backups](#compare-and-sync) and [agent recovery](agents.md#review-and-apply-changes).
 
 ### Clipboard and drag and drop
 
@@ -271,14 +275,40 @@ Both batch rename and file organization use `⌘S` to save settings and `⌘P` t
 
 ## Archives
 
-Open a ZIP, TAR, TAR.GZ, TAR.BZ2 or TAR.XZ file with `Enter`, a double-click or `Ctrl Page Down`. The archive opens read-only in the current tab. Navigate with `Enter` and `Backspace`. From the archive root, `Backspace` returns to the containing folder with the archive selected. Press `⌘R` to rebuild the index if the archive changes on disk.
+Press `Enter` or `Ctrl Page Down` on a local ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, 7z or RAR file. The archive opens in the current pane. Press `Enter` on a folder or on another archive inside it. Rove opens up to four levels of nested archives. `Backspace` goes up one level. At the root it takes you back to the containing folder or outer archive. Use `⌘R` to refresh after an external change.
 
-- **Preview and extract.** `F3` previews a file. Mark files or folders with `Space` and press `F5` to extract them. The destination defaults to the other pane. For duplicate names you can replace, keep both or skip. Rove removes temporary files when you close the preview or finish extraction.
-- **Create an archive.** Select items from one local folder and press `⌥F5`. Choose ZIP, TAR, TAR.GZ, TAR.BZ2 or TAR.XZ using the buttons, `Tab` or `Shift Tab`. Typing a recognized suffix such as `.tgz` also selects the format. Confirm with `Enter`. Rove uses `/usr/bin/tar` for creation, verifies the result with libarchive and publishes it next to the sources under a free name. New archives omit resource forks, ACLs and extended attributes. Compressed TAR files are read sequentially.
+- **Inspect or extract.** Use `Ctrl Q` to scan entries or `F3` to view a file. To extract files or folders, open a local destination in the other pane, mark the entries with `Space` and press `F5`. If a name already exists, choose replace, keep both or skip.
+- **Open a protected archive.** Enter the password in Rove when prompted. It stays in memory while the archive is in use. Rove uses libarchive for regular archives and supported encrypted ZIPs. Protected 7z and RAR files also need 7-Zip with support for the archive's codec. On macOS, Rove looks for `7zz` in `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` or `/usr/bin`. See [optional Linux tools](linux.md#optional-tools).
+- **Create an archive.** Select items from one local folder and press `⌥F5`. Choose ZIP, TAR, TAR.GZ, TAR.BZ2 or TAR.XZ using the buttons, `Tab` or `Shift Tab`. Typing a recognized suffix such as `.tgz` also selects the format. Confirm with `Enter`. Rove uses `/usr/bin/tar` on macOS or `bsdtar` on Linux, verifies the result with libarchive and publishes it next to the sources under a free name. New archives omit resource forks, ACLs and extended attributes. Compressed TAR files are read sequentially.
 
-Archives must use UTF-8 paths. Limits include 50,000 entries, 64 levels, 512 MiB per file, 2 GiB for the archive and 2 GiB for the expanded contents. A path can use up to 768 bytes, with up to 255 bytes per component and 16 MiB of indexed paths in total. Rove rejects expansion above 512 times the compressed size when the result exceeds 16 MiB.
+### Editing a ZIP
 
-Encrypted, split and ZIP64 archives are unsupported, as are links, special files, unsafe paths and conflicting paths.
+Open an unencrypted local ZIP directly from its folder. Nested archives, protected files and other archive formats are read-only. ZIP updates support stored and deflated entries. For transfers, open the destination in the opposite pane and press the key in the source pane. Choose a free name when adding, moving or renaming an entry inside a ZIP.
+
+| Task | Keys |
+| --- | --- |
+| Edit a UTF‑8 text file | `F4`, then `⌘S` to save back into the ZIP |
+| Create a folder or rename one entry | `F7` or `Shift F6` |
+| Remove marked entries from the ZIP | `F8`, then review and confirm |
+| Add local files or copy entries from another archive | `F5` |
+| Move local items into the ZIP | `F6`. Rove verifies the ZIP before sending the originals to the Trash. |
+| Move entries out to a local folder | `F6`. Choose a destination with free names. |
+| Move entries within one ZIP | Open that ZIP in both panes, choose different folders and press `F6`. Between different ZIPs use `F5` to copy. |
+
+Rove builds and checks a replacement beside the ZIP before swapping it into place. Each available undo keeps a previous version in a hidden `.rove-zip-*` folder beside the ZIP. Leave room for these copies. `F8` removes entries from the ZIP itself. To restore them, press `⌘Z` in a file pane. ZIP changes share the local undo history, which lasts for the current session. Undo stops if the archive has changed outside Rove.
+
+**Archive limits.** Paths must be UTF‑8. Limits include 50,000 entries, 64 directory levels, 512 MiB per file, 2 GiB for the archive and 2 GiB for the expanded contents. A path can use up to 768 bytes, with up to 255 bytes per component and 16 MiB of indexed paths in total. Rove rejects expansion above 512 times the compressed size when the result exceeds 16 MiB. Split and ZIP64 archives, links, special files, unsafe paths and conflicting paths are unsupported.
+
+## Compare files
+
+Place the cursor on one text file in each pane and press `⌥D` (Linux `Alt+D`). A single mark in a pane takes priority over its cursor. Clear extra marks first. Either side can be a local file, a search result or a file in a connected SFTP pane. Extract archive entries before comparing them.
+
+1. Click a changed line or use `↑` and `↓` to select a block. `Home` and `End` jump to the first and last changes. Use `←` and `→` to read long lines.
+2. Press `⌥→` to copy the selected block from left to right or `⌥←` to copy it from right to left. **Copying an empty block removes the corresponding lines from the destination.**
+3. Check the destination and line range. Press `⌘Enter` to save that change, or `Esc` to cancel. Rove checks both files again before writing. If either changed, reload with `⌘R` and review the new comparison.
+4. To undo the last change while the comparison is open, press `⌘Z` and confirm. Reloading or closing with `Esc` clears this undo. A remote save also keeps the previous file on the server as in the [SFTP editor](#sftp).
+
+Line endings count as differences. `∅` at the end of a line means it has no final newline. Copied lines retain their endings. The destination keeps its byte order mark, if any. A read-only file can be a source. Each file must be regular UTF‑8 text up to 4 MiB, 65,536 lines and 64 KiB per line. Rove skips symbolic links and refuses local files with multiple hard links.
 
 ## Compare and sync
 
@@ -470,14 +500,16 @@ These are the default file pane bindings. `⌘` means Command, `⌥` means Optio
 | `⌘⇧R` / `Ctrl M` | Open [batch rename](#rename-templates-and-file-fields) |
 | `⌘⇧O` | [Organize files](#organize-files) in the active folder |
 | `⌥F7` then `⌥D` | [Find duplicates](#find-duplicates) |
-| `Ctrl Q` | Preview in the opposite pane |
+| `⌥D` in a file pane | [Compare files](#compare-files) and apply individual changes |
+| `Ctrl Q` | [Quick view](#preview-and-viewer) in the opposite pane |
 | `F3` / `F4` | Open the viewer / editor |
 | `F5` | Copy to the other pane, transfer over SFTP or extract from an archive |
 | `F6` / `F7` | Move to the other pane / create a folder |
 | `F8` / `⌘⌫` | Move to the Trash |
 | `⌘Z` | Undo a local file operation |
 | `⌥F5` | Create a ZIP or TAR archive from selected items |
-| `Enter` / `Ctrl Page Down` on an archive | Browse the archive in the current pane |
+| `Enter` / `Ctrl Page Down` on an archive | [Browse an archive](#archives) in the current pane |
+| `F4` / `F5` / `F6` / `F7` / `F8` in a writable ZIP | [Edit, copy, move, create a folder or remove entries](#editing-a-zip) |
 | `F12` | Open [Background operations](#background-operations) |
 | `⌘⇧D` / `⌘⇧Y` | Compare folders / open a one-way sync plan locally or over SFTP |
 | `⌘⇧S` | Manage saved SFTP connections |

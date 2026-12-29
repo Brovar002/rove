@@ -30,6 +30,11 @@ sudo apt install libarchive13 libfreetype6 libfontconfig1 libxcb1 libwayland-cli
 
 On Wayland, Rove offers file paths from its own window to keep the keyboard focused during Copy, Tab and Paste. Install `wl-clipboard` for external paste and the fallback provider. X11 uses `xclip`. Direct transfers between panes with **F5** and **F6** work without these utilities. Archive creation uses `bsdtar`. SFTP uses OpenSSH and requires an already trusted host. Password login needs Zenity or SSH Askpass. OpenSSH key login works without a graphical password helper.
 
+### Optional tools
+
+- Install `poppler-utils` for [first-page PDF previews](guide.md#preview-and-viewer) with `Ctrl+Q`. Rove runs `/usr/bin/pdftoppm` locally.
+- For [password-protected 7z and RAR files](guide.md#archives), install 7-Zip (Debian package `7zip`). Rove checks `/usr/bin/7zz` and then `/usr/bin/7z`. RAR support depends on the codecs in your distribution's build. Regular archive browsing uses libarchive.
+
 ## Build and install
 
 Use a recent stable Rust toolchain, Python 3 and the native packages below. The SFTP tests use a local server process over pipes. No SSH daemon, server login or AI account is needed.
@@ -74,7 +79,12 @@ The [file manager guide](guide.md) uses macOS labels. On Linux, Command generall
 | [Transfer options](guide.md#transfer-options), skip identical, resume | Alt+O, Alt+I, Alt+R in the F5 or F6 dialog |
 | Quick open, command palette, settings | Ctrl+P, Ctrl+K, Ctrl+, |
 | Go to a folder, filter, refresh | Ctrl+L, Ctrl+F, Ctrl+R |
-| Preview in the other pane | Ctrl+Q |
+| [Quick view](guide.md#preview-and-viewer) in the other pane, restore panes | Ctrl+Q, then Ctrl+Q or Esc |
+| [Compare two files](guide.md#compare-files) from the panes, select a change | Alt+D, then ↑ or ↓ |
+| Apply a change toward the left or right, confirm | Alt+← or Alt+→, then Ctrl+Enter |
+| Undo the last change inside the comparison | Ctrl+Z, then Ctrl+Enter |
+| Browse an [archive](guide.md#archives), create one from local files | Enter, Alt+F5 |
+| [Edit a ZIP entry](guide.md#editing-a-zip), save, rename an entry | F4, Ctrl+S, Shift+F6 |
 | Select multiple rows | Ctrl+click |
 | Copy, cut, paste, undo | Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+Z |
 | Start or stop recording, play macro | Ctrl+Alt+R, Ctrl+Alt+P |

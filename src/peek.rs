@@ -1,50 +1,81 @@
-//! Non-focusing Far-style preview. A short debounce avoids opening intermediate
-//! files while the user holds an arrow key down.
-use crate::app::Rove;
-use crate::files::{self, FileEntry};
-use crate::theme::rgb;
-use crate::tr;
-use crate::viewer::FileViewer;
+//! Ctrl+Q keeps keyboard ownership with the source pane. Every preview has
+//! a selection token, including when a cursor returns to the same file.
+mod load;
+mod pdf;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    app::Rove,
+    files::{self, FileEntry},
+    icons::{Icon, file_icon},
+    kit::{glyph, key},
+    theme::rgb,
+    tr::{self, quick_view as text},
+    viewer::FileViewer,
+};
 use gpui::{prelude::*, *};
-use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
+
+const BASE: u32 = 0x101419;
+const PANEL: u32 = 0x151b21;
+const LINE: u32 = 0x303f4b;
+const SOFT: u32 = 0x24313b;
+const TEXT: u32 = 0xd6e0e8;
+const MUTED: u32 = 0x8293a1;
+const DETAIL: u32 = 0x9db7c7;
+const ACCENT: u32 = 0x62b5df;
 
 #[derive(Default)]
 pub(crate) struct Peek {
     pub on: bool,
+    owner: Option<(u64, u64, bool)>,
     selected: Option<FileEntry>,
     content: Option<Content>,
-    pending: Option<Task<()>>,
+    pending: Option<Pending>,
 }
+
+struct Pending {
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 impl Peek {
     pub fn invalidate(&mut self) {
         self.pending = None;
         self.content = None;
         self.selected = None;
+        self.owner = None;
+    }
+    fn matches(&self, owner: (u64, u64, bool), entry: Option<&FileEntry>) -> bool {
+        self.owner == Some(owner) && self.selected.as_ref() == entry
     }
 }
+
 enum Content {
-    File(Entity<FileViewer>),
-    Folder(Vec<(String, bool)>, bool),
+    File(Entity<FileViewer>, String),
+    Listing(load::Listing),
     Error(String),
 }
-fn children(path: &Path, hidden: bool) -> std::io::Result<Content> {
-    let mut list = Vec::new();
-    let mut more = false;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !hidden && name.starts_with('.') {
-            continue;
+
+impl Content {
+    fn description(&self) -> String {
+        match self {
+            Self::File(_, caption) => caption.clone(),
+            Self::Listing(list) if list.more => tr::preview::FOLDER_TRUNCATED.get().to_owned(),
+            Self::Listing(list) => text::items(&list.rows.len()),
+            Self::Error(_) => String::new(),
         }
-        if list.len() == 128 {
-            more = true;
-            break;
-        }
-        list.push((name, entry.file_type()?.is_dir()));
     }
-    list.sort_by_cached_key(|(name, dir)| (!dir, name.to_lowercase()));
-    Ok(Content::Folder(list, more))
 }
 
 impl Rove {
@@ -55,21 +86,24 @@ impl Rove {
         };
         cx.notify();
     }
+
     pub fn update_peek(&mut self, cx: &mut Context<Self>) {
         if !self.peek.on {
             return;
         }
         let tab = self.panes[self.active].tab();
-        if tab.archive.is_some() || tab.remote.is_some() || self.quitting {
+        if tab.remote.is_some() || self.quitting {
             self.peek = Peek::default();
             return;
         }
-        let current = tab.current_entry();
-        if self.peek.selected.as_ref() == current {
+        let hidden = self.show_hidden;
+        let owner = (tab.id, tab.revision, hidden);
+        let current = tab.current_entry().filter(|_| tab.error.is_none());
+        if self.peek.matches(owner, current) {
             return;
         }
-        self.peek.pending = None;
-        self.peek.content = None;
+        self.peek.invalidate();
+        self.peek.owner = Some(owner);
         self.peek.selected = current.cloned();
         let Some(entry) = current.cloned() else {
             return;
@@ -78,84 +112,126 @@ impl Rove {
             self.peek.content = Some(Content::Error(tr::preview::SYMBOLIC_LINK.get().into()));
             return;
         }
-        let hidden = self.show_hidden;
-        self.peek.pending = Some(cx.spawn(async move |view, cx| {
-            Timer::after(Duration::from_millis(65)).await;
-            let info = if entry.is_dir {
-                let path = entry.path.clone();
-                Some(
-                    cx.background_executor()
-                        .spawn(async move { children(&path, hidden) })
-                        .await
-                        .unwrap_or_else(|e| Content::Error(e.to_string())),
-                )
-            } else {
-                None
-            };
+        let archive = tab.archive.as_ref().map(|view| view.index.clone());
+        let hit = tab
+            .results
+            .as_ref()
+            .and_then(|result| result.position(&entry.path))
+            .map(|(_, range)| range);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        let task = cx.spawn(async move |view, cx| {
+            Timer::after(Duration::from_millis(85)).await;
+            let source = entry.clone();
+            let worker = token.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { load::read(&source, archive.as_ref(), hidden, hit, &worker) })
+                .await;
             let _ = view.update(cx, |this, cx| {
-                if this.peek.selected.as_ref() != Some(&entry) {
+                if !this.peek.matches(owner, Some(&entry))
+                    || token.load(Ordering::Acquire)
+                    || !this
+                        .peek
+                        .pending
+                        .as_ref()
+                        .is_some_and(|job| Arc::ptr_eq(&job.cancel, &token))
+                {
                     return;
                 }
-                this.peek.content = Some(info.unwrap_or_else(|| {
-                    Content::File(cx.new(|cx| {
-                        let mut viewer = FileViewer::open(entry.path, cx);
-                        viewer.compact = true;
-                        viewer
-                    }))
-                }));
-                cx.notify()
+                this.peek.content = Some(match result {
+                    Ok(load::Preview::Page(page, pdf)) => {
+                        let caption = if pdf {
+                            text::FIRST_PAGE.get().to_owned()
+                        } else {
+                            page.summary()
+                        };
+                        Content::File(cx.new(|cx| page.into_viewer(entry.path, cx)), caption)
+                    }
+                    Ok(load::Preview::Listing(list)) => Content::Listing(list),
+                    Err(error) => Content::Error(error.to_string()),
+                });
+                cx.notify();
             });
-        }));
+        });
+        self.peek.pending = Some(Pending {
+            cancel,
+            _task: task,
+        });
     }
+
     pub fn peek_panel(&self, cx: &Context<Self>) -> AnyElement {
-        const BLUE: u32 = 0x65b3dc;
-        const MUTED: u32 = 0x91a3b2;
         let selected = self.peek.selected.as_ref();
-        let note = |text: String| {
+        let note = |label: String| {
             div()
                 .size_full()
-                .px_3()
+                .p_4()
                 .flex()
                 .justify_center()
                 .items_center()
+                .whitespace_normal()
                 .text_color(rgb(MUTED))
-                .child(text)
+                .child(label)
                 .into_any_element()
         };
         let body = match &self.peek.content {
-            Some(Content::File(viewer)) => viewer.clone().into_any_element(),
-            Some(Content::Error(e)) => note(e.clone()),
-            Some(Content::Folder(items, _)) if items.is_empty() => {
-                note(tr::preview::EMPTY_FOLDER.get().into())
-            }
-            Some(Content::Folder(items, more)) => div()
+            Some(Content::File(viewer, _)) => viewer.clone().into_any_element(),
+            Some(Content::Error(error)) => note(error.clone()),
+            Some(Content::Listing(list)) if list.rows.is_empty() => note(
+                if list.packed {
+                    text::EMPTY.get()
+                } else {
+                    tr::preview::EMPTY_FOLDER.get()
+                }
+                .into(),
+            ),
+            Some(Content::Listing(list)) => div()
                 .id("peek-children")
                 .size_full()
                 .overflow_y_scroll()
-                .children(items.iter().map(|(name, dir)| {
+                .bg(rgb(PANEL))
+                .children(list.rows.iter().map(|item| {
+                    let (icon, tint) = file_icon(item);
                     div()
                         .px_3()
-                        .h(px(24.))
-                        .truncate()
-                        .text_color(rgb(if *dir { 0x9dcadf } else { 0xd4e0ea }))
-                        .child(if *dir {
-                            format!("{name}/")
-                        } else {
-                            name.clone()
-                        })
+                        .h(px(self.places.density.height()))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .hover(|row| row.bg(rgb(SOFT)))
+                        .child(glyph(icon, tint))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_color(rgb(if item.is_dir { ACCENT } else { TEXT }))
+                                .child(item.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(if item.is_dir {
+                                    "/".into()
+                                } else if item.is_symlink {
+                                    "↗".into()
+                                } else {
+                                    files::human_size(item.size)
+                                }),
+                        )
                 }))
-                .when(*more, |v| {
-                    v.child(
-                        div()
-                            .px_3()
-                            .text_color(rgb(MUTED))
-                            .child(tr::preview::FOLDER_TRUNCATED.get()),
-                    )
-                })
                 .into_any_element(),
             None if selected.is_none() => note(tr::common::SELECTION_REQUIRED.get().into()),
             None => note(tr::preview::LOADING.get().into()),
         };
+        let packed = matches!(&self.peek.content,Some(Content::Listing(list)) if list.packed);
+        let description = self
+            .peek
+            .content
+            .as_ref()
+            .map_or_else(String::new, Content::description);
         div()
             .id("peek")
             .flex_1()
@@ -164,60 +240,72 @@ impl Rove {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(0x101419))
+            .bg(rgb(BASE))
             .border_1()
-            .border_color(rgb(0x303f4b))
+            .border_color(rgb(LINE))
             .child(
                 div()
-                    .h(px(28.))
+                    .h(px(30.))
                     .flex_none()
                     .px_2()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .bg(rgb(0x141d25))
+                    .gap_2()
+                    .bg(rgb(PANEL))
                     .border_b_1()
-                    .border_color(rgb(0x303f4b))
-                    .child(
-                        div()
-                            .text_color(rgb(BLUE))
-                            .child(tr::preview::QUICK_VIEW.get()),
-                    )
+                    .border_color(rgb(LINE))
+                    .child(glyph(Icon::Eye, ACCENT))
+                    .child(div().text_color(rgb(ACCENT)).child(if packed {
+                        text::ARCHIVE.get()
+                    } else {
+                        tr::preview::QUICK_VIEW.get()
+                    }))
+                    .child(div().flex_1())
                     .child(
                         div()
                             .id("close-peek")
+                            .h(px(24.))
                             .px_1()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED))
-                            .hover(|s| s.text_color(rgb(0xffffff)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .hover(|s| s.bg(rgb(SOFT)))
                             .cursor_pointer()
-                            .child("Ctrl Q  ×")
+                            .child(key(hotkey!(control, "Q")))
+                            .child(glyph(Icon::Close, DETAIL))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_peek(cx))),
                     ),
             )
             .child(
                 div()
-                    .h(px(30.))
+                    .h(px(32.))
                     .flex_none()
                     .px_3()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
                     .border_b_1()
-                    .border_color(rgb(0x26323b))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(selected.map(|e| e.name.clone()).unwrap_or_default()),
-                    )
-                    .when_some(selected.filter(|e| !e.is_dir), |v, e| {
-                        v.child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(MUTED))
-                                .child(files::human_size(e.size)),
-                        )
+                    .border_color(rgb(SOFT))
+                    .when_some(selected, |row, item| {
+                        let (icon, tint) = file_icon(item);
+                        row.child(glyph(icon, tint))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(rgb(TEXT))
+                                    .child(item.name.clone()),
+                            )
+                            .when(!item.is_dir, |v| {
+                                v.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(DETAIL))
+                                        .child(files::human_size(item.size)),
+                                )
+                            })
                     }),
             )
             .child(
@@ -232,12 +320,34 @@ impl Rove {
                 div()
                     .h(px(26.))
                     .flex_none()
-                    .px_2()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .bg(rgb(PANEL))
                     .border_t_1()
-                    .border_color(rgb(0x303f4b))
-                    .child(tr::preview::NAVIGATION_KEYS.get()),
+                    .border_color(rgb(LINE))
+                    .text_size(px(11.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgb(DETAIL))
+                            .child(description),
+                    )
+                    .when(packed, |v| {
+                        v.child(
+                            div()
+                                .text_color(rgb(ACCENT))
+                                .child(text::OPEN_ARCHIVE.get()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child(tr::preview::NAVIGATION_KEYS.get()),
+                    ),
             )
             .into_any_element()
     }

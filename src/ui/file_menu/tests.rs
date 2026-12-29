@@ -75,6 +75,7 @@ fn no_destructive_item_actions_on_blank_space_parent_or_read_only_rows() {
         archive.rows().iter().map(|r| r.choice).collect::<Vec<_>>(),
         [
             Choice::Run(Command::Preview),
+            Choice::Run(Command::SideView),
             Choice::Run(Command::Copy),
             Choice::Run(Command::CopyPath)
         ]

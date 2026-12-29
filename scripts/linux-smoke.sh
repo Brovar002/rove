@@ -49,7 +49,7 @@ for desktop in x11 wayland; do
     name="Мой файл.txt"
     printf 'Rove %s\n' "$desktop" >"$base/input/$name"
     if [ "$desktop" = x11 ]; then
-        timeout 90s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
+        timeout 150s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
         app=$!
         await_window --name '^Rove$'
     else
@@ -57,7 +57,7 @@ for desktop in x11 wayland; do
         weston=$!
         await_window --class 'Weston Compositor'
         for _ in $(seq 1 80); do [ ! -S "$XDG_RUNTIME_DIR/wayland-window" ] || break; sleep .1; done
-        env -u DISPLAY WAYLAND_DISPLAY=wayland-window timeout 90s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
+        env -u DISPLAY WAYLAND_DISPLAY=wayland-window timeout 150s dbus-run-session -- "$binary" "$base/input" "$base/output" >"$base/launch.log" 2>&1 &
         app=$!
     fi
     # Wait for the text and both panes, not just a mapped or black surface.
@@ -186,7 +186,60 @@ URIS
     for _ in $(seq 1 60); do [ -f "$base/output/$name" ] || break; sleep .15; done
     test ! -e "$base/output/$name"
     test -f "$base/input/$name"
-    # Paste left focus on the right pane. A plan must keep that direction
+    # Compare one file per pane. Opening a preview or pressing plain Enter
+    # at a merge prompt must never change the target.
+    left="$base/input/$name"
+    right="$base/output/$name"
+    printf 'first\nshared\nsecond\n' >"$left"
+    printf 'old\nshared\nthird\n' >"$right"
+    cp "$right" "$base/original"
+    printf 'first\nshared\nthird\n' >"$base/merged"
+    sleep 1
+    xdotool key --delay 110 Home Down ctrl+q
+    sleep .55
+    xdotool key --delay 120 Escape Tab Home Down alt+d
+    sleep .9
+    xdotool key --delay 150 alt+Right Return
+    sleep .45
+    cmp "$base/original" "$right"
+    xdotool key --delay 180 Escape alt+Right ctrl+Return
+    for _ in $(seq 1 50); do cmp -s "$base/merged" "$right" && break; sleep .15; done
+    cmp "$base/merged" "$right"
+    sleep .55
+    xdotool key --delay 180 ctrl+z ctrl+Return
+    for _ in $(seq 1 50); do cmp -s "$base/original" "$right" && break; sleep .15; done
+    cmp "$base/original" "$right"
+    sleep .55
+    xdotool key --delay 200 Escape Tab
+    mv "$right" "$base/restored"
+    echo "$desktop: file comparison, confirmation and undo passed"
+
+    # Open a real ZIP, create a directory, then require byte-for-byte Undo.
+    archive="$base/output/project.zip"
+    (cd "$base" && zip -q "$archive" original)
+    cp "$archive" "$base/original.zip"
+    sleep 1
+    xdotool key --delay 140 Home Down Return
+    sleep .9
+    xdotool key F7
+    sleep .5
+    xdotool type --delay 50 docs
+    xdotool key Return
+    for _ in $(seq 1 50); do
+        if unzip -Z1 "$archive" | grep -Fxq 'docs/'; then break; fi
+        sleep .15
+    done
+    unzip -Z1 "$archive" | grep -Fxq 'docs/'
+    sleep .5
+    xdotool key ctrl+z
+    for _ in $(seq 1 50); do cmp -s "$archive" "$base/original.zip" && break; sleep .15; done
+    cmp "$archive" "$base/original.zip"
+    sleep .5
+    xdotool key BackSpace
+    sleep .45
+    mv "$archive" "$base/restored.zip"
+    echo "$desktop: quick view, ZIP creation of a folder and undo passed"
+    # The right pane is active. A plan must keep that direction
     # and keep replacements unchecked. Escape may never commit the plan.
     mkdir "$base/input/.git" "$base/output/.git"
     for path in changed .git/HEAD; do
@@ -241,9 +294,9 @@ FAR
     xdotool key End
     sleep .35
     xdotool key F3
-    sleep .7
+    sleep 1.25
     xdotool key F4
-    sleep .7
+    sleep 1.25
     xdotool key ctrl+h
     sleep .4
     xdotool type --delay 35 'needle'

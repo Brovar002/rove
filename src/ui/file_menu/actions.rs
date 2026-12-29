@@ -48,7 +48,7 @@ impl Options {
             {
                 rows.add(0, Parent, Icon::Parent, label, hotkey!(primary, "↑"));
             }
-            if self.context.source_ready && here != Archive {
+            if self.context.source_ready && (here != Archive || self.context.source_zip) {
                 rows.add(
                     1,
                     CreateDirectory,
@@ -134,7 +134,10 @@ impl Options {
 
         let single = self.scope == Scope::Item;
         if single {
-            if local_item || self.directory && !(here == Remote && self.symlink) {
+            if local_item
+                || (here == Archive && self.archive)
+                || self.directory && !(here == Remote && self.symlink)
+            {
                 rows.add(
                     0,
                     Open,
@@ -176,7 +179,7 @@ impl Options {
                     "F3",
                 );
             }
-            if here != Archive
+            if (here != Archive || self.context.source_zip)
                 && !self.directory
                 && !self.symlink
                 && !self.archive
@@ -184,7 +187,16 @@ impl Options {
             {
                 rows.add(0, Edit, Icon::Edit, panels::EDIT.get(), "F4");
             }
-            if local_item && (!self.symlink || self.peek) {
+            if !self.directory && !self.symlink && !self.archive {
+                rows.add(
+                    0,
+                    CompareFiles,
+                    Icon::Compare,
+                    crate::tr::file_diff::TITLE.get(),
+                    hotkey!(option, "D"),
+                );
+            }
+            if (local_item || here == Archive) && (!self.symlink || self.peek) {
                 rows.add(
                     0,
                     SideView,
@@ -205,7 +217,7 @@ impl Options {
             }
             rows.add(1, Move, Icon::Move, panels::MOVE_TO_PANE.get(), "F6");
         }
-        if local_item || (single && here == Remote) {
+        if local_item || (single && (here == Remote || self.context.source_zip)) {
             rows.add(
                 1,
                 if single { Rename } else { BulkRename },
@@ -290,8 +302,10 @@ impl Options {
                 hotkey!(alt, "A"),
             );
         }
-        if local_item || here == Remote {
-            let label = if local_item {
+        if local_item || here == Remote || self.context.source_zip {
+            let label = if self.context.source_zip {
+                crate::tr::zip_actions::REMOVE.get()
+            } else if local_item {
                 panels::TRASH_MENU.get()
             } else {
                 crate::tr::remote_trash::TRASH.get()
@@ -327,6 +341,7 @@ impl Row {
             (true, true, false, false, "a") => Choice::ClearMarks,
             (false, false, true, false, "q") => Choice::Run(Command::SideView),
             (false, false, true, false, "`") => Choice::Run(Command::Terminal),
+            (false, true, false, false, "d") => Choice::Run(Command::CompareFiles),
             (false, true, false, false, "f5") => Choice::Run(Command::Pack),
             (false, false, false, true, "f6") => Choice::Run(Command::Rename),
             _ => return false,

@@ -122,6 +122,8 @@ fn switch_stash_save_and_restore_keeps_stash_and_untracked() {
         repo.0.join("nested/.rove-sftp-edit-42/original"),
         repo.0.join(".rove-sftp-trash-42/file"),
         repo.0.join(".rove-rename-42/item"),
+        repo.0.join(".rove-zip-123/version.zip"),
+        repo.0.join("nested/.rove-archive-abc/content"),
     ];
     for backup in &backups {
         fs::create_dir_all(backup.parent().unwrap()).unwrap();

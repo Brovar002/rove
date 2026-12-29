@@ -445,6 +445,8 @@ fn transfer_totals_exclude_only_nested_private_folders_in_both_directions() {
         transfer::temporary_name("trash-"),
         transfer::temporary_name(""),
         ".rove-operation-1582-1799987654321000000-1".into(),
+        ".rove-zip-0123456789abcdef0123456789abcdef".into(),
+        ".rove-archive-7xR4c0Az".into(),
         ".rove-sync-backup-18f123456789abcf-0".into(),
         ".rove-ai-recovery-18f123456789abcf-ab-2".into(),
         ".rove-rename-18f123456789abcf-1".into(),
@@ -458,6 +460,8 @@ fn transfer_totals_exclude_only_nested_private_folders_in_both_directions() {
         ".rove-ai-recovery-me",
         ".rove-sync-backup-18f123456789abcf",
         ".rove-operation-123-456-789",
+        ".rove-zip-notes",
+        ".rove-archive-pictures-2026",
     ];
     for upload in [true, false] {
         let (source, target, folder) = if upload {

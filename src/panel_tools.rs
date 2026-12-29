@@ -10,19 +10,37 @@ use crate::{
     organize::{OrganizeEvent, Organizer},
 };
 use gpui::{AppContext as _, ClipboardItem, Context, Entity, ScrollStrategy, Subscription, Window};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
+mod zip;
+pub(crate) use zip::ZipDialog;
 pub(crate) struct ArchiveView {
+    parent: Option<Box<ArchiveView>>,
     pub index: Archive,
     pub directory: PathBuf,
     forward: Vec<PathBuf>,
 }
 
 impl ArchiveView {
+    pub(crate) fn writable(&self) -> bool {
+        self.parent.is_none() && self.index.writable()
+    }
+    pub(crate) fn hint(&self) -> &'static str {
+        if self.writable() {
+            crate::tr::zip_actions::WRITABLE.get()
+        } else if self.parent.is_some() {
+            crate::tr::zip_actions::NESTED.get()
+        } else {
+            crate::tr::zip_actions::READONLY.get()
+        }
+    }
+    fn depth(&self) -> usize {
+        self.parent.as_ref().map_or(0, |p| 1 + p.depth())
+    }
     pub fn name(&self) -> String {
         self.index
             .path()
@@ -32,16 +50,23 @@ impl ArchiveView {
             .into_owned()
     }
     pub fn label(&self) -> String {
-        format!("{} /{}", self.name(), self.directory.display())
+        let prefix = self
+            .parent
+            .as_ref()
+            .map(|view| format!("{} › ", view.label()))
+            .unwrap_or_default();
+        format!("{}{} /{}", prefix, self.name(), self.directory.display())
     }
 }
 
 #[derive(Default)]
 pub(crate) struct PanelTools {
+    pub zip: Option<ZipDialog>,
     pub bulk: Option<Entity<BulkRename>>,
     pub duplicates: Option<Entity<Duplicates>>,
     pub organizer: Option<Entity<Organizer>>,
     pub compare: Option<Entity<FolderCompare>>,
+    pub file_diff: Option<Entity<crate::file_diff::FileDiff>>,
     subscription: Option<Subscription>,
     pub preview: Option<Extraction>,
     pub worker: Option<(&'static str, Arc<AtomicBool>)>,
@@ -58,15 +83,19 @@ impl PanelTools {
     }
     pub fn panel_open(&self) -> bool {
         self.bulk.is_some()
+            || self.zip.is_some()
+            || self.file_diff.is_some()
             || self.compare.is_some()
             || self.organizer.is_some()
             || self.duplicates.is_some()
     }
 
     pub fn applying(&self, cx: &gpui::App) -> bool {
-        self.bulk
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_applying())
+        self.file_diff.as_ref().is_some_and(|d| d.read(cx).busy())
+            || self
+                .bulk
+                .as_ref()
+                .is_some_and(|view| view.read(cx).is_applying())
             || self
                 .compare
                 .as_ref()
@@ -86,6 +115,7 @@ impl PanelTools {
         self.duplicates = None;
         self.organizer = None;
         self.compare = None;
+        self.file_diff = None;
         self.subscription = None;
     }
 }
@@ -285,6 +315,46 @@ impl Rove {
         cx.notify();
     }
 
+    pub(crate) fn open_file_diff(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use crate::file_diff::{DiffEvent, FileDiff};
+        let [left, right] = self.panes.each_ref().map(|pane| pane.tab());
+        let diff = match FileDiff::open(left, right, cx) {
+            Ok(view) => view,
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.tools.subscription = Some(cx.subscribe_in(&diff, w, |this, source, event, w, cx| {
+            if !this
+                .tools
+                .file_diff
+                .as_ref()
+                .is_some_and(|current| current.entity_id() == source.entity_id())
+            {
+                return;
+            }
+            match event {
+                DiffEvent::Close => {
+                    source.read(cx).cancel();
+                    this.tools.clear();
+                    this.restore_list_focus(w, cx);
+                }
+                DiffEvent::Saved => {
+                    this.invalidate_results(&[]);
+                    for pane in 0..2 {
+                        this.reload(pane, cx);
+                    }
+                }
+            }
+            cx.notify();
+        }));
+        self.tools.file_diff = Some(diff.clone());
+        diff.read(cx).focus_handle.focus(w);
+        cx.notify();
+    }
+
     pub fn open_compare(&mut self, sync: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.compare_saved(None, sync, window, cx);
     }
@@ -432,65 +502,7 @@ impl Rove {
             self.status = Some(crate::tr::panels::ARCHIVE_FILE_REQUIRED.get().into());
             return;
         };
-        self.read_archive(entry.path.clone(), None, window, cx);
-    }
-
-    fn read_archive(
-        &mut self,
-        path: PathBuf,
-        directory: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let pane = self.active;
-        let id = self.panes[pane].tab().id;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.tools.worker = Some((crate::tr::panels::READING_ARCHIVE.get(), cancel.clone()));
-        self.focus.focus(window);
-        let work = cx.background_executor().spawn(async move {
-            let result = Archive::open(&path, &cancel);
-            (result, cancel.load(Ordering::Acquire))
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let (result, cancelled) = work.await;
-            let _ = view.update_in(cx, |this, _, cx| {
-                let stopped = this
-                    .tools
-                    .worker
-                    .take()
-                    .is_none_or(|(_, flag)| flag.load(Ordering::Acquire));
-                if this.quitting || cancelled || stopped || this.panes[pane].tab().id != id {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(index) => {
-                        let tab = this.panes[pane].tab_mut();
-                        let mut directory = directory.unwrap_or_default();
-                        // A refreshed archive may no longer contain the old folder.
-                        if !directory.as_os_str().is_empty()
-                            && !index
-                                .entries(directory.parent().unwrap_or(Path::new("")), true)
-                                .iter()
-                                .any(|entry| entry.is_dir && entry.path == directory)
-                        {
-                            directory.clear();
-                        }
-                        tab.results = None;
-                        tab.archive = Some(ArchiveView {
-                            index,
-                            directory,
-                            forward: Vec::new(),
-                        });
-                        this.reset_archive_directory(pane, None, cx);
-                    }
-                    Err(error) => this.status = Some(crate::tr::panels::archive_error(&error)),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.read_archive_job(zip::Read::Open(entry.path.clone()), None, window, cx);
     }
 
     fn reset_archive_directory(
@@ -530,6 +542,7 @@ impl Rove {
         let entries = view.index.entries(&view.directory, self.show_hidden);
         tab.revision += 1;
         tab.loading = false;
+        tab.dirty = false;
         tab.error = None;
         tab.replace_entries(entries);
         if let Some(target) = reveal
@@ -562,7 +575,18 @@ impl Rove {
     pub fn leave_archive(&mut self, cx: &mut Context<Self>) {
         let pane = self.active;
         let tab = self.panes[pane].tab();
-        if let Some(view) = &tab.archive {
+        if let Some(view) = &tab.archive
+            && view.parent.is_some()
+        {
+            let tab = self.panes[pane].tab_mut();
+            let mut view = tab.archive.take().unwrap();
+            let parent = view.parent.take().unwrap();
+            let target = parent
+                .directory
+                .join(view.index.path().file_name().unwrap_or_default());
+            tab.archive = Some(*parent);
+            self.reset_archive_directory(pane, Some(target), cx);
+        } else if let Some(view) = &tab.archive {
             self.navigate_at(
                 pane,
                 tab.path.clone(),
@@ -586,7 +610,7 @@ impl Rove {
             cancel.clone(),
         ));
         self.focus.focus(window);
-        let label = format!("{}!/{}", index.path().display(), member.display());
+        let label = format!("{}!/{}", index.address().display(), member.display());
         let task = cx
             .background_executor()
             .spawn(async move { index.materialize(&[member], &cancel) });
@@ -631,10 +655,7 @@ impl Rove {
         cx: &mut Context<Self>,
     ) -> bool {
         let pane = self.active;
-        if matches!(command, Command::Copy | Command::Move)
-            && self.panes[1 - pane].tab().archive.is_some()
-        {
-            self.status = Some(crate::tr::panels::LOCAL_DESTINATION_HINT.get().into());
+        if self.zip_action(command, window, cx) {
             return true;
         }
         let tab = self.panes[pane].tab();
@@ -642,7 +663,7 @@ impl Rove {
             return false;
         };
         match command {
-            Command::Open | Command::Preview => {
+            Command::Open | Command::Preview | Command::BrowseArchive => {
                 let Some(entry) = tab.current_entry() else {
                     if matches!(command, Command::Open) {
                         self.archive_parent(cx);
@@ -656,7 +677,22 @@ impl Rove {
                     view.forward.clear();
                     self.reset_archive_directory(pane, None, cx);
                 } else {
-                    self.preview_member(view.index.clone(), entry.path.clone(), window, cx);
+                    if command != Command::Preview && crate::archive::supports(&entry.path) {
+                        if view.depth() >= 4 {
+                            self.status = Some(crate::tr::zip_actions::DEPTH.get().into());
+                        } else {
+                            self.read_archive_job(
+                                zip::Read::Nested(view.index.clone(), entry.path.clone()),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    } else if command == Command::BrowseArchive {
+                        self.status = Some(crate::tr::panels::ARCHIVE_FILE_REQUIRED.get().into());
+                    } else {
+                        self.preview_member(view.index.clone(), entry.path.clone(), window, cx);
+                    }
                 }
             }
             Command::Back | Command::Parent => self.archive_parent(cx),
@@ -667,25 +703,24 @@ impl Rove {
                     self.reset_archive_directory(pane, None, cx);
                 }
             }
-            Command::Refresh => self.read_archive(
-                view.index.path().to_owned(),
-                Some(view.directory.clone()),
-                window,
-                cx,
-            ),
-            Command::Reveal => cx.reveal_path(view.index.path()),
+            Command::Refresh => {
+                self.read_archive_job(zip::Read::Refresh(view.index.clone()), None, window, cx)
+            }
+            Command::Undo => return false,
+            Command::Reveal => cx.reveal_path(view.index.outer_path()),
             Command::CopyPath => {
                 let member = tab
                     .current_entry()
                     .map_or(&view.directory, |entry| &entry.path);
                 cx.write_to_clipboard(ClipboardItem::new_string(format!(
                     "{}!/{}",
-                    view.index.path().display(),
+                    view.index.address().display(),
                     member.display()
                 )));
                 self.status = Some(crate::tr::panels::ARCHIVE_PATH_COPIED.get().into());
             }
             Command::Copy => self.begin_operation(OperationKind::Copy, window, cx),
+            Command::SideView => return false,
             Command::Compare
             | Command::Sync
             | Command::Connect

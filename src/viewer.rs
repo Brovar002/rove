@@ -110,7 +110,7 @@ enum Bar {
 pub struct FileViewer {
     pub focus_handle: FocusHandle,
     path: PathBuf,
-    pub(crate) compact: bool,
+    compact: bool,
     pub(crate) display_path: Option<String>,
     pub(crate) can_edit: bool,
     mode: Mode,
@@ -156,6 +156,66 @@ struct ImagePage {
     file_size: u64,
 }
 
+/// A preloaded first page. The preview worker owns the file descriptor and
+/// finishes decoding before an archive extraction or PDF thumbnail can go away.
+pub(crate) struct CompactPage(ViewerContent);
+
+impl CompactPage {
+    #[cfg(test)]
+    pub(crate) fn pixels(&self) -> &[u8] {
+        let ViewerContent::Image(img) = &self.0 else {
+            panic!()
+        };
+        img.image.as_bytes(0).unwrap()
+    }
+    #[cfg(test)]
+    pub(crate) fn has_mark(&self) -> bool {
+        matches!(&self.0,ViewerContent::Page(page) if !page.marks.is_empty())
+    }
+
+    pub(crate) fn read(
+        path: &Path,
+        mut file: File,
+        meta: &Metadata,
+        hit: Option<std::ops::Range<u64>>,
+    ) -> io::Result<Self> {
+        if is_image_path(path) {
+            return read_image(file, meta, false).map(|p| Self(ViewerContent::Image(p)));
+        }
+        let offset = hit.as_ref().map_or(0, |h| h.start);
+        let hit = hit.filter(|h| h.start < h.end).map(|h| Hit {
+            start: h.start,
+            end: h.end,
+            wrapped: false,
+        });
+        let page = read_document(&mut file, meta, offset, Mode::Auto, None, hit)?;
+        Ok(Self(ViewerContent::Page(page)))
+    }
+
+    pub(crate) fn document_image(file: File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        read_image(file, &meta, true).map(|p| Self(ViewerContent::Image(p)))
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        match &self.0 {
+            ViewerContent::Image(img) => format!("{} × {}", img.width, img.height),
+            ViewerContent::Page(page) if page.hex => crate::tr::viewer::HEX.get().to_owned(),
+            ViewerContent::Page(page) if page.lossy => {
+                crate::tr::viewer_extra::INVALID_ENCODING.get().to_owned()
+            }
+            ViewerContent::Page(page) => page.codec.name().to_owned(),
+        }
+    }
+
+    pub(crate) fn into_viewer(self, path: PathBuf, cx: &mut Context<FileViewer>) -> FileViewer {
+        let mut viewer = FileViewer::new(path, None, None, cx);
+        viewer.compact = true;
+        viewer.display(self.0);
+        viewer
+    }
+}
+
 impl FileViewer {
     pub fn open(path: PathBuf, cx: &mut Context<Self>) -> Self {
         Self::open_with_offset(path, None, None, cx)
@@ -184,6 +244,25 @@ impl FileViewer {
         panel_match: Option<Hit>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut viewer = Self::new(path, anchor, panel_match, cx);
+        viewer.load_page(anchor.unwrap_or(0), cx);
+        viewer
+    }
+
+    fn new(
+        path: PathBuf,
+        anchor: Option<u64>,
+        panel_match: Option<Hit>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // GPUI can keep a dropped thumbnail in the GPU atlas. Release the
+        // backing texture when a preview disappears, including on Esc.
+        cx.on_release(|viewer, cx| {
+            if let Some(ViewerContent::Image(image)) = viewer.content.take() {
+                cx.defer(move |cx| cx.drop_image(image.image, None));
+            }
+        })
+        .detach();
         let input = cx.new(|cx| TextInput::new(crate::tr::viewer::FIND_PLACEHOLDER.get(), cx));
         let subscription = cx.subscribe(&input, |this: &mut Self, _, event, cx| {
             match event {
@@ -201,7 +280,7 @@ impl FileViewer {
             }
             cx.notify();
         });
-        let mut viewer = Self {
+        Self {
             focus_handle: cx.focus_handle(),
             path,
             compact: false,
@@ -234,9 +313,7 @@ impl FileViewer {
             follow: false,
             waiting: false,
             _subscription: subscription,
-        };
-        viewer.load_page(anchor.unwrap_or(0), cx);
-        viewer
+        }
     }
 
     fn page(&self) -> Option<&Page> {
@@ -713,30 +790,40 @@ fn read_content(
 ) -> io::Result<ViewerContent> {
     let (mut file, meta) = open_regular(path)?;
     if mode == Mode::Auto && is_image_path(path) {
-        return read_image(file, &meta).map(ViewerContent::Image);
+        return read_image(file, &meta, false).map(ViewerContent::Image);
     }
+    let page = read_document(&mut file, &meta, offset, mode, chosen, hit)?;
+    if hit.is_some()
+        && (Stamp::new(&file.metadata()?) != page.stamp
+            || Stamp::new(&std::fs::metadata(path)?) != page.stamp)
+    {
+        return Err(io::Error::other(tr::CHANGED.get()));
+    }
+    Ok(ViewerContent::Page(page))
+}
+
+fn read_document(
+    file: &mut File,
+    meta: &Metadata,
+    offset: u64,
+    mode: Mode,
+    chosen: Option<Codec>,
+    hit: Option<Hit>,
+) -> io::Result<Page> {
     let mut sample = [0; 4096];
     let count = file.read(&mut sample)?;
     let sample = &sample[..count];
     let codec = chosen.unwrap_or_else(|| Codec::detect(sample));
     let hex = mode == Mode::Hex
         || (mode == Mode::Auto && chosen.is_none() && codec == Codec::Utf8 && is_binary(sample));
-    let stamp = Stamp::new(&meta);
-    let page = View {
+    View {
         offset,
         hex,
         tail: false,
         codec,
         hit,
     }
-    .read(&file, stamp)?;
-    if hit.is_some()
-        && (Stamp::new(&file.metadata()?) != stamp
-            || Stamp::new(&std::fs::metadata(path)?) != stamp)
-    {
-        return Err(io::Error::other(tr::CHANGED.get()));
-    }
-    Ok(ViewerContent::Page(page))
+    .read(file, Stamp::new(meta))
 }
 
 #[cfg(test)]
@@ -787,12 +874,22 @@ fn is_image_path(path: &Path) -> bool {
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico"
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "jfif"
+                    | "jpe"
+                    | "gif"
+                    | "webp"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "ico"
             )
         })
 }
 
-fn read_image(file: File, metadata: &Metadata) -> io::Result<ImagePage> {
+fn read_image(file: File, metadata: &Metadata, paper: bool) -> io::Result<ImagePage> {
     if metadata.len() > MAX_IMAGE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -808,31 +905,57 @@ fn read_image(file: File, metadata: &Metadata) -> io::Result<ImagePage> {
         ));
     }
     let format = image::guess_format(&bytes).map_err(image_error)?;
-    let (width, height) = image::ImageReader::with_format(Cursor::new(&bytes), format)
-        .into_dimensions()
-        .map_err(image_error)?;
-    if width == 0
-        || height == 0
-        || width > 8192
-        || height > 8192
-        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            crate::tr::viewer::IMAGE_DIMENSION_LIMIT.get(),
-        ));
-    }
-    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), format);
     let mut limits = image::Limits::default();
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    let (mut width, mut height, orientation) = {
+        use image::ImageDecoder as _;
+        let mut header = image::ImageReader::with_format(Cursor::new(&bytes), format);
+        header.limits(limits.clone());
+        let mut decoder = header.into_decoder().map_err(image_error)?;
+        let (width, height) = decoder.dimensions();
+        if width == 0
+            || height == 0
+            || width > 8192
+            || height > 8192
+            || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::tr::viewer::IMAGE_DIMENSION_LIMIT.get(),
+            ));
+        }
+        // A corrupt metadata block should not hide a decodable photograph.
+        (width, height, decoder.orientation().ok())
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), format);
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().map_err(image_error)?;
-    let mut preview = decoded.thumbnail(2048, 2048).to_rgba8();
+    // Rotate only the bounded thumbnail, and never enlarge small images.
+    let mut preview = if width.max(height) > 2048 {
+        decoded.thumbnail(2048, 2048)
+    } else {
+        decoded
+    };
+    if let Some(orientation) = orientation {
+        if orientation.to_exif() >= 5 {
+            std::mem::swap(&mut width, &mut height);
+        }
+        preview.apply_orientation(orientation);
+    }
+    let mut preview = preview.into_rgba8();
     // GPUI's RenderImage stores BGRA pixels. Keeping only one bounded frame also
     // avoids a background animation timer for GIF and animated WebP files.
     for pixel in preview.pixels_mut() {
+        if paper && pixel.0[3] != 255 {
+            // Some PDF renderers leave the paper transparent.
+            let alpha = u32::from(pixel.0[3]);
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+            }
+            pixel.0[3] = 255;
+        }
         pixel.0.swap(0, 2);
     }
     let image = Arc::new(RenderImage::new(vec![image::Frame::new(preview)]));

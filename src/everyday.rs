@@ -412,7 +412,7 @@ impl Rove {
                     continue;
                 }
                 if let Some(view) = &tab.archive {
-                    let old = view.index.path();
+                    let old = view.index.outer_path();
                     let mut new = old.to_owned();
                     remap(&mut new);
                     if old == new {
@@ -577,6 +577,12 @@ impl Rove {
                     match event {
                         EditorEvent::Saved => {
                             saved = true;
+                            if let Some(update) =
+                                editor.update(cx, |file, _| file.take_zip_update())
+                            {
+                                this.zip_changed(update, cx);
+                                return;
+                            }
                             if let Some((path, _, _)) = editor.read(cx).saved_document() {
                                 this.invalidate_results(&[path]);
                             }
@@ -636,6 +642,8 @@ impl Rove {
             view.read(cx).focus_handle.focus(window);
         } else if let Some(view) = &self.tools.organizer {
             view.read(cx).focus_prompt(window, cx);
+        } else if let Some(diff) = &self.tools.file_diff {
+            diff.read(cx).focus_handle.focus(window);
         } else if let Some(compare) = &self.tools.compare {
             compare.read(cx).focus_handle.focus(window);
         } else if let Some(bulk) = &self.tools.bulk {
@@ -661,8 +669,16 @@ impl Rove {
             self.close_git(window, cx);
             return;
         }
+        if self.tools.zip.is_some() {
+            self.dismiss_zip(window, cx);
+            return;
+        }
         if self.remote.is_open() {
             self.dismiss_remote(window, cx);
+            return;
+        }
+        if let Some(diff) = &self.tools.file_diff {
+            diff.update(cx, |dialog, cx| dialog.request_close(cx));
             return;
         }
         if self.tools.applying(cx) {

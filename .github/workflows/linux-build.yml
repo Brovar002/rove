@@ -50,7 +50,7 @@ jobs:
             libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libx11-xcb-dev libssl-dev libzstd-dev libvulkan-dev openssh-sftp-server \
-            zip unzip xz-utils bzip2 zsh git python3
+            zip unzip 7zip poppler-utils xz-utils bzip2 zsh git python3
           useradd --create-home --shell /bin/bash rove-test
           rustup component add rustfmt clippy
           cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"

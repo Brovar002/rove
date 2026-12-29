@@ -663,13 +663,18 @@ impl Render for FileEditor {
         } else {
             ""
         };
-        let path = self.remote_uri.clone().unwrap_or_else(|| {
-            self.path
-                .parent()
-                .unwrap_or(self.path.as_path())
-                .display()
-                .to_string()
-        });
+        let path = self
+            .zip
+            .as_ref()
+            .map(|z| format!("{}!/{}", z.archive.path().display(), z.member.display()))
+            .or_else(|| self.remote_uri.clone())
+            .unwrap_or_else(|| {
+                self.path
+                    .parent()
+                    .unwrap_or(self.path.as_path())
+                    .display()
+                    .to_string()
+            });
         let name = self
             .path
             .file_name()
@@ -739,7 +744,9 @@ impl Render for FileEditor {
                                     .items_center()
                                     .gap_2()
                                     .child(div().text_color(rgb(ACCENT)).child(
-                                        if self.remote_uri.is_some() {
+                                        if self.zip.is_some() {
+                                            "F4  ZIP"
+                                        } else if self.remote_uri.is_some() {
                                             "F4  SFTP"
                                         } else {
                                             "F4"

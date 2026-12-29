@@ -392,14 +392,16 @@ impl FileViewer {
                     .whitespace_nowrap()
                     .child(StyledText::new(text).with_highlights(marks)),
             )
-            .on_click(cx.listener(move |viewer, _, window, cx| {
-                viewer.stop_follow();
-                viewer.anchor = None;
-                viewer.reset_hit();
-                viewer.active_line = index;
-                viewer.focus_handle.focus(window);
-                cx.notify();
-            }))
+            .when(!self.compact, |row| {
+                row.on_click(cx.listener(move |viewer, _, window, cx| {
+                    viewer.stop_follow();
+                    viewer.anchor = None;
+                    viewer.reset_hit();
+                    viewer.active_line = index;
+                    viewer.focus_handle.focus(window);
+                    cx.notify();
+                }))
+            })
     }
 
     fn footer(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -551,8 +553,9 @@ impl Render for FileViewer {
             .text_size(px(12.))
             .line_height(px(ROW_HEIGHT))
             .text_color(rgb(TEXT))
-            .key_context(context)
-            .track_focus(&self.focus_handle)
+            .when(!self.compact, |v| {
+                v.key_context(context).track_focus(&self.focus_handle)
+            })
             .on_action(cx.listener(|_, _: &crate::app::Preview, _, cx| cx.emit(ViewerEvent::Close)))
             .on_action(cx.listener(|v, _: &crate::app::EditFile, _, cx| v.edit(cx)))
             .on_action(cx.listener(|v, _: &EditFromView, _, cx| v.edit(cx)))

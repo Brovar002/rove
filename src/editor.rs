@@ -1,6 +1,6 @@
 //! Native, line-oriented F4 editor for bounded UTF-8 files.
 mod buffer;
-mod file;
+pub(crate) mod file;
 mod find;
 mod syntax;
 mod tools;
@@ -126,7 +126,15 @@ enum Position {
     Byte(u64),
 }
 
+struct ArchiveEdit {
+    archive: crate::archive::Archive,
+    member: PathBuf,
+    _temp: crate::archive::Extraction,
+}
+
 pub struct FileEditor {
+    zip: Option<ArchiveEdit>,
+    zip_update: Option<crate::archive::transaction::Update>,
     pub focus_handle: FocusHandle,
     path: PathBuf,
     remote_uri: Option<String>,
@@ -167,7 +175,7 @@ impl Focusable for FileEditor {
 
 impl FileEditor {
     pub(crate) fn saved_document(&self) -> Option<(PathBuf, Arc<str>, bool)> {
-        if self.remote_uri.is_some() {
+        if self.remote_uri.is_some() || self.zip.is_some() {
             return None;
         }
         self.snapshot
@@ -178,6 +186,25 @@ impl FileEditor {
     pub(crate) fn backup_notice(&self) -> Option<String> {
         let path = self.snapshot.as_ref()?.backup()?;
         Some(crate::tr::remote_edit::saved(&path.display()))
+    }
+
+    pub(crate) fn archive(
+        index: crate::archive::Archive,
+        member: PathBuf,
+        temp: crate::archive::Extraction,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut editor = Self::new(temp.paths[0].clone(), cx);
+        editor.zip = Some(ArchiveEdit {
+            archive: index,
+            member,
+            _temp: temp,
+        });
+        editor
+    }
+
+    pub(crate) fn take_zip_update(&mut self) -> Option<crate::archive::transaction::Update> {
+        self.zip_update.take()
     }
 
     pub fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -285,6 +312,8 @@ impl FileEditor {
             focus_handle: cx.focus_handle(),
             path,
             remote_uri,
+            zip: None,
+            zip_update: None,
             doc: Document::open("", 1).unwrap(),
             snapshot: None,
             loading: true,
@@ -357,16 +386,36 @@ impl FileEditor {
         self.error = None;
         self.after_save = self.confirm.take();
         self.doc.marked = None;
-        let task = cx
-            .background_executor()
-            .spawn(async move { file::save(&path, &snapshot, text) });
+        let zip = self
+            .zip
+            .as_ref()
+            .map(|z| (z.archive.clone(), z.member.clone()));
+        let task = cx.background_executor().spawn(async move {
+            if let Some((archive, path)) = zip {
+                let (next, bytes) = snapshot.with_text(text)?;
+                let change = crate::archive::rewrite::Change::Edit { path, bytes };
+                let update = crate::archive::transaction::apply(
+                    &archive,
+                    &change,
+                    None,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )?;
+                Ok::<_, std::io::Error>((next, Some(update)))
+            } else {
+                file::save(&path, &snapshot, text).map(|next| (next, None))
+            }
+        });
         cx.spawn(async move |entity, cx| {
             let result = task.await;
             let _ = entity.update(cx, |this, cx| {
                 this.saving = false;
                 let after = this.after_save.take();
                 match result {
-                    Ok(snapshot) => {
+                    Ok((snapshot, update)) => {
+                        if let (Some(zip), Some(result)) = (&mut this.zip, update) {
+                            zip.archive = result.archive.clone();
+                            this.zip_update = Some(result);
+                        }
                         this.snapshot = Some(snapshot);
                         this.just_saved = true;
                         cx.emit(EditorEvent::Saved);
