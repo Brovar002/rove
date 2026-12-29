@@ -17,6 +17,8 @@ mod editor;
 mod everyday;
 mod file_clipboard;
 mod file_diff;
+#[cfg(test)]
+mod file_tools_bench;
 mod files;
 mod git;
 mod i18n;

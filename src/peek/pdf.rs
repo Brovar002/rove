@@ -4,12 +4,9 @@ use super::load::check;
 use crate::{archive::Extraction, tr::quick_view as text, viewer::CompactPage};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::{
-    fs::{MetadataExt, OpenOptionsExt},
-    process::CommandExt,
-};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -64,7 +61,11 @@ fn render(root: &Path) -> io::Result<Child> {
             text::PDF_TOOL.get(),
         ));
     }
-    let mut cmd = Command::new(RENDERER);
+    let mut cmd = crate::platform::unix::decoder_command(
+        Path::new(RENDERER),
+        512 * 1024 * 1024,
+        Some(MAX_OUTPUT),
+    );
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
@@ -98,29 +99,6 @@ fn render(root: &Path) -> io::Result<Child> {
         "input.pdf",
         "page",
     ]);
-    // SAFETY: apply limits in the child only, without allocation or locks.
-    unsafe {
-        cmd.pre_exec(|| {
-            let disk = libc::rlimit {
-                rlim_cur: MAX_OUTPUT,
-                rlim_max: MAX_OUTPUT,
-            };
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &disk) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let ram = libc::rlimit {
-                    rlim_cur: 512 * 1024 * 1024,
-                    rlim_max: 512 * 1024 * 1024,
-                };
-                if libc::setrlimit(libc::RLIMIT_AS, &ram) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
     cmd.spawn()
 }
 
@@ -296,7 +274,7 @@ mod tests {
     #[test]
     fn timeouts_and_cancellation_reap_only_their_own_preview_worker() {
         for cancelled in [false, true] {
-            let child = Command::new("/bin/sleep")
+            let child = std::process::Command::new("/bin/sleep")
                 .arg("30")
                 .env_clear()
                 .spawn()

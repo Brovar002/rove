@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0-alpha · 2026-12-29
+
+Rove 0.4.0-alpha brings archive editing, side-by-side file comparison and richer quick previews to macOS and Linux. The main window keeps its two file panes and function keys.
+
+### Work inside an archive
+
+- Press `Enter` to browse ZIP, TAR, 7z and RAR files, including [nested archives](docs/guide.md#archives). Passwords stay in memory while the archive is in use.
+- In an ordinary local ZIP, use `F4` to edit text, `F5` to add or extract files, `F6` to move them, `F7` to make a folder and `F8` to remove entries. Use `Shift F6` to rename an entry.
+- Rove verifies the replacement ZIP before publishing it. Use `⌘Z` on macOS or `Ctrl+Z` on Linux to [undo a change](docs/guide.md#editing-a-zip) in the current session. Keep space beside the ZIP for previous versions.
+
+### Compare and apply a change
+
+- Select a UTF-8 file in each pane and press `⌥D` on macOS or `Alt+D` on Linux. [Compare files](docs/guide.md#compare-files) on disk, in search results or over SFTP.
+- Select a change with the arrow keys, then use `⌥←` or `⌥→` to choose a destination. On Linux, use the same arrows with `Alt`. Review the range and confirm with `⌘Enter` or `Ctrl+Enter`. Rove checks both files again and stops if either has changed.
+- Undo the last change while the comparison is open. SFTP writes also retain a backup on the server.
+
+### Inspect without losing your place
+
+- Press `Ctrl+Q` to [preview](docs/guide.md#preview-and-viewer) a folder, the contents of an archive, text, an image or the first page of a PDF in the opposite pane. Use the same keys or `Esc` to close it.
+- In a ZIP, the cursor follows the edited file even when its sort position changes. Removing an entry selects a nearby row and keeps the remaining marks. The comparison view follows the selected change on refresh and reveals differences deep in long lines.
+
+### Installation and limits
+
+Use the Apple Silicon DMG or the [Linux archive](docs/linux.md#run-a-preview-archive) for your architecture. PDF preview on Linux requires `pdftoppm`. Encrypted 7z and RAR files require 7-Zip with a compatible codec. Nested and encrypted archives are read-only. File comparison accepts UTF-8 text up to 4 MiB per file. Keep backups when trying the alpha.
+
 ## 0.3.0-alpha · 2026-12-29
 
 Rove 0.3.0-alpha lets you work with search results in a file pane and review unfinished transfers after a restart.

@@ -68,6 +68,22 @@ fn visible(line: &str, offset: usize, columns: usize) -> String {
     rendered
 }
 
+// Keep short lines left-aligned. For long lines, leave a little context
+// before the first difference so that the selection is visible immediately.
+fn first_edit_offset(a: &str, b: &str, columns: usize) -> usize {
+    let common = a
+        .graphemes(true)
+        .zip(b.graphemes(true))
+        .take_while(|(left, right)| left == right)
+        .map(|(s, _)| if s == "\t" { 4 } else { s.width().max(1) })
+        .sum::<usize>();
+    if common + 4 < columns {
+        0
+    } else {
+        common.saturating_sub(columns / 3)
+    }
+}
+
 fn span(value: &str, other: &str) -> Range<usize> {
     let lo = value
         .graphemes(true)
@@ -176,7 +192,11 @@ impl FileDiff {
             .child(
                 button(
                     "diff-refresh",
-                    if enabled { Tone::Quiet } else { Tone::Disabled },
+                    if enabled && self.phase == Phase::Ready {
+                        Tone::Quiet
+                    } else {
+                        Tone::Disabled
+                    },
                 )
                 .child(glyph(Icon::Refresh, DETAIL))
                 .child(tr::compare::REFRESH_HINT.get())
@@ -277,7 +297,11 @@ impl FileDiff {
             .as_ref()
             .expect("only visible diff rows are rendered");
         let row = model.diff.rows[index];
-        let selected = row.change == Some(self.selected);
+        let selected = if let Some(undo) = self.review.filter(|p| p.undo).and(model.undo.as_ref()) {
+            (undo.row..undo.row + undo.written.len().max(1)).contains(&index)
+        } else {
+            row.change == Some(self.selected)
+        };
         let lines: [_; 2] = std::array::from_fn(|i| {
             row.index[i].map(|n| ending(model.diff.line(&model.docs[i].text, i, n)))
         });
@@ -474,6 +498,14 @@ impl FileDiff {
                     .truncate()
                     .child(format!("{}  ·  {side}", self.pair[to].name())),
             )
+            .when_some(model.undo.as_ref().filter(|_| pending.undo), |el, undo| {
+                el.child(div().text_color(rgb(DETAIL)).child(format!(
+                    "{}  {} → {}",
+                    text::LINES.get(),
+                    numbers(&undo.written),
+                    numbers(&undo.original),
+                )))
+            })
             .when(!pending.undo, |el| {
                 let ranges = &model.diff.changes[pending.change].lines;
                 el.child(div().text_color(rgb(DETAIL)).child(format!(
@@ -487,7 +519,7 @@ impl FileDiff {
             .child(
                 action("diff-cancel", text::GO_BACK.get(), "Esc", true).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.review = None;
+                        this.dismiss_review();
                         cx.notify();
                     },
                 )),
@@ -595,6 +627,19 @@ impl FileDiff {
 impl Render for FileDiff {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let columns = self.columns(w);
+        if std::mem::take(&mut self.follow_change) {
+            self.offset = 0;
+            if let Some(m) = &self.model
+                && let Some(change) = m.diff.changes.get(self.selected)
+                && let [Some(a), Some(b)] = m.diff.rows[change.start].index
+            {
+                self.offset = first_edit_offset(
+                    ending(m.diff.line(&m.docs[0].text, 0, a)).0,
+                    ending(m.diff.line(&m.docs[1].text, 1, b)).0,
+                    columns,
+                );
+            }
+        }
         self.offset = self.offset.min(self.max_offset(w));
         div()
             .size_full()
@@ -626,7 +671,19 @@ impl Render for FileDiff {
 
 #[cfg(test)]
 mod tests {
-    use super::{ending, span, visible};
+    use super::{ending, first_edit_offset, span, visible};
+
+    #[test]
+    fn a_long_shared_prefix_reveals_the_first_edit_with_context() {
+        let prefix = "界\t".repeat(12);
+        let a = format!("{prefix}a");
+        let b = format!("{prefix}b");
+        let offset = first_edit_offset(&a, &b, 30);
+        assert_eq!(offset, 62);
+        assert!(visible(&a, offset, 30).ends_with('a'));
+        assert!(visible(&b, offset, 30).ends_with('b'));
+        assert_eq!(first_edit_offset("left", "right", 30), 0);
+    }
 
     #[test]
     fn inline_highlights_respect_whole_graphemes_and_unequal_lengths() {

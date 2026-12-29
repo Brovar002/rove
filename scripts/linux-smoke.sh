@@ -214,13 +214,42 @@ URIS
     mv "$right" "$base/restored"
     echo "$desktop: file comparison, confirmation and undo passed"
 
-    # Open a real ZIP, create a directory, then require byte-for-byte Undo.
+    # Reopen the edited member without navigating back to it. Losing the
+    # cursor after a save would send the second F4 to the parent row.
     archive="$base/output/project.zip"
     (cd "$base" && zip -q "$archive" original)
     cp "$archive" "$base/original.zip"
     sleep 1
     xdotool key --delay 140 Home Down Return
     sleep .9
+    xdotool key Down
+    for value in draft revised; do
+        xdotool key F4
+        sleep .9
+        xdotool key ctrl+a
+        xdotool type --delay 50 "$value"
+        xdotool key ctrl+s
+        for _ in $(seq 1 50); do
+            [ "$(unzip -p "$archive" original)" != "$value" ] || break
+            sleep .15
+        done
+        test "$(unzip -p "$archive" original)" = "$value"
+        sleep .45
+        xdotool key Escape
+        sleep .4
+    done
+    xdotool key ctrl+z
+    for _ in $(seq 1 50); do
+        [ "$(unzip -p "$archive" original)" != draft ] || break
+        sleep .15
+    done
+    test "$(unzip -p "$archive" original)" = draft
+    sleep .45
+    xdotool key ctrl+z
+    for _ in $(seq 1 50); do cmp -s "$archive" "$base/original.zip" && break; sleep .15; done
+    cmp "$archive" "$base/original.zip"
+    echo "$desktop: ZIP F4 retained the cursor and two undos restored the original bytes"
+    sleep .45
     xdotool key F7
     sleep .5
     xdotool type --delay 50 docs
@@ -235,10 +264,10 @@ URIS
     for _ in $(seq 1 50); do cmp -s "$archive" "$base/original.zip" && break; sleep .15; done
     cmp "$archive" "$base/original.zip"
     sleep .5
-    xdotool key BackSpace
+    xdotool key ctrl+w
     sleep .45
     mv "$archive" "$base/restored.zip"
-    echo "$desktop: quick view, ZIP creation of a folder and undo passed"
+    echo "$desktop: quick view, ZIP folder creation, undo and closing the archive passed"
     # The right pane is active. A plan must keep that direction
     # and keep replacements unchecked. Escape may never commit the plan.
     mkdir "$base/input/.git" "$base/output/.git"

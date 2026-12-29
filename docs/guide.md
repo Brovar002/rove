@@ -25,6 +25,8 @@ If a folder stops responding or access is revoked, a failed refresh clears its s
 
 Right-click a row to see its actions. On macOS, Control-click opens the same menu. On Linux, Control-click toggles the row selection. You can also press `Shift F10` in a file pane. Use the arrows, `Home`, `End` or `Tab` to choose an action, then press `Enter`. Press `Esc` to dismiss the menu. The shortcut column follows your function-key assignments.
 
+[View the command palette in the Dusk theme](images/commands.png).
+
 - Right-click a marked row to work on the group. Right-click a different row to act on that item alone. Dismissing the menu leaves your marks intact. Starting a single-item transfer from an unmarked row clears the other marks.
 - `Shift F10` uses the marked items even if `Space` moved the cursor to the next row. With no marks, it uses the cursor.
 - A local folder can open in a new tab or in the opposite local pane. The latter keeps the original pane active.
@@ -105,7 +107,7 @@ The scan skips symbolic links, files with multiple hard links, other mounted dev
 
 ### Preview and viewer
 
-Press `Ctrl Q` to turn the opposite pane into a **quick view**. Keep the cursor in the file list and use `↑` and `↓` to inspect each item. Press `Ctrl Q` again or `Esc` to restore the pane. Use `F3` to open the full file viewer.
+Press `Ctrl Q` to turn the opposite pane into a **quick view**. Keep the cursor in the file list and use `↑` and `↓` to inspect each item. Press `Ctrl Q` again or `Esc` to restore the pane. If you remap quick view, the preview header shows your current shortcut. Use `F3` to open the full file viewer.
 
 - **Files and search results.** Preview text, binary data or images. In a text search tab the preview jumps to the match. On SFTP use `F3` to fetch a file explicitly.
 - **Folders and archives.** Preview up to 128 entries. For an archive larger than 128 MiB, use `Enter` to browse it. Inside an open archive, quick view can read individual files up to 32 MiB.
@@ -275,7 +277,7 @@ Both batch rename and file organization use `⌘S` to save settings and `⌘P` t
 
 ## Archives
 
-Press `Enter` or `Ctrl Page Down` on a local ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, 7z or RAR file. The archive opens in the current pane. Press `Enter` on a folder or on another archive inside it. Rove opens up to four levels of nested archives. `Backspace` goes up one level. At the root it takes you back to the containing folder or outer archive. Use `⌘R` to refresh after an external change.
+Press `Enter` or `Ctrl Page Down` on a local ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, 7z or RAR file. The archive opens in the current pane. Press `Enter` on a folder or on another archive inside it. In a pane with a single tab, `⌘W` on macOS or `Ctrl+W` on Linux closes the current archive level. Rove opens up to four levels of nested archives. `Backspace` goes up one level. At the root it takes you back to the containing folder or outer archive. Use `⌘R` to refresh after an external change.
 
 - **Inspect or extract.** Use `Ctrl Q` to scan entries or `F3` to view a file. To extract files or folders, open a local destination in the other pane, mark the entries with `Space` and press `F5`. If a name already exists, choose replace, keep both or skip.
 - **Open a protected archive.** Enter the password in Rove when prompted. It stays in memory while the archive is in use. Rove uses libarchive for regular archives and supported encrypted ZIPs. Protected 7z and RAR files also need 7-Zip with support for the archive's codec. On macOS, Rove looks for `7zz` in `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` or `/usr/bin`. See [optional Linux tools](linux.md#optional-tools).
@@ -295,6 +297,8 @@ Open an unencrypted local ZIP directly from its folder. Nested archives, protect
 | Move entries out to a local folder | `F6`. Choose a destination with free names. |
 | Move entries within one ZIP | Open that ZIP in both panes, choose different folders and press `F6`. Between different ZIPs use `F5` to copy. |
 
+After a save or rename, the cursor follows the entry even when its sort position changes. Removing an entry selects a nearby row. Other visible marks survive the change. Undo restores the previous position if you have kept the cursor in place.
+
 Rove builds and checks a replacement beside the ZIP before swapping it into place. Each available undo keeps a previous version in a hidden `.rove-zip-*` folder beside the ZIP. Leave room for these copies. `F8` removes entries from the ZIP itself. To restore them, press `⌘Z` in a file pane. ZIP changes share the local undo history, which lasts for the current session. Undo stops if the archive has changed outside Rove.
 
 **Archive limits.** Paths must be UTF‑8. Limits include 50,000 entries, 64 directory levels, 512 MiB per file, 2 GiB for the archive and 2 GiB for the expanded contents. A path can use up to 768 bytes, with up to 255 bytes per component and 16 MiB of indexed paths in total. Rove rejects expansion above 512 times the compressed size when the result exceeds 16 MiB. Split and ZIP64 archives, links, special files, unsafe paths and conflicting paths are unsupported.
@@ -303,7 +307,7 @@ Rove builds and checks a replacement beside the ZIP before swapping it into plac
 
 Place the cursor on one text file in each pane and press `⌥D` (Linux `Alt+D`). A single mark in a pane takes priority over its cursor. Clear extra marks first. Either side can be a local file, a search result or a file in a connected SFTP pane. Extract archive entries before comparing them.
 
-1. Click a changed line or use `↑` and `↓` to select a block. `Home` and `End` jump to the first and last changes. Use `←` and `→` to read long lines.
+1. Click a changed line or use `↑` and `↓` to select a block. `Home` and `End` jump to the first and last changes. Rove scrolls horizontally to reveal a change after a long common prefix. Use `←` and `→` to pan. After a refresh, Rove selects the change nearest the previous position.
 2. Press `⌥→` to copy the selected block from left to right or `⌥←` to copy it from right to left. **Copying an empty block removes the corresponding lines from the destination.**
 3. Check the destination and line range. Press `⌘Enter` to save that change, or `Esc` to cancel. Rove checks both files again before writing. If either changed, reload with `⌘R` and review the new comparison.
 4. To undo the last change while the comparison is open, press `⌘Z` and confirm. Reloading or closing with `Esc` clears this undo. A remote save also keeps the previous file on the server as in the [SFTP editor](#sftp).
@@ -393,6 +397,8 @@ If the server stops responding after a change, cancellation may leave the result
 
 ## Local Git
 
+![Inspecting changes to config.toml before staging](images/git.png)
+
 Rove runs Git locally in the background. File badges show `M` for modified, `A` for added, `?` for untracked, `!` for a conflict and `D` for deleted content. Folders summarize changes below them. Badges may be missing if a command times out, returns too much output or encounters external filters or configuration includes.
 
 The command line shows the current branch next to the path, or `HEAD` when detached. Click the branch there, choose **Git** in the toolbar or press `⌘G`. For a changed file, Rove opens its diff. For a clean file, it opens its history. Inside Git, clicking the branch name lists local branches. `Esc` returns to the file panes.
@@ -409,7 +415,7 @@ Use `Page Up` and `Page Down` to scroll the diff. `⌘R` refreshes repository st
 
 **Commit.** `⌘Enter` opens the local commit form. Review the staged files, enter a message and press `Enter`. The commit includes the **entire index**. Commits from this view are unsigned and bypass user hooks. Use your normal terminal workflow when hooks or signing are required.
 
-**Stash.** `⌘S` saves changes including untracked files. Rove supplies Git with ignore rules for untracked `.rove-operation-*`, `.rove-ai-recovery-*`, `.rove-sync-backup-*`, `.rove-sftp-*` and `.rove-rename-*` directories. It leaves the project's `.gitignore` unchanged. The application bundle includes these rules. For development, run through Cargo or use the standard project target directory.
+**Stash.** `⌘S` saves changes including untracked files. Rove supplies Git with ignore rules for untracked `.rove-operation-*`, `.rove-zip-*`, `.rove-archive-*`, `.rove-ai-recovery-*`, `.rove-sync-backup-*`, `.rove-sftp-*` and `.rove-rename-*` directories. It leaves the project's `.gitignore` unchanged. The application bundle includes these rules. For development, run through Cargo or use the standard project target directory.
 
 **Conflicts.** Compare both text versions side by side and choose **Ours**, **Theirs** or a manually resolved **Worktree**. `Enter` asks for confirmation. The decision applies to the whole file. When replacing it, Rove saves the previous working version under `.git/rove-recovery/`. Resolution supports two existing text versions of up to 2 MiB each.
 

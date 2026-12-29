@@ -4,7 +4,7 @@
 <h1 align="center">Rove</h1>
 <p align="center">
   <strong>A keyboard-driven, two-pane file manager for macOS and Linux</strong><br>
-  Rust · GPUI · English and Russian · 0.3.0-alpha
+  Rust · GPUI · English and Russian · 0.4.0-alpha
 </p>
 <p align="center">
   <a href="#try-rove">Get started</a> ·
@@ -24,11 +24,11 @@ Rove borrows the two-pane layout and function keys of Far Manager. Keep your pro
 
 Check [GitHub Releases](https://github.com/Brovar002/rove/releases) for available builds. You can also build the current source on [macOS](#build-on-macos) or [Linux](docs/linux.md#build-and-install).
 
-| System | File for 0.3.0-alpha | Start Rove |
+| System | File for 0.4.0-alpha | Start Rove |
 | --- | --- | --- |
-| macOS · Apple Silicon | `Rove-0.3.0-alpha-macos-arm64.dmg` | Open **Rove Installer** and drag Rove into Applications. |
-| Linux · Intel or AMD | `Rove-0.3.0-alpha-linux-x86_64.tar.gz` | Extract the archive and run `bin/rove`. |
-| Linux · ARM64 | `Rove-0.3.0-alpha-linux-aarch64.tar.gz` | Extract the archive and run `bin/rove`. |
+| macOS · Apple Silicon | `Rove-0.4.0-alpha-macos-arm64.dmg` | Open **Rove Installer** and drag Rove into Applications. |
+| Linux · Intel or AMD | `Rove-0.4.0-alpha-linux-x86_64.tar.gz` | Extract the archive and run `bin/rove`. |
+| Linux · ARM64 | `Rove-0.4.0-alpha-linux-aarch64.tar.gz` | Extract the archive and run `bin/rove`. |
 
 On **macOS**, quit an existing copy before replacing it. The [release workflow](docs/signing.md) requires Developer ID signatures and Apple notarization before publication. Local previews use ad hoc signatures.
 
@@ -64,12 +64,19 @@ The table uses macOS shortcuts. On Linux, use **Ctrl** for Command and **Alt** f
 
 Some Mac keyboards require `Fn` for function keys. You can also click the function bar or right-click a row. [All shortcuts →](docs/guide.md#keyboard-reference)
 
-| Quick view · Pine | Git diff · Arch | Command palette · Dusk |
+### New in 0.4.0-alpha
+
+Browse a ZIP in one pane, preview its contents in the other, or compare two text files side by side. These screenshots show the Linux build in all three themes.
+
+| ZIP panel · Arch | File comparison · Dusk | Quick view · Pine |
 | :---: | :---: | :---: |
-| [![Reading a config file without leaving the file list](docs/images/quick-view.png)](docs/images/quick-view.png) | [![Reviewing changes to config.toml before staging](docs/images/git.png)](docs/images/git.png) | [![Searching for commands and shortcuts](docs/images/commands.png)](docs/images/commands.png) |
+| [![A project folder with two marked files beside an open ZIP](docs/images/archive.png)](docs/images/archive.png) | [![Comparing two server configurations line by line](docs/images/compare-files.png)](docs/images/compare-files.png) | [![Previewing an image in the opposite pane](docs/images/quick-view.png)](docs/images/quick-view.png) |
+
+[Archive controls](docs/guide.md#editing-a-zip) · [Apply a single change](docs/guide.md#compare-files) · [Preview formats and limits](docs/guide.md#preview-and-viewer)
 
 ## Work in context
 
+- **Compare two files.** Select a text file in each pane, then press `⌥D` on macOS or `Alt+D` on Linux. Review a block before copying it left or right. Either file can be on [SFTP](docs/guide.md#sftp).
 - **Sort local files.** [Find exact duplicates](docs/guide.md#find-duplicates), use `F2` to [rename marked files](docs/guide.md#rename-templates-and-file-fields) or press `⌘⇧O` to [organize them into folders](docs/guide.md#organize-files). These actions run locally, including when reading photo dates.
 - **Go from a match to an edit.** Search for text with `⌥F7` and press `⌥P` to keep the results in a tab. Use `F3` to inspect a hit and `F4` to edit a local UTF-8 file at that match.
 - **Copy just what you need.** Press `F5`, then `Enter`. Open [transfer options](docs/guide.md#transfer-options) with `⌥O` or `Alt+O` to filter a tree, skip identical files or resume an interrupted copy. Copy between two SFTP panes without creating a local copy. After a restart, press `F12` to review interrupted and waiting transfers.

@@ -2,7 +2,7 @@
 //! No relative member name is ever handed to a local filesystem command.
 use super::{ArchiveView, Rove};
 use crate::{
-    app::Command,
+    app::{Command, Tab},
     archive::{
         self, Archive, Password,
         rewrite::Change,
@@ -111,7 +111,7 @@ impl Job {
         }
     }
 
-    fn run(self, input: String, cancel: &AtomicBool) -> io::Result<Update> {
+    fn run(self, input: String, cancel: &AtomicBool) -> io::Result<(Update, Change)> {
         let Self {
             index,
             directory,
@@ -178,7 +178,8 @@ impl Job {
                 Change::Remove(paths)
             }
         };
-        transaction::apply(&index, &change, transfer, cancel)
+        let update = transaction::apply(&index, &change, transfer, cancel)?;
+        Ok((update, change))
     }
 }
 
@@ -200,19 +201,201 @@ pub(crate) struct ZipDialog {
     error: Option<String>,
 }
 
+#[derive(PartialEq)]
+struct Position {
+    directory: PathBuf,
+    entry: Option<PathBuf>,
+}
+
+impl Position {
+    fn capture(tab: &Tab) -> Self {
+        Self {
+            directory: tab.archive.as_ref().unwrap().directory.clone(),
+            entry: tab.current_entry().map(|e| e.path.clone()),
+        }
+    }
+}
+
+// Save only the two row anchors, never the listing, file bytes or a second
+// copy of a potentially large set of marks. A new user choice wins on Undo.
+struct Anchor {
+    id: u64,
+    before: Position,
+    after: Position,
+    rename: Option<(PathBuf, PathBuf)>,
+}
+
+#[derive(Default)]
+pub(crate) struct ZipPositions(Vec<Anchor>);
+
+fn remap(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    match path.strip_prefix(from) {
+        Ok(tail) if tail.as_os_str().is_empty() => to.to_owned(),
+        Ok(tail) => to.join(tail),
+        Err(_) => path.to_owned(),
+    }
+}
+
 impl ArchiveView {
-    fn install(&mut self, archive: &Archive) -> bool {
+    fn install(
+        &mut self,
+        archive: &Archive,
+        change: Option<&Change>,
+        restore: Option<&Position>,
+    ) -> bool {
         if let Some(parent) = self.parent.as_mut() {
-            parent.install(archive);
+            parent.install(archive, change, None);
         }
         if self.index.path() != archive.path() {
             return false;
         }
         self.index = archive.clone();
-        while !self.index.has_directory(&self.directory) && self.directory.pop() {}
+        if let Some(before) = restore {
+            self.directory.clone_from(&before.directory);
+        } else {
+            match change {
+                Some(Change::Rename { from, to }) => {
+                    self.directory = remap(&self.directory, from, to);
+                }
+                Some(Change::Move { paths, directory }) => {
+                    if let Some(from) = paths.iter().find(|p| self.directory.starts_with(p))
+                        && let Some(name) = from.file_name()
+                    {
+                        self.directory = remap(&self.directory, from, &directory.join(name));
+                    }
+                }
+                _ => {}
+            }
+        }
+        while !self.directory.as_os_str().is_empty() {
+            if let Some(dir) = archive.resolve_member(&self.directory)
+                && archive.has_directory(dir)
+            {
+                self.directory = dir.to_owned();
+                break;
+            }
+            self.directory.pop();
+        }
         self.forward.clear();
         true
     }
+}
+
+fn reveal(change: &Change, active: bool) -> Option<PathBuf> {
+    match change {
+        Change::Mkdir(path) | Change::Rename { to: path, .. } if active => Some(path.clone()),
+        Change::Move { paths, directory }
+        | Change::Add {
+            sources: paths,
+            directory,
+        } if !active => Some(directory.join(paths.first()?.file_name()?)),
+        _ => None,
+    }
+}
+
+fn install_rows(
+    tab: &mut Tab,
+    archive: &Archive,
+    hidden: bool,
+    change: Option<&Change>,
+    target: Option<&Path>,
+    undo: Option<&Anchor>,
+) -> Option<Anchor> {
+    tab.archive.as_ref()?;
+    let before = Position::capture(tab);
+    let restore = undo.filter(|a| a.after == before).map(|a| &a.before);
+    let view = tab.archive.as_mut()?;
+    if !view.install(archive, change, restore) {
+        return None;
+    }
+    let directory = view.directory.clone();
+    let entries = archive.entries(&directory, hidden);
+    let old_row = tab.cursor;
+    let rename = match change {
+        Some(Change::Rename { from, to }) => Some((
+            from.clone(),
+            archive.resolve_member(to).unwrap_or(to).to_owned(),
+        )),
+        None | Some(Change::Edit { .. }) if undo.is_none() => {
+            before.entry.as_ref().and_then(|path| {
+                let actual = archive.resolve_member(path)?;
+                (path != actual).then(|| (path.clone(), actual.to_owned()))
+            })
+        }
+        _ => None,
+    };
+    let renamed = rename
+        .as_ref()
+        .map(|(a, b)| (a, b))
+        .or_else(|| undo?.rename.as_ref().map(|(a, b)| (b, a)));
+    let map = |old: &Path| {
+        let path = if let Some((from, to)) = renamed {
+            remap(old, from, to)
+        } else if before.directory != directory
+            && !before.directory.as_os_str().is_empty()
+            && (matches!(change, Some(Change::Move { .. })) || restore.is_some())
+        {
+            remap(old, &before.directory, &directory)
+        } else {
+            old.to_owned()
+        };
+        archive
+            .resolve_member(&path)
+            .filter(|p| p.parent() == Some(directory.as_path()))
+            .map(Path::to_owned)
+    };
+    let previous = before.entry.as_deref().and_then(map);
+    let requested = target.and_then(|p| archive.resolve_member(p));
+    let marks = tab
+        .selection
+        .iter()
+        .filter_map(|path| map(path))
+        .filter(|path| {
+            hidden
+                || !path
+                    .file_name()
+                    .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
+        })
+        .collect();
+    tab.revision += 1;
+    tab.replace_entries(entries);
+    tab.selection = marks;
+    tab.recount_selected();
+    tab.error = None;
+    tab.dirty = false;
+    tab.loading = false;
+    let row = |path: &Path| {
+        tab.visible
+            .iter()
+            .position(|&i| tab.entries[i].path == path)
+    };
+    tab.cursor = if let Some(position) = restore {
+        position
+            .entry
+            .as_deref()
+            .and_then(row)
+            .or(position.entry.as_ref().and(tab.cursor))
+    } else {
+        requested
+            .and_then(row)
+            .or_else(|| previous.as_deref().and_then(row))
+            .or_else(|| {
+                old_row
+                    .zip(tab.visible.len().checked_sub(1))
+                    .map(|(i, last)| i.min(last))
+            })
+            .or(tab.cursor)
+    };
+    if tab.cursor != old_row {
+        tab.scroll
+            .scroll_to_item(tab.cursor.unwrap_or(0), ScrollStrategy::Center);
+    }
+    Some(Anchor {
+        id: tab.id,
+        before,
+        after: Position::capture(tab),
+        rename,
+    })
 }
 
 impl Rove {
@@ -247,26 +430,24 @@ impl Rove {
                 match result {
                     Ok(index) => {
                         let tab = this.panes[pane].tab_mut();
-                        if matches!(job, Read::Refresh(_))
-                            && let Some(view) = &mut tab.archive
-                        {
-                            view.index = index;
-                            if !view.index.has_directory(&view.directory) {
-                                view.directory.clear();
-                            }
-                            view.forward.clear();
-                        } else {
-                            let parent = matches!(job, Read::Nested(..))
-                                .then(|| tab.archive.take().map(Box::new))
-                                .flatten();
-                            tab.results = None;
-                            tab.archive = Some(ArchiveView {
-                                index,
-                                directory: PathBuf::new(),
-                                forward: vec![],
-                                parent,
-                            });
+                        if matches!(job, Read::Refresh(_)) && tab.archive.is_some() {
+                            // Refresh can load an external replacement at the same path.
+                            tab.clear_selection();
+                            install_rows(tab, &index, this.show_hidden, None, None, None);
+                            this.peek.invalidate();
+                            this.status = None;
+                            return;
                         }
+                        let parent = matches!(job, Read::Nested(..))
+                            .then(|| tab.archive.take().map(Box::new))
+                            .flatten();
+                        tab.results = None;
+                        tab.archive = Some(ArchiveView {
+                            index,
+                            directory: PathBuf::new(),
+                            forward: vec![],
+                            parent,
+                        });
                         this.reset_archive_directory(pane, None, cx);
                     }
                     Err(error) if archive::needs_password(&error) => {
@@ -286,29 +467,52 @@ impl Rove {
         cx.notify();
     }
 
-    pub(crate) fn install_zip(&mut self, archive: Archive, cx: &mut Context<Self>) {
+    pub(crate) fn install_zip(
+        &mut self,
+        archive: Archive,
+        positions: ZipPositions,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_zip(&archive, None, &positions, cx);
+    }
+
+    fn apply_zip(
+        &mut self,
+        archive: &Archive,
+        change: Option<&Change>,
+        undo: &ZipPositions,
+        cx: &mut Context<Self>,
+    ) -> ZipPositions {
         self.invalidate_results(&[archive.path().to_owned()]);
+        let mut positions = ZipPositions::default();
         for pane in 0..2 {
+            let shown = self.panes[pane].tab().id;
+            let target = change.and_then(|change| reveal(change, pane == self.active));
             for tab in &mut self.panes[pane].tabs {
-                if let Some(view) = &mut tab.archive
-                    && view.install(&archive)
+                if tab.archive.is_none() {
+                    continue;
+                }
+                let previous = undo.0.iter().find(|a| a.id == tab.id);
+                let focus = target.as_deref().filter(|_| shown == tab.id);
+                if let Some(anchor) =
+                    install_rows(tab, archive, self.show_hidden, change, focus, previous)
                 {
-                    let entries = view.index.entries(&view.directory, self.show_hidden);
-                    tab.revision += 1;
-                    tab.clear_selection();
-                    tab.replace_entries(entries);
-                    tab.error = None;
-                    tab.dirty = false;
+                    positions.0.push(anchor);
                 }
             }
         }
         self.peek.invalidate();
         cx.notify();
+        positions
     }
 
     pub(crate) fn zip_changed(&mut self, result: Update, cx: &mut Context<Self>) {
-        self.undo.zip(result.undo);
-        self.install_zip(result.archive, cx);
+        self.commit_zip(result, None, cx);
+    }
+
+    fn commit_zip(&mut self, result: Update, change: Option<&Change>, cx: &mut Context<Self>) {
+        let positions = self.apply_zip(&result.archive, change, &ZipPositions::default(), cx);
+        self.undo.zip(result.undo, positions);
         for pane in 0..2 {
             if self.panes[pane].tab().is_folder() {
                 self.reload(pane, cx);
@@ -583,7 +787,7 @@ impl Rove {
                         }
                         // The swap may have committed just before cancellation.
                         match result {
-                            Ok(update) => this.zip_changed(update, cx),
+                            Ok((update, change)) => this.commit_zip(update, Some(&change), cx),
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                                 this.status = Some(tr::common::CANCELLED.get().into())
                             }
@@ -781,7 +985,161 @@ impl Rove {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_name;
+    use super::{
+        Anchor, Archive, ArchiveView, AtomicBool, Change, Path, PathBuf, Tab, install_rows, reveal,
+        transaction, valid_name,
+    };
+    use crate::app::Sort;
+    use crate::archive::Extraction;
+
+    static GO: AtomicBool = AtomicBool::new(false);
+
+    fn fixture() -> (Extraction, Tab) {
+        let t = Extraction::new().unwrap();
+        let archive = Archive::zip_fixture(
+            &t.root().join("test.zip"),
+            &[
+                ("folder/entry", b"x"),
+                ("a", b"aaa"),
+                ("b", b"bb"),
+                ("c", b"c"),
+                ("мой файл.txt", b"four"),
+            ],
+        );
+        let mut tab = Tab::new(1, t.root().to_owned());
+        let rows = archive.entries(Path::new(""), false);
+        tab.archive = Some(ArchiveView {
+            index: archive,
+            directory: PathBuf::new(),
+            forward: vec![],
+            parent: None,
+        });
+        tab.replace_entries(rows);
+        (t, tab)
+    }
+
+    fn focus(tab: &mut Tab, name: &str) {
+        let key = crate::platform::fs::normalized_name(name);
+        tab.cursor = tab
+            .visible
+            .iter()
+            .position(|&i| crate::platform::fs::normalized_name(&tab.entries[i].name) == key);
+        assert!(tab.cursor.is_some());
+    }
+
+    fn commit(tab: &mut Tab, change: Change) -> (Anchor, transaction::Undo) {
+        let update =
+            transaction::apply(&tab.archive.as_ref().unwrap().index, &change, None, &GO).unwrap();
+        let target = reveal(&change, true);
+        let anchor = install_rows(
+            tab,
+            &update.archive,
+            false,
+            Some(&change),
+            target.as_deref(),
+            None,
+        )
+        .unwrap();
+        (anchor, update.undo)
+    }
+
+    fn undo(tab: &mut Tab, (anchor, mut operation): (Anchor, transaction::Undo)) {
+        let old = operation.apply(&GO).unwrap();
+        install_rows(tab, &old, false, None, None, Some(&anchor)).unwrap();
+    }
+
+    #[test]
+    fn f4_tracks_the_edited_member_across_sort_changes_and_repeated_unicode_saves() {
+        let (_temp, mut tab) = fixture();
+        tab.sort = Sort::Size;
+        focus(&mut tab, "мой файл.txt");
+        tab.mark_row(tab.cursor.unwrap());
+        let path = tab.current_entry().unwrap().path.clone();
+        let first = commit(
+            &mut tab,
+            Change::Edit {
+                path,
+                bytes: vec![0; 7],
+            },
+        );
+        assert_eq!(tab.current_entry().unwrap().size, 7);
+        assert_eq!(tab.counts.selected_bytes, 7);
+        let path = tab.current_entry().unwrap().path.clone();
+        let second = commit(
+            &mut tab,
+            Change::Edit {
+                path,
+                bytes: vec![],
+            },
+        );
+        assert_eq!(tab.current_entry().unwrap().size, 0);
+        undo(&mut tab, second);
+        undo(&mut tab, first);
+        assert_eq!(tab.current_entry().unwrap().size, 4);
+        assert_eq!(tab.counts.selected_bytes, 4);
+    }
+
+    #[test]
+    fn mkdir_rename_and_undo_follow_the_name_but_respect_a_new_cursor() {
+        let (_temp, mut tab) = fixture();
+        focus(&mut tab, "b");
+        let created = commit(&mut tab, Change::Mkdir("new".into()));
+        assert_eq!(tab.current_entry().unwrap().name, "new");
+        undo(&mut tab, created);
+        assert_eq!(tab.current_entry().unwrap().name, "b");
+        tab.mark_row(tab.cursor.unwrap());
+        let renamed = commit(
+            &mut tab,
+            Change::Rename {
+                from: "b".into(),
+                to: "z".into(),
+            },
+        );
+        assert_eq!(tab.current_entry().unwrap().name, "z");
+        assert!(tab.selection.contains(Path::new("z")));
+        focus(&mut tab, "a");
+        undo(&mut tab, renamed);
+        assert_eq!(tab.current_entry().unwrap().name, "a");
+        assert!(tab.selection.contains(Path::new("b")));
+    }
+
+    #[test]
+    fn removed_or_moved_member_falls_back_to_neighbour_then_undo_returns_to_it() {
+        for change in [
+            Change::Remove(vec!["b".into()]),
+            Change::Move {
+                paths: vec!["b".into()],
+                directory: "folder".into(),
+            },
+        ] {
+            let (_temp, mut tab) = fixture();
+            focus(&mut tab, "a");
+            tab.mark_row(tab.cursor.unwrap());
+            focus(&mut tab, "b");
+            let op = commit(&mut tab, change);
+            assert_eq!(tab.current_entry().unwrap().name, "c");
+            assert!(tab.selection.contains(Path::new("a")));
+            undo(&mut tab, op);
+            assert_eq!(tab.current_entry().unwrap().name, "b");
+        }
+    }
+
+    #[test]
+    fn hidden_rename_never_leaves_an_invisible_destructive_mark() {
+        let (_temp, mut tab) = fixture();
+        focus(&mut tab, "b");
+        tab.mark_row(tab.cursor.unwrap());
+        let _updated = commit(
+            &mut tab,
+            Change::Rename {
+                from: "b".into(),
+                to: ".hidden".into(),
+            },
+        );
+        assert!(tab.selection.is_empty());
+        assert_eq!(tab.counts.selected_bytes, 0);
+        assert_eq!(tab.current_entry().unwrap().name, "c");
+    }
 
     #[test]
     fn archive_entry_names_are_single_components() {

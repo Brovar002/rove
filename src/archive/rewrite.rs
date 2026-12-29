@@ -61,6 +61,24 @@ fn reader_key(path: &Path) -> PathBuf {
     crate::platform::fs::normalized_name(path.to_str().expect("validated UTF-8 ZIP name")).into()
 }
 
+impl Archive {
+    /// UTF-8 headers rewritten by Rove can acquire a different Unicode
+    /// spelling in libarchive. Prefer the actual indexed path when available.
+    pub(crate) fn resolve_member(&self, path: &Path) -> Option<&Path> {
+        self.index
+            .members
+            .get_key_value(path)
+            .or_else(|| {
+                let name = path.to_str()?;
+                if name.is_ascii() {
+                    return None;
+                }
+                self.index.members.get_key_value(&reader_key(path))
+            })
+            .map(|(key, _)| key.as_path())
+    }
+}
+
 fn checked_path(path: &Path) -> io::Result<()> {
     let raw = path
         .to_str()

@@ -413,6 +413,9 @@ impl FileEditor {
                 match result {
                     Ok((snapshot, update)) => {
                         if let (Some(zip), Some(result)) = (&mut this.zip, update) {
+                            if let Some(path) = result.archive.resolve_member(&zip.member) {
+                                zip.member = path.to_owned();
+                            }
                             zip.archive = result.archive.clone();
                             this.zip_update = Some(result);
                         }

@@ -75,7 +75,7 @@ fn command(file: &File, path: &Path, action: &Action<'_>) -> io::Result<Command>
     if fd < 3 {
         return Err(unsupported());
     }
-    let mut command = Command::new(helper()?);
+    let mut command = unix::decoder_command(helper()?, 768 * 1024 * 1024, None);
     command
         .current_dir("/")
         .env_clear()
@@ -120,16 +120,6 @@ fn command(file: &File, path: &Path, action: &Action<'_>) -> io::Result<Command>
         command.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let ram = libc::rlimit {
-                    rlim_cur: 768 * 1024 * 1024,
-                    rlim_max: 768 * 1024 * 1024,
-                };
-                if libc::setrlimit(libc::RLIMIT_AS, &ram) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
             }
             Ok(())
         });

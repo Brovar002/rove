@@ -241,3 +241,22 @@ fn binary_invalid_utf8_symlinks_and_excessive_text_are_rejected() {
     assert!(Model::load(&pair, true, &GO).is_err());
     assert_eq!(fs::read(file).unwrap(), b"destination");
 }
+
+#[test]
+fn refresh_and_undo_follow_the_original_block_even_when_the_count_changes() {
+    let (_f, pair) = fixture(
+        [b"first\nsame\none\ntwo\nend\n", b"old\nsame\nthree\nend\n"],
+        [false, false],
+    );
+    let before = Model::load(&pair, true, &GO).unwrap();
+    let merged = before.apply(&pair, 1, 1, false, &GO).unwrap();
+    let undo = merged.undo.as_ref().unwrap();
+    assert_eq!(undo.original, 2..3);
+    assert_eq!(undo.written, 2..4);
+    assert_eq!(merged.diff.changes.len(), 1);
+    let restored = merged.apply(&pair, 0, 1, true, &GO).unwrap();
+    assert_eq!(restored.diff.nearest(undo.row), 1);
+    assert_eq!(restored.diff.nearest(usize::MAX), 1);
+    assert_eq!(restored.diff.nearest(0), 0);
+    assert_eq!(Diff::compare(["", ""], &GO).unwrap().nearest(9), 0);
+}

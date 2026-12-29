@@ -6,7 +6,7 @@ mod pdf;
 mod tests;
 
 use crate::{
-    app::Rove,
+    app::{Command, Rove},
     files::{self, FileEntry},
     icons::{Icon, file_icon},
     kit::{glyph, key},
@@ -37,6 +37,23 @@ pub(crate) struct Peek {
     selected: Option<FileEntry>,
     content: Option<Content>,
     pending: Option<Pending>,
+}
+
+// Do not queue blocking image decoders, PDF processes or archive scans on
+// the shared executor. Only the newest selection waits, on the UI executor.
+static HEAVY_PREVIEW: AtomicBool = AtomicBool::new(false);
+struct Permit<'a>(&'a AtomicBool);
+impl<'a> Permit<'a> {
+    fn acquire(slot: &'a AtomicBool) -> Option<Self> {
+        slot.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(slot))
+    }
+}
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct Pending {
@@ -96,6 +113,12 @@ impl Rove {
             self.peek = Peek::default();
             return;
         }
+        // A full-screen viewer or editor can otherwise decode the same large
+        // image twice and keep the hidden thumbnail in the GPU atlas.
+        if self.viewer.is_some() || self.editor.is_some() || (self.ai_visible && self.ai_expanded) {
+            self.peek.invalidate();
+            return;
+        }
         let hidden = self.show_hidden;
         let owner = (tab.id, tab.revision, hidden);
         let current = tab.current_entry().filter(|_| tab.error.is_none());
@@ -122,11 +145,27 @@ impl Rove {
         let token = cancel.clone();
         let task = cx.spawn(async move |view, cx| {
             Timer::after(Duration::from_millis(85)).await;
+            let permit = if load::expensive(&entry, archive.is_some()) {
+                loop {
+                    if token.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(permit) = Permit::acquire(&HEAVY_PREVIEW) {
+                        break Some(permit);
+                    }
+                    Timer::after(Duration::from_millis(16)).await;
+                }
+            } else {
+                None
+            };
             let source = entry.clone();
             let worker = token.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { load::read(&source, archive.as_ref(), hidden, hit, &worker) })
+                .spawn(async move {
+                    let _permit = permit;
+                    load::read(&source, archive.as_ref(), hidden, hit, &worker)
+                })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 if !this.peek.matches(owner, Some(&entry))
@@ -271,9 +310,15 @@ impl Rove {
                             .gap_2()
                             .hover(|s| s.bg(rgb(SOFT)))
                             .cursor_pointer()
-                            .child(key(hotkey!(control, "Q")))
+                            .child(key(self
+                                .places
+                                .shortcuts
+                                .hint(Command::SideView, hotkey!(control, "Q"))))
                             .child(glyph(Icon::Close, DETAIL))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_peek(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_peek(cx);
+                                this.focus.focus(window);
+                            })),
                     ),
             )
             .child(
@@ -350,5 +395,27 @@ impl Rove {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Keep validation and deallocation outside the measured interval.
+#[cfg(test)]
+pub(crate) fn benchmark_read(entry: &FileEntry) -> impl FnOnce() {
+    let preview = load::read(entry, None, false, None, &AtomicBool::new(false)).unwrap();
+    let kind = entry.kind;
+    move || match preview {
+        load::Preview::Listing(list) => {
+            assert_eq!(kind, files::FileKind::Archive);
+            assert!(list.more && list.packed);
+            assert_eq!(list.rows.len(), 128);
+        }
+        load::Preview::Page(page, pdf) => {
+            assert!(!pdf);
+            match kind {
+                files::FileKind::Image => assert!(!page.pixels().is_empty()),
+                files::FileKind::Archive => panic!("expected a listing"),
+                _ => assert!(!page.summary().is_empty()),
+            }
+        }
     }
 }

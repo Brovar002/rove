@@ -2,6 +2,7 @@
 //! batch. Never serialize Trash locations or keep open file descriptors here.
 use crate::app::Rove;
 use crate::operations::journal::{Batch, MAX_ACTIONS, Report};
+use crate::panel_tools::ZipPositions;
 use gpui::{Context, Window};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,13 @@ use std::sync::{
 
 // Group transactions retain their own rollback logic. In particular a
 // two-name swap cannot be undone by independent filesystem renames.
+struct ZipUndo {
+    operation: crate::archive::transaction::Undo,
+    positions: ZipPositions,
+}
+
 enum Entry {
-    Zip(Option<Box<crate::archive::transaction::Undo>>),
+    Zip(Option<Box<ZipUndo>>),
     Files(Batch, Option<PathBuf>),
     Rename(crate::bulk::Undo),
     Organize(crate::organize::Undo),
@@ -98,8 +104,15 @@ impl History {
         Ok(())
     }
 
-    pub(crate) fn zip(&mut self, undo: crate::archive::transaction::Undo) {
-        self.record(Entry::Zip(Some(Box::new(undo))));
+    pub(crate) fn zip(
+        &mut self,
+        operation: crate::archive::transaction::Undo,
+        positions: ZipPositions,
+    ) {
+        self.record(Entry::Zip(Some(Box::new(ZipUndo {
+            operation,
+            positions,
+        }))));
     }
 
     pub fn renamed(&mut self, undo: crate::bulk::Undo) {
@@ -126,7 +139,7 @@ impl History {
     // Ctrl+Z in an archive must never reverse an unrelated local job.
     pub(crate) fn for_archive(&self, path: &Path) -> bool {
         match self.stack.back() {
-            Some(Entry::Zip(Some(undo))) => undo.path() == path,
+            Some(Entry::Zip(Some(undo))) => undo.operation.path() == path,
             Some(Entry::Files(_, Some(origin))) => origin == path,
             _ => false,
         }
@@ -168,15 +181,16 @@ impl Rove {
         self.focus.focus(window);
         let work = cx.background_executor().spawn(async move {
             let (report, restored) = if let Entry::Zip(Some(undo)) = &mut batch {
-                match undo.apply(&cancel) {
+                match undo.operation.apply(&cancel) {
                     Ok(archive) => {
+                        let positions = std::mem::take(&mut undo.positions);
                         batch = Entry::Zip(None);
                         (
                             Report {
                                 count: 1,
                                 ..Default::default()
                             },
-                            Some(archive),
+                            Some((archive, positions)),
                         )
                     }
                     Err(e) => (
@@ -201,8 +215,8 @@ impl Rove {
                 if this.quitting {
                     return;
                 }
-                if let Some(archive) = restored {
-                    this.install_zip(archive, cx);
+                if let Some((archive, positions)) = restored {
+                    this.install_zip(archive, positions, cx);
                 }
                 if report.moved.is_empty() {
                     this.invalidate_results(&[]);

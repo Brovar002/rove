@@ -13,18 +13,24 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_ROWS: usize = 128;
 const MAX_MEMBER: u64 = 32 * 1024 * 1024;
 const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
 
-// Limit concurrent full-frame decodes during fast navigation. A stale
-// request that waited for a decoder checks its token again before reading.
-static DECODER: Mutex<()> = Mutex::new(());
+fn pdf_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+pub(super) fn expensive(entry: &FileEntry, archived: bool) -> bool {
+    archived
+        || (!entry.is_dir
+            && (entry.kind == files::FileKind::Image
+                || pdf_path(&entry.path)
+                || archive::supports(&entry.path)))
+}
 
 pub(super) enum Preview {
     Page(CompactPage, bool),
@@ -37,7 +43,7 @@ pub(super) struct Listing {
 }
 
 fn indexed(index: &Archive, subdir: &Path, hidden: bool) -> Preview {
-    let mut rows = index.entries(subdir, hidden);
+    let mut rows = index.entries_limited(subdir, hidden, MAX_ROWS + 1);
     let more = rows.len() > MAX_ROWS;
     rows.truncate(MAX_ROWS);
     Preview::Listing(Listing {
@@ -125,9 +131,21 @@ pub(super) fn read(
     if entry.is_symlink {
         return Err(io::Error::other(tr::preview::SYMBOLIC_LINK.get()));
     }
+    // Opening a device can have side effects even with O_NONBLOCK.
+    // Reject known special files before open, and recheck the descriptor below.
+    if entry.mode.is_some_and(|mode| {
+        let kind: libc::mode_t = mode.get() as _;
+        !matches!(kind & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
+    }) {
+        return Err(io::Error::other(tr::viewer::UNSUPPORTED_FILE_TYPE.get()));
+    }
     let temporary;
     let path = if let Some(index) = archive {
         if entry.is_dir {
+            if !index.has_directory(&entry.path) {
+                return Err(changed());
+            }
+            index.check_current()?;
             return Ok(indexed(index, &entry.path, hidden));
         }
         if entry.size > MAX_MEMBER {
@@ -152,6 +170,9 @@ pub(super) fn read(
         )
         .open(path)?;
     let meta = file.metadata()?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(io::Error::other(tr::viewer::UNSUPPORTED_FILE_TYPE.get()));
+    }
     if entry
         .identity
         .is_some_and(|id| id != (meta.dev(), meta.ino()))
@@ -172,16 +193,11 @@ pub(super) fn read(
         }
         let index = Archive::open(path, cancel)?;
         indexed(&index, Path::new(""), hidden)
-    } else if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-    {
+    } else if pdf_path(path) {
         Preview::Page(pdf::first_page(file, cancel)?, true)
     } else {
-        let _guard = (entry.kind == files::FileKind::Image)
-            .then(|| DECODER.lock().unwrap_or_else(|e| e.into_inner()));
         check(cancel)?;
-        Preview::Page(CompactPage::read(path, file, &meta, hit)?, false)
+        Preview::Page(CompactPage::read(path, file, &meta, hit, cancel)?, false)
     };
     check(cancel)?;
     if !unchanged(&meta, &std::fs::symlink_metadata(path)?) {

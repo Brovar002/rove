@@ -204,6 +204,18 @@ impl Diff {
         })
     }
 
+    // A refresh may introduce changes above the current block. Preserve
+    // its location instead of its ordinal number in the old comparison.
+    pub fn nearest(&self, row: usize) -> usize {
+        let i = self.changes.partition_point(|change| change.start < row);
+        match (i.checked_sub(1), self.changes.get(i)) {
+            (None, _) => 0,
+            (Some(prev), None) => prev,
+            (Some(prev), Some(next)) if row - self.changes[prev].start < next.start - row => prev,
+            _ => i,
+        }
+    }
+
     pub fn count(&self, side: usize) -> usize {
         self.offsets[side].len() - 1
     }
@@ -233,6 +245,9 @@ impl Diff {
 #[derive(Clone)]
 pub(super) struct Undo {
     pub target: usize,
+    pub row: usize,
+    pub written: Range<usize>,
+    pub original: Range<usize>,
     text: Arc<str>,
 }
 
@@ -307,9 +322,17 @@ impl Model {
         check(cancel)?;
         docs[to] = self.docs[to].save_comparison(&pair[to].entry.path, replacement)?;
         let backup = docs[to].backup().map(|path| pair[to].location(path));
-        let undo = (!undo).then_some(Undo {
-            target: to,
-            text: previous,
+        let undo = (!undo).then(|| {
+            let block = &self.diff.changes[change];
+            let original = block.lines[to].clone();
+            let written = original.start..original.start + block.lines[1 - to].len();
+            Undo {
+                target: to,
+                row: block.start,
+                written,
+                original,
+                text: previous,
+            }
         });
         Ok(Self {
             docs,

@@ -1974,11 +1974,12 @@
     "backup": "Server backup"
   },
   "quick_view": {
+    "unsupported_image": "No thumbnail available. Open the viewer to inspect this file.",
     "first_page": "PDF · first page",
     "pdf_tool": "Install poppler-utils for PDF previews.",
     "pdf_failed": "Unable to preview this PDF. It may be damaged or password-protected.",
     "pdf_timeout": "PDF preview timed out.",
-    "large": "Too large for quick view. Use F3 to inspect this file.",
+    "large": "This file exceeds the quick view size limit.",
     "archive": "Archive contents",
     "empty": "No visible entries in this archive.",
     "items": "Items · %{count}",

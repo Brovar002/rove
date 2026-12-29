@@ -100,13 +100,17 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 pub(super) fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    stored_zip(entries, true)
+}
+
+fn stored_zip(entries: &[(&str, &[u8])], utf8: bool) -> Vec<u8> {
     let mut result = Vec::new();
     let mut central = Vec::new();
     for (name, content) in entries {
         let mut record = vec![0; 30];
         record[..4].copy_from_slice(b"PK\x03\x04");
         record[4] = 20;
-        record[7] = 8;
+        record[7] = if utf8 { 8 } else { 0 };
         record[14..18].copy_from_slice(&crc32(content).to_le_bytes());
         record[18..22].copy_from_slice(&(content.len() as u32).to_le_bytes());
         record[22..26].copy_from_slice(&(content.len() as u32).to_le_bytes());
@@ -273,4 +277,63 @@ fn corrupt_payload_cannot_escape_or_publish_and_cleanup_checks_ownership() {
     assert!(path.is_symlink());
     assert!(src.exists());
     fs::remove_file(path).unwrap();
+}
+
+impl Archive {
+    pub(crate) fn zip_fixture(path: &Path, entries: &[(&str, &[u8])]) -> Self {
+        // Info-ZIP can store UTF-8 bytes without setting bit 11. macOS
+        // decomposes the same name once the editor adds that flag.
+        fs::write(path, stored_zip(entries, false)).unwrap();
+        Self::open(path, &GO).unwrap()
+    }
+}
+
+#[test]
+fn large_zip_reads_the_last_member_and_refuses_a_truncated_directory() {
+    let temp = Extraction::new().unwrap();
+    let path = temp.root().join("many.zip");
+    let names: Vec<_> = (0..4096).map(|i| format!("dir/{i:05}.txt")).collect();
+    let entries: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), name.as_bytes()))
+        .collect();
+    let archive = Archive::zip_fixture(&path, &entries);
+    assert_eq!(
+        archive.entries(Path::new("dir"), false).len(),
+        entries.len()
+    );
+    let last = names.last().unwrap();
+    let out = archive.materialize(&[last.into()], &GO).unwrap();
+    assert_eq!(fs::read(&out.paths[0]).unwrap(), last.as_bytes());
+    let length = fs::metadata(&path).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(length - 1)
+        .unwrap();
+    assert!(Archive::open(&path, &GO).is_err());
+    assert!(archive.materialize(&[last.into()], &GO).is_err());
+}
+
+#[test]
+fn invalid_offsets_and_split_archives_are_rejected_before_publication() {
+    let temp = Extraction::new().unwrap();
+    let path = temp.root().join("broken.zip");
+    let valid = zip(&[("a", b"first"), ("b", b"second")]);
+    let central = valid.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let end = valid.len() - 22;
+    for (at, value) in [
+        (central + 42, u32::MAX),
+        (central + 20, u32::MAX),
+        (end + 4, 1),
+        (end + 12, u32::MAX),
+        (end + 16, u32::MAX),
+    ] {
+        let mut bytes = valid.clone();
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert!(Archive::open(&path, &GO).is_err(), "offset {at}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
 }

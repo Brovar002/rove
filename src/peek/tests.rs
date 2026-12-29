@@ -179,5 +179,130 @@ fn archive_members_use_their_index_and_never_resolve_as_local_files() {
     };
     assert_eq!(page.summary(), "UTF-8");
     fs::write(zip, b"changed").unwrap();
+    assert!(load::read(&list.rows[0], Some(&index), false, None, &GO).is_err());
     assert!(load::read(&folder.rows[0], Some(&index), false, None, &GO).is_err());
+}
+
+#[test]
+fn archive_limits_count_visible_rows_and_report_only_actual_truncation() {
+    let temp = Extraction::new().unwrap();
+    let root = temp.root();
+    let zip = root.join("exact.zip");
+    let mut names = vec![".first".to_owned(), ".second".to_owned()];
+    names.extend((0..128).map(|i| format!("file-{i:03}.txt")));
+    for name in &names {
+        fs::write(root.join(name), b"x").unwrap();
+    }
+    assert!(
+        std::process::Command::new("/usr/bin/zip")
+            .current_dir(root)
+            .env_clear()
+            .args(["-q", "exact.zip"])
+            .args(&names)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let item = row(&zip);
+    let list = |hidden| match load::read(&item, None, hidden, None, &GO).unwrap() {
+        Preview::Listing(rows) => rows,
+        _ => panic!(),
+    };
+    let visible = list(false);
+    assert_eq!(visible.rows.len(), 128);
+    assert!(!visible.more);
+    assert!(visible.rows.iter().all(|e| !e.name.starts_with('.')));
+    let all = list(true);
+    assert_eq!(all.rows.len(), 128);
+    assert!(all.more && all.rows.iter().any(|e| e.name.starts_with('.')));
+    let index = Archive::open(&zip, &GO).unwrap();
+    assert_eq!(index.entries_limited(Path::new(""), false, 1).len(), 1);
+    assert!(index.entries_limited(Path::new(""), true, 0).is_empty());
+}
+
+#[test]
+fn a_slow_decoder_does_not_hold_up_text_and_releases_its_permit_on_drop() {
+    let slot = AtomicBool::new(false);
+    let current = super::Permit::acquire(&slot).unwrap();
+    assert!(super::Permit::acquire(&slot).is_none());
+    drop(current);
+    assert!(super::Permit::acquire(&slot).is_some());
+    let temp = Extraction::new().unwrap();
+    for (name, expensive) in [
+        ("sample.txt", false),
+        ("photo.PNG", true),
+        ("scan.PdF", true),
+        ("data.zip", true),
+    ] {
+        let path = temp.root().join(name);
+        fs::write(&path, "text").unwrap();
+        let item = row(&path);
+        assert_eq!(load::expensive(&item, false), expensive);
+        assert!(load::expensive(&item, true));
+        if !expensive {
+            assert!(load::read(&item, None, false, None, &GO).is_ok());
+        }
+    }
+}
+
+#[test]
+fn unsupported_photos_get_a_hint_while_svg_source_is_still_readable() {
+    let temp = Extraction::new().unwrap();
+    let photo = temp.root().join("photo.heic");
+    fs::write(&photo, b"\x00unsupported").unwrap();
+    let error = load::read(&row(&photo), None, false, None, &GO)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        crate::tr::quick_view::UNSUPPORTED_IMAGE.get()
+    );
+    let svg = temp.root().join("vector.SVG");
+    fs::write(&svg, b"<svg/>").unwrap();
+    let Preview::Page(page, false) = load::read(&row(&svg), None, false, None, &GO).unwrap() else {
+        panic!()
+    };
+    assert_eq!(page.summary(), "UTF-8");
+    let file = fs::File::open(&photo).unwrap();
+    let meta = file.metadata().unwrap();
+    let stop = AtomicBool::new(true);
+    let error = crate::viewer::CompactPage::read(Path::new("image.png"), file, &meta, None, &stop)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn an_oversized_archive_is_not_indexed_and_a_large_text_file_is_paged() {
+    let temp = Extraction::new().unwrap();
+    let path = temp.root().join("large.zip");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(128 * 1024 * 1024 + 1)
+        .unwrap();
+    let error = load::read(&row(&path), None, false, None, &GO)
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), crate::tr::quick_view::LARGE.get());
+    let text = temp.root().join("large.txt");
+    fs::rename(&path, &text).unwrap();
+    assert!(matches!(
+        load::read(&row(&text), None, false, None, &GO),
+        Ok(Preview::Page(_, false))
+    ));
+}
+
+#[test]
+fn a_listed_device_is_rejected_before_trying_to_open_it() {
+    let temp = Extraction::new().unwrap();
+    let path = temp.root().join("entry");
+    fs::write(&path, "test").unwrap();
+    let mut entry = row(&path);
+    fs::remove_file(path).unwrap();
+    entry.mode = std::num::NonZeroU16::new(0o020600);
+    let error = load::read(&entry, None, false, None, &GO).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        crate::tr::viewer::UNSUPPORTED_FILE_TYPE.get()
+    );
 }

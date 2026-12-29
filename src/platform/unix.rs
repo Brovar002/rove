@@ -17,6 +17,61 @@ pub(crate) fn find_executable(path: &OsStr, name: &str) -> Option<PathBuf> {
         })
 }
 
+/// Run an absolute, system-provided decoder with bounded resources.
+/// On Linux the forked GUI (or an instruction translator such as Rosetta)
+/// can already exceed a decoder's address-space budget. Let a small, native
+/// process apply the limits immediately before exec when util-linux is present.
+/// prlimit replaces itself, preserving the PID, process group and open pipes.
+pub(crate) fn decoder_command(
+    program: &std::path::Path,
+    address_space: u64,
+    output_limit: Option<u64>,
+) -> Command {
+    debug_assert!(program.is_absolute());
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/usr/bin/prlimit").is_file() {
+        let mut command = Command::new("/usr/bin/prlimit");
+        command.arg(format!("--as={address_space}"));
+        if let Some(size) = output_limit {
+            command.arg(format!("--fsize={size}"));
+        }
+        command.arg("--").arg(program);
+        return command;
+    }
+
+    // macOS uses the file-size guard only. Minimal Linux installations
+    // without prlimit still enforce both guards directly in the child.
+    let mut command = Command::new(program);
+    #[cfg(target_os = "macos")]
+    let _ = address_space;
+    // SAFETY: only setrlimit and errno access occur in the child after fork.
+    unsafe {
+        command.pre_exec(move || {
+            if let Some(size) = output_limit {
+                let disk = libc::rlimit {
+                    rlim_cur: size,
+                    rlim_max: size,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &disk) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let ram = libc::rlimit {
+                    rlim_cur: address_space,
+                    rlim_max: address_space,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &ram) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
 /// Spawn a protocol client in its own group with pipes for all three streams.
 /// GPUI worker threads can block SIGCHLD and SIGTERM. A child inheriting that
 /// mask can miss exits from its helpers even after exec.
@@ -95,6 +150,43 @@ mod tests {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decoder_inherits_hard_and_soft_limits_without_changing_parent() {
+        let limits = |source: &str, name: &str| {
+            let line = source.lines().find_map(|s| s.strip_prefix(name)).unwrap();
+            line.split_whitespace()
+                .take(2)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let parent = std::fs::read_to_string("/proc/self/limits").unwrap();
+        let size = "Max file size";
+        let ram = "Max address space";
+        for disk in [None, Some(10 * 1024 * 1024)] {
+            let output = decoder_command(
+                std::path::Path::new("/usr/bin/cat"),
+                512 * 1024 * 1024,
+                disk,
+            )
+            .env_clear()
+            .arg("/proc/self/limits")
+            .output()
+            .unwrap();
+            assert!(output.status.success());
+            let child = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(limits(&child, ram), ["536870912", "536870912"]);
+            if disk.is_some() {
+                assert_eq!(limits(&child, size), ["10485760", "10485760"]);
+            } else {
+                assert_eq!(limits(&child, size), limits(&parent, size));
+            }
+        }
+        let current = std::fs::read_to_string("/proc/self/limits").unwrap();
+        assert_eq!(limits(&parent, size), limits(&current, size));
+        assert_eq!(limits(&parent, ram), limits(&current, ram));
+    }
 
     #[test]
     fn nonblocking_keeps_the_other_end_blocking() {

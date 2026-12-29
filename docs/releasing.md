@@ -71,8 +71,8 @@ The [macOS workflow](../.github/workflows/macos.yml) calls Rust lint once per ru
 | Manual Rust lint run | Check Rust formatting and run Clippy |
 | Manual macOS run | Verify and retain an ad hoc preview for 14 days |
 | Manual Linux run | Test both Linux archives in X11 and Wayland and retain the previews for 14 days |
-| Push a matching prerelease tag such as `v0.3.0-alpha` | Verify all three builds, sign and notarize the DMG and publish one GitHub prerelease |
-| Push a matching stable tag such as `v0.3.0` | Verify all three builds, sign and notarize the DMG and publish one stable GitHub Release |
+| Push a matching prerelease tag such as `v0.4.0-alpha` | Verify all three builds, sign and notarize the DMG and publish one GitHub prerelease |
+| Push a matching stable tag such as `v0.4.0` | Verify all three builds, sign and notarize the DMG and publish one stable GitHub Release |
 
 **Configure the [macos-release environment](signing.md) before pushing a version tag.** Only a tag push triggers signing and publication. Use a manual run to preview the layout first. The tag must be `v` followed by the exact Cargo version. Tags with a prerelease suffix do not replace the latest stable release.
 

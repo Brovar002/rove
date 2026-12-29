@@ -6,12 +6,12 @@ Rove uses the same Rust application and GPUI interface on Linux and macOS. This 
 
 ## Run a preview archive
 
-Use `x86_64` for Intel and AMD PCs or `aarch64` for 64-bit ARM. Check your machine with `uname -m`. Install the runtime packages for your distribution first. The following example uses Debian 12 and the x86-64 archive name for 0.3.0-alpha. Use the version and architecture of your download.
+Use `x86_64` for Intel and AMD PCs or `aarch64` for 64-bit ARM. Check your machine with `uname -m`. Install the runtime packages for your distribution first. The following example uses Debian 12 and the x86-64 archive name for 0.4.0-alpha. Use the version and architecture of your download.
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf Rove-0.3.0-alpha-linux-x86_64.tar.gz
-./Rove-0.3.0-alpha-linux-x86_64/bin/rove "$HOME" "$HOME/Downloads"
+tar -xzf Rove-0.4.0-alpha-linux-x86_64.tar.gz
+./Rove-0.4.0-alpha-linux-x86_64/bin/rove "$HOME" "$HOME/Downloads"
 ```
 
 Keep `share/` beside `bin/`. Rove verifies the bundled Git exclusions before invoking Git. The Linux preview targets **glibc 2.36 or later** on both architectures. Check with `getconf GNU_LIBC_VERSION`. Rove also needs a desktop session, the shared libraries below and a working Vulkan driver. On older distributions, build locally against the installed system libraries.
@@ -34,6 +34,7 @@ On Wayland, Rove offers file paths from its own window to keep the keyboard focu
 
 - Install `poppler-utils` for [first-page PDF previews](guide.md#preview-and-viewer) with `Ctrl+Q`. Rove runs `/usr/bin/pdftoppm` locally.
 - For [password-protected 7z and RAR files](guide.md#archives), install 7-Zip (Debian package `7zip`). Rove checks `/usr/bin/7zz` and then `/usr/bin/7z`. RAR support depends on the codecs in your distribution's build. Regular archive browsing uses libarchive.
+- When available, Rove uses `/usr/bin/prlimit` from util-linux to limit decoder memory before running Poppler or 7-Zip. Otherwise the child process applies the same limits directly.
 
 ## Build and install
 

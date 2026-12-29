@@ -1,5 +1,56 @@
 # Performance and reliability
 
+## 0.4.0-alpha · Archives, comparison and quick view
+
+These local measurements used the release profile with Rust 1.101.0 on an Apple Silicon Mac. Both Linux builds ran in Debian 12 on that Mac. ARM64 used a virtual machine, and x86-64 also used CPU emulation. The Linux GUI used Xvfb with Mesa llvmpipe for software rendering. Treat the results as repeatable workloads for a given environment. They do not predict frame rates on Linux hardware with a GPU.
+
+### File operations
+
+Each cell gives **median elapsed ms / median CPU ms / peak RSS MiB**. The [file tools benchmark](../src/file_tools_bench.rs) runs each workload in a separate process with one warm-up and nine timed passes. CPU time includes user and system time. Peak resident memory covers the test process including its warm-up. Input generation runs separately. The timers exclude drawing, the 85 ms preview delay, result validation and cleanup.
+
+| Workload | macOS ARM64 | Debian ARM64 | Debian x86-64, emulated |
+| --- | ---: | ---: | ---: |
+| Open ZIP and prepare 25,000 rows | 129.09 / 128.90 / 31.70 | 89.85 / 89.32 / 23.25 | 113.06 / 113.03 / 28.62 |
+| Preview ZIP root | 127.15 / 126.81 / 27.16 | 87.46 / 87.36 / 20.93 | 108.64 / 108.64 / 25.72 |
+| Compare 60,000-line text files | 16.18 / 16.14 / 37.78 | 18.04 / 17.91 / 29.21 | 24.43 / 24.44 / 34.00 |
+| Preview text | 0.18 / 0.18 / 8.03 | 0.17 / 0.17 / 8.46 | 0.20 / 0.20 / 12.89 |
+| Preview PNG | 64.02 / 63.97 / 45.86 | 65.97 / 65.97 / 46.13 | 120.06 / 119.94 / 50.88 |
+
+The ZIP contains 25,000 stored entries of eight bytes each. Preview still validates and indexes the archive. It prepares only the first 128 visible entries and one lookahead row, which saves memory but leaves indexing as the dominant cost. Previewing a folder inside an open archive reuses its index.
+
+Each text file contains 3,840,000 bytes and 60,000 lines. The comparison reads both files and finds 300 separate substitutions. Text preview reads the first page. The 3072 × 2048 PNG is synthetic. The image measurement includes decoding and thumbnail creation.
+
+A separate directory test scanned 100,000 empty files in 110.01 ms on macOS, 66.95 ms on ARM64 Linux and 67.19 ms on emulated x86-64 Linux. Each is one pass. The test also checks that a refresh preserves the marked file and cursor through a size sort and filtering.
+
+```sh
+cargo test --locked --release --bin rove file_tools_bench:: -- --ignored --nocapture --test-threads=1
+ROVE_BENCH_ENTRIES=100000 cargo test --locked --release --bin rove directory_throughput -- --ignored --nocapture
+```
+
+### Window and memory checks
+
+One run per platform used 10,000 files on the left and 40 on the right, 120 programmatic scroll steps, a 15-second idle sample, 60 batches of changes across both panes and a second 15-second idle sample. The interval measures callbacks, including scheduling delays. CPU percentages refer to one logical core. RSS is sampled at the ends of the idle periods. Other test jobs ran concurrently.
+
+| Environment | Ready (ms) | Frame interval median / p95 (ms) | CPU idle / changing (%) | RSS before / after (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64 | 599 | 8.3 / 9.3 | 2.21 / 7.73 | 107.8 / 101.7 |
+| Debian ARM64 | 776 | 63.7 / 66.3 | 0.20 / 32.27 | 169.4 / 200.8 |
+| Debian x86-64, emulated | 2292 | 79.8 / 95.7 | 1.20 / 60.11 | 246.9 / 261.0 |
+
+In three additional Mac launches without the change burst, the median time to the first callback after both listings were ready was 228 ms. Median idle CPU was 0.62% and median RSS was 105.8 MiB. System caches remained warm. The macOS `leaks` tool reported 11 allocations totalling 416 bytes both before and after the burst. Their origin remains unresolved. The increase in Linux RSS after one burst alone cannot establish sustained growth.
+
+```sh
+python3 scripts/measure-macos.py --entries 10000 --frames 120 --blocks 1 --runs 1 --leaks
+python3 scripts/measure-macos.py --entries 10000 --frames 120 --blocks 0 --runs 3
+python3 scripts/measure-linux.py --binary /path/to/bin/rove --display x11 --entries 10000 --frames 120 --blocks 1 --runs 1
+```
+
+### Regression coverage
+
+- The desktop checks on X11 and Wayland reopen a ZIP member with F4, save twice and undo twice. The final archive must match the initial bytes. Separate tests cover Unicode normalization on macOS, changed sort order, hidden marks, cancellation and damaged ZIP directories.
+- In an isolated SFTP session against a Raspberry Pi, Rove compared two small text files, copied one block in each direction and undid both writes. A separate write of the same size made the earlier comparison stale. Both copy directions refused the stale input. The test verified backup contents and removal of the temporary directory.
+- A PDF regression under x86-64 emulation exposed an address-space limit applied before the translator had finished starting the child. On Linux, Rove now uses the system `prlimit` when available. The limit test checks the child and parent separately. The PDF test passed 20 consecutive times with the standard test stack.
+
 ## 0.2.0-alpha · Large folders
 
 The [reader](../src/files.rs) requests metadata in batches on macOS and looks up individual names relative to an open directory on Linux. If native enumeration fails on an unsupported filesystem, Rove restarts the scan with the portable reader. Changing folders cancels obsolete reads. For local folders with at least 32,768 items, interactive sorting, filtering and preparation of refreshed rows can run off the UI thread. A result must still match the tab, revision, entry snapshot and current query to be displayed.

@@ -73,6 +73,7 @@ pub(crate) struct FileDiff {
     review: Option<Pending>,
     scroll: UniformListScrollHandle,
     offset: usize,
+    follow_change: bool,
     issue: Option<String>,
     just_saved: bool,
     cancel: Arc<AtomicBool>,
@@ -105,6 +106,7 @@ impl FileDiff {
                 issue: None,
                 just_saved: false,
                 offset: 0,
+                follow_change: false,
                 cancel: Default::default(),
             };
             view.load(true, cx);
@@ -133,6 +135,11 @@ impl FileDiff {
         }
         self.cancel();
         self.cancel = Default::default();
+        let anchor = self
+            .model
+            .as_ref()
+            .and_then(|m| m.diff.changes.get(self.selected))
+            .map_or(0, |change| change.start);
         self.phase = Phase::Reading;
         self.issue = None;
         self.just_saved = false;
@@ -155,6 +162,7 @@ impl FileDiff {
                 this.phase = Phase::Ready;
                 match outcome {
                     Ok(model) => {
+                        this.selected = model.diff.nearest(anchor);
                         this.model = Some(Arc::new(model));
                         this.reveal();
                     }
@@ -167,9 +175,14 @@ impl FileDiff {
         cx.notify();
     }
 
-    fn reveal(&self) {
+    fn reveal(&mut self) {
         if let Some(model) = &self.model {
-            let at = model.diff.changes.get(self.selected).map_or(0, |h| h.start);
+            let undo = self.review.filter(|p| p.undo).and(model.undo.as_ref());
+            self.follow_change = undo.is_none();
+            let at = undo.map_or_else(
+                || model.diff.changes.get(self.selected).map_or(0, |h| h.start),
+                |u| u.row,
+            );
             self.scroll
                 .scroll_to_item_strict(at.saturating_sub(3), ScrollStrategy::Top);
         }
@@ -183,6 +196,7 @@ impl FileDiff {
             && index < data.diff.changes.len()
         {
             self.selected = index;
+            self.just_saved = false;
             if reveal {
                 self.reveal();
             }
@@ -264,6 +278,12 @@ impl FileDiff {
         cx.notify();
     }
 
+    fn dismiss_review(&mut self) {
+        if self.review.take().is_some_and(|p| p.undo) {
+            self.reveal();
+        }
+    }
+
     fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some(undo) = self.model.as_ref().and_then(|m| m.undo.as_ref()) {
             self.propose(undo.target, true, cx);
@@ -277,6 +297,7 @@ impl FileDiff {
         let (Some(model), Some(pending)) = (self.model.clone(), self.review.take()) else {
             return;
         };
+        let undo_row = model.undo.as_ref().map_or(0, |u| u.row);
         self.phase = Phase::Saving;
         let pair = self.pair.clone();
         let cancel = self.cancel.clone();
@@ -289,9 +310,13 @@ impl FileDiff {
                 this.phase = Phase::Ready;
                 match result {
                     Ok(data) => {
-                        this.selected = pending
-                            .change
-                            .min(data.diff.changes.len().saturating_sub(1));
+                        this.selected = if pending.undo {
+                            data.diff.nearest(undo_row)
+                        } else {
+                            pending
+                                .change
+                                .min(data.diff.changes.len().saturating_sub(1))
+                        };
                         this.model = Some(Arc::new(data));
                         this.offset = 0;
                         this.just_saved = true;
@@ -319,7 +344,7 @@ impl FileDiff {
         }
         if self.review.is_some() {
             match key.0 {
-                "escape" | "cmd-w" => self.review = None,
+                "escape" | "cmd-w" => self.dismiss_review(),
                 "cmd-enter" => self.apply(cx),
                 _ => {}
             }
@@ -342,5 +367,17 @@ impl FileDiff {
             }
         }
         cx.notify();
+    }
+}
+
+// Return a deferred check so the benchmark can time loading both files and
+// aligning their rows while keeping validation and disposal outside the timer.
+#[cfg(test)]
+pub(crate) fn benchmark_load(left: &Tab, right: &Tab) -> impl FnOnce() -> (usize, usize) {
+    let pair = Endpoint::pair(left, right).unwrap();
+    let model = Model::load(&pair, true, &AtomicBool::new(false)).unwrap();
+    move || {
+        let model = std::hint::black_box(&model);
+        (model.diff.rows.len(), model.diff.changes.len())
     }
 }

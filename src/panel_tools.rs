@@ -17,7 +17,7 @@ use std::sync::{
 };
 
 mod zip;
-pub(crate) use zip::ZipDialog;
+pub(crate) use zip::{ZipDialog, ZipPositions};
 pub(crate) struct ArchiveView {
     parent: Option<Box<ArchiveView>>,
     pub index: Archive,

@@ -9,6 +9,10 @@ mod seven;
 mod staging;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) fn benchmark_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    tests::zip(entries)
+}
 pub(crate) mod transaction;
 pub(crate) mod transfer;
 
@@ -441,6 +445,15 @@ impl Archive {
     }
 
     pub(crate) fn entries(&self, subdir: &Path, show_hidden: bool) -> Vec<FileEntry> {
+        self.entries_limited(subdir, show_hidden, usize::MAX)
+    }
+
+    pub(crate) fn entries_limited(
+        &self,
+        subdir: &Path,
+        show_hidden: bool,
+        limit: usize,
+    ) -> Vec<FileEntry> {
         self.index
             .children
             .get(subdir)
@@ -464,6 +477,7 @@ impl Archive {
                     kind: files::classify(path, member.directory),
                 })
             })
+            .take(limit)
             .collect()
     }
 

@@ -17,7 +17,10 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Cursor, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 const PAGE_BYTES: u64 = 64 * 1024;
@@ -178,9 +181,23 @@ impl CompactPage {
         mut file: File,
         meta: &Metadata,
         hit: Option<std::ops::Range<u64>>,
+        cancel: &AtomicBool,
     ) -> io::Result<Self> {
         if is_image_path(path) {
-            return read_image(file, meta, false).map(|p| Self(ViewerContent::Image(p)));
+            return read_image(file, meta, false, Some(cancel))
+                .map(|p| Self(ViewerContent::Image(p)));
+        }
+        // SVG source is still useful as text. Unknown binary photo formats
+        // should not flash a hexadecimal dump while browsing an image folder.
+        if hit.is_none()
+            && crate::files::classify(path, false) == crate::files::FileKind::Image
+            && !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        {
+            return Err(io::Error::other(
+                crate::tr::quick_view::UNSUPPORTED_IMAGE.get(),
+            ));
         }
         let offset = hit.as_ref().map_or(0, |h| h.start);
         let hit = hit.filter(|h| h.start < h.end).map(|h| Hit {
@@ -194,7 +211,7 @@ impl CompactPage {
 
     pub(crate) fn document_image(file: File) -> io::Result<Self> {
         let meta = file.metadata()?;
-        read_image(file, &meta, true).map(|p| Self(ViewerContent::Image(p)))
+        read_image(file, &meta, true, None).map(|p| Self(ViewerContent::Image(p)))
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -790,7 +807,7 @@ fn read_content(
 ) -> io::Result<ViewerContent> {
     let (mut file, meta) = open_regular(path)?;
     if mode == Mode::Auto && is_image_path(path) {
-        return read_image(file, &meta, false).map(ViewerContent::Image);
+        return read_image(file, &meta, false, None).map(ViewerContent::Image);
     }
     let page = read_document(&mut file, &meta, offset, mode, chosen, hit)?;
     if hit.is_some()
@@ -889,15 +906,36 @@ fn is_image_path(path: &Path) -> bool {
         })
 }
 
-fn read_image(file: File, metadata: &Metadata, paper: bool) -> io::Result<ImagePage> {
+fn read_image(
+    file: File,
+    metadata: &Metadata,
+    paper: bool,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<ImagePage> {
+    let check = || -> io::Result<()> {
+        if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    };
+    check()?;
     if metadata.len() > MAX_IMAGE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             crate::tr::viewer::EXTERNAL_PREVIEW_REQUIRED.get(),
         ));
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut input = file.take(MAX_IMAGE_BYTES + 1);
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        check()?;
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -931,13 +969,16 @@ fn read_image(file: File, metadata: &Metadata, paper: bool) -> io::Result<ImageP
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     reader.limits(limits);
+    check()?;
     let decoded = reader.decode().map_err(image_error)?;
+    check()?;
     // Rotate only the bounded thumbnail, and never enlarge small images.
     let mut preview = if width.max(height) > 2048 {
         decoded.thumbnail(2048, 2048)
     } else {
         decoded
     };
+    check()?;
     if let Some(orientation) = orientation {
         if orientation.to_exif() >= 5 {
             std::mem::swap(&mut width, &mut height);
@@ -958,6 +999,7 @@ fn read_image(file: File, metadata: &Metadata, paper: bool) -> io::Result<ImageP
         }
         pixel.0.swap(0, 2);
     }
+    check()?;
     let image = Arc::new(RenderImage::new(vec![image::Frame::new(preview)]));
     Ok(ImagePage {
         image,
