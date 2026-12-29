@@ -77,6 +77,31 @@ for desktop in x11 wayland; do
     printf 'cache' >"$base/input/atlas/target/cache.rs"
     printf 'notes' >"$base/input/atlas/notes.md"
     sleep 1
+    # The terminal shares a window with a selected folder. A click on the
+    # empty title bar must not route Return to that folder. The marker is
+    # outside the pane so the original directory listing stays unchanged.
+    xdotool key --delay 100 Home Down ctrl+shift+t
+    sleep .8
+    if [ "$desktop" = x11 ]; then
+        printf 'printf sent >> ../terminal-enter' | xclip -selection clipboard >"$base/xclip.log" 2>&1
+        xdotool key ctrl+shift+v
+        sleep .35
+        xdotool mousemove --window "$id" 285 20 click 1
+    else
+        # The nested compositor controls the window position.
+        xdotool type --delay 25 'touch ../terminal-enter'
+    fi
+    sleep .25
+    xdotool key Return
+    for _ in $(seq 1 50); do
+        if [ -f "$base/terminal-enter" ]; then break; fi
+        sleep .15
+    done
+    test -f "$base/terminal-enter" || { echo "$desktop: terminal lost Return" >&2; exit 1; }
+    if [ "$desktop" = x11 ]; then test "$(cat "$base/terminal-enter")" = sent; fi
+    xdotool key ctrl+shift+w
+    sleep .55
+    echo "$desktop: terminal input stayed in the PTY"
     for action in F5 F6; do
         xdotool key --delay 100 Home Down "$action"
         sleep .35

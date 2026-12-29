@@ -398,11 +398,15 @@ impl AiTasks {
         clients
     }
     pub fn flush(&self) {
-        let (done, receive) = mpsc::sync_channel(0);
-        if self.store.sender.send(StoreEvent::Flush(done)).is_ok() {
-            let _ = receive.recv_timeout(std::time::Duration::from_secs(2));
-        }
+        self.store.flush();
     }
+
+    pub(crate) fn flush_background(&self, cx: &gpui::App) -> gpui::Task<()> {
+        let writer = self.store.clone();
+        cx.background_executor()
+            .spawn(async move { writer.flush() })
+    }
+
     // Only keep a small working set of full logs, previews and reviews.
     // In-flight, selected and unpublished drafts must remain addressable.
     pub(super) fn compact(&mut self) {
@@ -785,7 +789,14 @@ mod tests {
                 assert!(task.cancellation.load(Ordering::Acquire));
                 expected.push(task.record.id.clone());
                 let path = &task.workspace.as_ref().unwrap().task_dir;
-                let saved = read_record(path).unwrap();
+                // read_record normalizes unfinished tasks after a crash.
+                // Inspect the persisted phase before that normalization.
+                let saved: Record =
+                    serde_json::from_slice(&fs::read(path.join("task.json")).unwrap()).unwrap();
+                assert_eq!(
+                    (saved.updated, saved.updated_nanos),
+                    (task.record.updated, task.record.updated_nanos)
+                );
                 assert_eq!(saved.id, task.record.id);
                 assert_eq!(saved.phase, Phase::Cancelled);
                 if task.ticket.id == last {
@@ -828,6 +839,44 @@ mod tests {
             assert_eq!(read_record(&store.join(id)).unwrap().id, *id);
         }
         assert_eq!(fs::read(f.0.join("source/shared.txt")).unwrap(), b"before");
+    }
+
+    #[test]
+    fn slow_storage_cannot_acknowledge_unwritten_history() {
+        use std::time::Duration;
+        let (sender, events) = mpsc::channel();
+        let writer = Store {
+            sender,
+            error: Arc::default(),
+        };
+        let (finished, wait) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            writer.flush();
+            finished.send(()).unwrap();
+        });
+        let StoreEvent::Flush(ack) = events.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("missing flush")
+        };
+        // Hold the acknowledgement beyond the former two-second deadline.
+        assert_eq!(
+            wait.recv_timeout(Duration::from_millis(2100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        ack.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn disconnected_history_writer_reports_failure() {
+        let (sender, events) = mpsc::channel();
+        let writer = Store {
+            sender,
+            error: Arc::default(),
+        };
+        drop(events);
+        writer.flush();
+        assert!(writer.error.lock().unwrap().is_some());
     }
 
     #[test]

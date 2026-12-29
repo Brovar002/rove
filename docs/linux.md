@@ -6,12 +6,12 @@ Rove uses the same Rust application and GPUI interface on Linux and macOS. This 
 
 ## Run a preview archive
 
-Use `x86_64` for Intel and AMD PCs or `aarch64` for 64-bit ARM. Check your machine with `uname -m`. Install the runtime packages for your distribution first. The following example uses Debian 12 and an x86-64 archive.
+Use `x86_64` for Intel and AMD PCs or `aarch64` for 64-bit ARM. Check your machine with `uname -m`. Install the runtime packages for your distribution first. The following example uses Debian 12 and the x86-64 archive name for 0.3.0-alpha. Use the version and architecture of your download.
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf Rove-0.2.0-alpha-linux-x86_64.tar.gz
-./Rove-0.2.0-alpha-linux-x86_64/bin/rove "$HOME" "$HOME/Downloads"
+tar -xzf Rove-0.3.0-alpha-linux-x86_64.tar.gz
+./Rove-0.3.0-alpha-linux-x86_64/bin/rove "$HOME" "$HOME/Downloads"
 ```
 
 Keep `share/` beside `bin/`. Rove verifies the bundled Git exclusions before invoking Git. The Linux preview targets **glibc 2.36 or later** on both architectures. Check with `getconf GNU_LIBC_VERSION`. Rove also needs a desktop session, the shared libraries below and a working Vulkan driver. On older distributions, build locally against the installed system libraries.
@@ -49,7 +49,7 @@ For a portable archive, run `./scripts/build-linux.sh --archive` on Debian 12. I
 
 ### Preview compatibility
 
-The Linux workflow checks x86-64 and ARM64. Tag pushes and manual runs also launch each archive under X11 and Weston, check the rendered window, copy two distinct files including a Unicode name, read its URI from a separate process and undo both copies before testing a right-to-left sync. The Linux workflow uses the official `rust:1-bookworm` container to link against Debian 12. The packager reads the ELF version requirements with GNU `readelf` and rejects archives that import glibc symbols newer than 2.36, even for an externally supplied `--binary`. If a newer build host produces an incompatible binary, use a Debian 12 build environment for the archive. Local builds and `--install` can still use the host libraries.
+The Linux workflow checks x86-64 and ARM64. Tag pushes and manual runs also launch each archive under X11 and Weston. Desktop checks cover filtered copies and moves, Undo, clipboard interoperability with Unicode names, right-to-left sync, search tabs and editing a match from the viewer. The Linux workflow uses the official `rust:1-bookworm` container to link against Debian 12. The packager reads the ELF version requirements with GNU `readelf` and rejects archives that import glibc symbols newer than 2.36, even for an externally supplied `--binary`. If a newer build host produces an incompatible binary, use a Debian 12 build environment for the archive. Local builds and `--install` can still use the host libraries.
 
 GPUI 0.2.2 pulls in an older xattr crate that still uses the Linux ENOATTR alias. Keep the compatible libc version pinned until that dependency is updated.
 
@@ -82,6 +82,7 @@ The [file manager guide](guide.md) uses macOS labels. On Linux, Command generall
 | Pause or resume, reorder waiting jobs, cancel | Space, Alt+↑ or Alt+↓, Delete |
 | [Review a saved transfer](guide.md#after-a-restart), keep it for later, forget it | Enter, Esc, Delete in F12 |
 | Open SFTP connections | Ctrl+Shift+S |
+| Retry a remote listing or go to its parent folder | Ctrl+R or Backspace in the SFTP pane |
 | Compare folders, plan a [one-way sync](guide.md#sync-with-an-sftp-folder) | Ctrl+Shift+D, Ctrl+Shift+Y |
 | Open or hide a local or [SSH terminal](guide.md#ssh-terminals) | Ctrl+Shift+T |
 | New shell, close shell | Ctrl+Shift+N, Ctrl+Shift+W |
@@ -93,6 +94,7 @@ The terminal uses the shell from `$SHELL` when available. Plain Ctrl+C interrupt
 ## Data and limits
 
 - Sessions use `$XDG_STATE_HOME/rove` (default `~/.local/state/rove`). Local agent task copies use `$XDG_DATA_HOME/rove/tasks` (default `~/.local/share/rove/tasks`). `ROVE_STATE_DIR` and `ROVE_TASKS_DIR` override these locations.
+- The `transfers/` directory under the state folder holds interrupted and waiting transfers for manual review in `F12`. For a saved SFTP job, reconnect the original folders before reviewing the transfer.
 - Local changes use inotify, pinned directories and atomic no-replace or exchange operations. A volume without the required atomic operation or a safe Trash location can reject the operation. Ordinary copies clear setuid and setgid and preserve supported user attributes and POSIX ACLs.
 - Internal drag and drop is available. Starting a native drag from Rove into another application is not supported yet.
 - Isolated shell checks in agent workflows are disabled until Linux has a verified sandbox. Skip a check step to continue the workflow.

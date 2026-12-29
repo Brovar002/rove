@@ -198,7 +198,7 @@ Rove stores job descriptions in a private `transfers` directory under its state 
 
 ### Undo and recovery
 
-**After an unexpected exit.** Rove looks for records of interrupted local file operations at startup. A **File recovery** strip appears below the panes if there is something to inspect. Choose **Review** or press `⌘K` and search for **Recover interrupted operations**. Recovery never restarts a transfer or automatically replaces a file.
+**After an unexpected exit.** Start with [F12](#after-a-restart) to continue a saved transfer. The **File recovery** strip below the panes shows retained files and backups that need inspection. Choose **Review** or press `⌘K` and search for **Recover interrupted operations**. Recovery never restarts a transfer or automatically replaces a file.
 
 | In File recovery | Action |
 | --- | --- |
@@ -346,6 +346,8 @@ Rove uses `/usr/bin/ssh` and requires an already trusted server key. Verify a ne
 
 The pane supports history, filtering, rename (`F2`), folder creation (`F7`) and preview of regular files up to 32 MiB (`F3`). It refreshes roughly every 10 seconds when visible and active. Use `⌘R` for a manual refresh.
 
+If the current server folder disappears or you lose permission to read it, a failed refresh clears the old rows and marks. Press `Backspace` to try the parent folder. If the folder becomes available again, refresh it with `⌘R` (Linux `Ctrl+R`) and select the files again.
+
 If the server stops responding after a change, cancellation may leave the result unconfirmed. Reconnect and check the affected paths before trying again. Before a rename, Rove checks the parent folder and compares the item's mode, size and modification time with the listing. If a check fails, refresh and select the item again. SFTP v3 cannot guarantee that the server will leave the item unchanged between the check and the rename.
 
 - **Transfer** — Mark files or folders in the source pane and press `F5`. Start on the local side to upload, or on the server side to download. Check the destination and press `Enter`. Rove queues the transfer, checks for existing names and calculates the size before copying. The confirmation shows the source and destination on separate rows. Hover over a shortened path to read the full location. The transfer uses the current SFTP connection. You can work in other tabs while it runs. The progress bar shows the byte count, percentage, average speed and estimated time left. Finalizing can take longer than the estimate. A download rereads the remote content and verifies the local staging tree before publishing. Budget about twice the file size in incoming traffic. These checks can detect a change during transfer but cannot provide a server snapshot.
@@ -424,6 +426,8 @@ Quitting Rove ends its terminal processes. The **View** menu and command palette
 ### SSH terminals
 
 Activate a connected SFTP pane and click **SSH** or press `⌘⇧T`. Rove opens a separate OpenSSH session in the displayed server folder. The terminal shows the host so you can distinguish it from a local shell. A matching live tab is reused. Use `+` for another shell. Changing folders in a pane leaves a running shell alone.
+
+While the SSH terminal has focus, `Enter` sends your command to the shell and leaves the selected SFTP file closed.
 
 The terminal uses the connection's host, user, port and login method. Password login prompts again. The server must allow interactive shells and provide `/bin/sh` with access to the same path as SFTP. If the starting folder cannot be opened, the session exits. **Reconnect** starts a fresh shell. Closing a terminal tab leaves the SFTP connection open.
 

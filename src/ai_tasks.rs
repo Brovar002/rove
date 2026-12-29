@@ -194,6 +194,7 @@ impl Record {
 }
 
 /// A single writer preserves lifecycle order without filesystem IO on the UI thread.
+#[derive(Clone)]
 struct Store {
     sender: mpsc::Sender<StoreEvent>,
     error: Arc<Mutex<Option<String>>>,
@@ -202,6 +203,18 @@ enum StoreEvent {
     Save(PathBuf, Box<Record>),
     Flush(mpsc::SyncSender<()>),
 }
+impl Store {
+    fn flush(&self) {
+        // Save and Flush share a FIFO. A slow sync_all must not be mistaken
+        // for an acknowledgement of the last cancellation record.
+        let (done, receive) = mpsc::sync_channel(1);
+        if self.sender.send(StoreEvent::Flush(done)).is_err() || receive.recv().is_err() {
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(tr::tasks::STORAGE_UNAVAILABLE.get().into());
+        }
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel::<StoreEvent>();

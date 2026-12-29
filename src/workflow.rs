@@ -819,6 +819,7 @@ impl Rove {
     }
 
     pub(crate) fn hide_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_return = None;
         self.terminal_visible = false;
         self.terminal_expanded = false;
         self.terminal_resize = None;
@@ -1008,14 +1009,18 @@ impl Rove {
                 self.terminal_visible = true;
                 self.shell_visible = false;
                 let active = self.active_terminal;
-                cx.on_next_frame(window, move |this, window, cx| {
+                let id = self.terminals[active].view.entity_id();
+                // Only scrolling needs layout. A second focus request could
+                // override a pane or prompt the user selected in the meantime.
+                cx.on_next_frame(window, move |this, _, cx| {
                     if this.terminal_visible
                         && this.active_terminal == active
-                        && !this.overlay_open()
-                        && let Some(tab) = this.terminals.get(active)
+                        && this
+                            .terminals
+                            .get(active)
+                            .is_some_and(|tab| tab.view.entity_id() == id)
                     {
                         this.terminal_scroll.scroll_to_item(active);
-                        tab.view.read(cx).focus_handle.focus(window);
                         cx.notify();
                     }
                 });
@@ -1037,6 +1042,12 @@ impl Rove {
             self.terminal_visible = true;
             tab.view.read(cx).focus_handle.focus(window);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn remember_terminal_focus(&mut self, window: &Window, cx: &Context<Self>) {
+        if self.terminal_has_focus(window, cx) {
+            self.terminal_return = Some(self.terminals[self.active_terminal].view.entity_id());
         }
     }
 
@@ -1259,8 +1270,12 @@ impl Rove {
                     Timer::after(Duration::from_millis(20)).await;
                 }
             }
+            // Drain the writer before GPUI starts its short shutdown window.
+            // Keep the UI responsive even on a busy or slow filesystem.
+            if let Ok(flush) = entity.update(cx, |this, cx| this.ai.flush_background(cx)) {
+                flush.await;
+            }
             let _ = entity.update(cx, |this, cx| {
-                this.ai.flush();
                 if let Err(error) = this.session_writer.flush() {
                     eprintln!("Rove session: {error}");
                 }

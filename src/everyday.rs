@@ -614,7 +614,14 @@ impl Rove {
         cx.notify();
     }
 
-    pub fn restore_list_focus(&self, window: &mut Window, cx: &Context<Self>) {
+    pub fn restore_list_focus(&mut self, window: &mut Window, cx: &Context<Self>) {
+        // A conflict may be stacked above F12. Consume the return target
+        // only after the outer dialog is gone.
+        let previous = if self.transfers.open() {
+            None
+        } else {
+            self.terminal_return.take()
+        };
         if let Some(focus) = &self.transfers.focus {
             focus.focus(window);
         } else if let Some(settings) = &self.preferences {
@@ -636,8 +643,8 @@ impl Rove {
         } else if let Some(search) = &self.search {
             search.read(cx).focus_handle.focus(window);
         } else if self.terminal_visible
-            && self.terminal_expanded
             && let Some(tab) = self.terminals.get(self.active_terminal)
+            && (self.terminal_expanded || previous == Some(tab.view.entity_id()))
         {
             tab.view.read(cx).focus_handle.focus(window);
         } else {

@@ -1,11 +1,33 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-alpha · 2026-12-29
 
-- Review interrupted and waiting transfers in F12 after restarting Rove. Check paths, masks and remaining files before continuing. SFTP connections and sync changes require a fresh confirmation.
+Rove 0.3.0-alpha lets you work with search results in a file pane and review unfinished transfers after a restart.
 
-- Filter F5 copies and F6 local moves with include and exclude masks. Skip identical files by content and resume verified partial copies.
-- Copy between SFTP sessions through Rove. Recover an interrupted single-file upload or download with Resume, with one automatic reconnect attempt for key-based sessions.
+### Find and edit
+
+- Search by name or content with `⌥F7` on macOS or `Alt+F7` on Linux. Press `⌥P` or `Alt+P` to keep matches in a [search tab](docs/guide.md#search-tabs) while you work on the original files.
+- In **F3**, search across pages, jump to a byte offset, choose a text encoding or follow a local log through rotation. Press **F4** to edit eligible UTF-8 text at the selected match.
+- In **F4**, use syntax highlighting, jump to a line and column, or replace all matches and undo the change in one step.
+
+### Copy and recover
+
+- Open [transfer options](docs/guide.md#transfer-options) with `⌥O` or `Alt+O` in **F5** or **F6**. Include or exclude files by mask, skip identical files or turn on **Resume** to keep a partial copy for verification and reuse. A filtered local move leaves skipped files at the source.
+- Copy between two SFTP panes with **F5**. Data passes through Rove without a local copy. For transfers between a local folder and a server, enable **Resume** on individual files. A key-based session can reconnect once to continue an interrupted single-file transfer.
+- After a restart, open **F12** to [review saved transfers](docs/guide.md#after-a-restart). Check the paths, masks and remaining files before confirming. Reconnect SFTP panes manually and review sync changes again.
+
+### Remote work
+
+- With the SSH terminal focused, pressing `Enter` submits the command without opening the selected SFTP file.
+- If the current remote folder disappears, a refresh clears stale rows and marks.
+
+### Reliability
+
+- Rove waits for the task history writer to finish before quitting, including when a busy disk delays the last updates.
+
+### Installation
+
+Choose the Apple Silicon DMG for macOS or the [Linux archive](docs/linux.md#run-a-preview-archive) for `x86_64` or `aarch64`. Keep backups of important files when trying the alpha.
 
 ## 0.2.0-alpha · 2026-12-23
 

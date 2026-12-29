@@ -4,7 +4,7 @@
 <h1 align="center">Rove</h1>
 <p align="center">
   <strong>A keyboard-driven, two-pane file manager for macOS and Linux</strong><br>
-  Rust · GPUI · English and Russian · 0.2.0-alpha
+  Rust · GPUI · English and Russian · 0.3.0-alpha
 </p>
 <p align="center">
   <a href="#try-rove">Get started</a> ·
@@ -22,13 +22,13 @@ Rove borrows the two-pane layout and function keys of Far Manager. Keep your pro
 
 ## Try Rove
 
-Choose the archive for your machine on [GitHub Releases](https://github.com/Brovar002/rove/releases). Pre-release builds are listed by version.
+Check [GitHub Releases](https://github.com/Brovar002/rove/releases) for available builds. You can also build the current source on [macOS](#build-on-macos) or [Linux](docs/linux.md#build-and-install).
 
-| System | File for 0.2.0-alpha | Start Rove |
+| System | File for 0.3.0-alpha | Start Rove |
 | --- | --- | --- |
-| macOS · Apple Silicon | `Rove-0.2.0-alpha-macos-arm64.dmg` | Open **Rove Installer** and drag Rove into Applications. |
-| Linux · Intel or AMD | `Rove-0.2.0-alpha-linux-x86_64.tar.gz` | Extract the archive and run `bin/rove`. |
-| Linux · ARM64 | `Rove-0.2.0-alpha-linux-aarch64.tar.gz` | Extract the archive and run `bin/rove`. |
+| macOS · Apple Silicon | `Rove-0.3.0-alpha-macos-arm64.dmg` | Open **Rove Installer** and drag Rove into Applications. |
+| Linux · Intel or AMD | `Rove-0.3.0-alpha-linux-x86_64.tar.gz` | Extract the archive and run `bin/rove`. |
+| Linux · ARM64 | `Rove-0.3.0-alpha-linux-aarch64.tar.gz` | Extract the archive and run `bin/rove`. |
 
 On **macOS**, quit an existing copy before replacing it. The [release workflow](docs/signing.md) requires Developer ID signatures and Apple notarization before publication. Local previews use ad hoc signatures.
 
@@ -70,7 +70,8 @@ Some Mac keyboards require `Fn` for function keys. You can also click the functi
 ## Work in context
 
 - **Sort local files.** [Find exact duplicates](docs/guide.md#find-duplicates), use `F2` to [rename marked files](docs/guide.md#rename-templates-and-file-fields) or press `⌘⇧O` to [organize them into folders](docs/guide.md#organize-files). These actions run locally, including when reading photo dates.
-- **Copy just what you need.** Press `F5`, then `Enter`. Open [transfer options](docs/guide.md#transfer-options) with `⌥O` or `Alt+O` to filter a tree, skip identical files or resume an interrupted copy. Two SFTP panes can copy directly through Rove without a local file.
+- **Go from a match to an edit.** Search for text with `⌥F7` and press `⌥P` to keep the results in a tab. Use `F3` to inspect a hit and `F4` to edit a local UTF-8 file at that match.
+- **Copy just what you need.** Press `F5`, then `Enter`. Open [transfer options](docs/guide.md#transfer-options) with `⌥O` or `Alt+O` to filter a tree, skip identical files or resume an interrupted copy. Copy between two SFTP panes without creating a local copy. After a restart, press `F12` to review interrupted and waiting transfers.
 - **Compare two trees.** Inspect content differences with `⌘⇧D`. Review a one-way sync with `⌘⇧Y` between local folders or [over SFTP](docs/guide.md#sync-with-an-sftp-folder). Browse and extract [ZIP and TAR archives](docs/guide.md#archives) from the same panes.
 - **Edit on a server.** Save an [SFTP profile](docs/guide.md#sftp), open a UTF-8 file with `F4` and save with `⌘S`. Rove keeps the previous version on the server. After a disconnect, review the destination before retrying.
 - **Stay in the repository.** Review [Git changes](docs/guide.md#local-git) by hunk, inspect history and resolve conflicts. Record [panel macros](docs/guide.md#custom-commands-and-macros) or run a command in the [active folder](docs/guide.md#command-line-and-terminal).

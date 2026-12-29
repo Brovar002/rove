@@ -856,9 +856,9 @@ impl Rove {
                         .text_color(rgb(CURSOR))
                         .cursor_pointer()
                         .child(crate::tr::panels::RETRY.get())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.reload(pane, cx);
+                            this.retry_listing(pane, window, cx);
                         })),
                 )
                 .into_any_element()
@@ -1245,6 +1245,7 @@ impl Render for Rove {
             self.file_menu = None;
         }
         if conflict && !self.dialog_focus.is_focused(window) {
+            self.remember_terminal_focus(window, cx);
             self.dialog_focus.focus(window);
         } else if !conflict
             && self.operation_draft.is_none()
@@ -1353,7 +1354,6 @@ impl Render for Rove {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.execute(Command::Settings, window, cx)
             }))
-            .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SyncFolders, window, cx| {
                 this.execute(Command::Sync, window, cx)
             }))
@@ -1486,9 +1486,13 @@ impl Render for Rove {
                     );
                 }
             }))
-            .on_action(
-                cx.listener(|this, _: &Open, window, cx| this.execute(Command::Open, window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &Open, window, cx| {
+                // Menu actions can bypass key contexts. They must never
+                // open a selected row on behalf of another input surface.
+                if this.focus.is_focused(window) && !this.commands_open && !this.overlay_open() {
+                    this.execute(Command::Open, window, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &Parent, window, cx| {
                     this.execute(Command::Parent, window, cx)
@@ -1591,7 +1595,11 @@ impl Render for Rove {
             .when(!board && !full_terminal, |manager| {
                 manager
                     .child(
+                        // GPUI focuses a tracked container on mouse down.
+                        // Only the file area should claim file-list input.
                         div()
+                            .track_focus(&self.focus)
+                            .key_context("RoveFiles")
                             .flex_1()
                             .min_h_0()
                             .flex()

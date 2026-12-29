@@ -20,10 +20,22 @@ use std::time::Duration;
 const FONT_SIZE: f32 = 12.0;
 const LINE_HEIGHT: f32 = 18.0;
 
-actions!(rove_terminal, [Copy, Paste, ScrollUp, ScrollDown]);
+actions!(
+    rove_terminal,
+    [Copy, Paste, ScrollUp, ScrollDown, TerminalEnter]
+);
+
+fn terminal_enter_binding() -> KeyBinding {
+    KeyBinding::new(
+        "enter",
+        TerminalEnter,
+        Some("RoveTerminal && !RoveTerminalPaste"),
+    )
+}
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        terminal_enter_binding(),
         KeyBinding::new(crate::keymap::TERMINAL_COPY, Copy, Some("RoveTerminal")),
         KeyBinding::new(crate::keymap::TERMINAL_PASTE, Paste, Some("RoveTerminal")),
         KeyBinding::new("shift-pageup", ScrollUp, Some("RoveTerminal")),
@@ -326,6 +338,7 @@ impl TerminalView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window);
+        window.prevent_default();
         cx.stop_propagation();
         let mode = *lock(&self.session.term).mode();
         self.mouse_reporting = mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift;
@@ -470,6 +483,14 @@ impl Render for TerminalView {
             .cursor(CursorStyle::IBeam)
             .key_context("RoveTerminal")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &TerminalEnter, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                if this.focus_handle.is_focused(window) && this.paste_review.is_none() {
+                    this.preedit.clear();
+                    this.send(vec![b'\r'], cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
@@ -967,6 +988,43 @@ mod tests {
                 ..Modifiers::default()
             },
         }
+    }
+
+    #[test]
+    fn enter_has_exactly_one_owner_and_never_approves_a_multiline_paste() {
+        use gpui::{KeyContext, Keymap};
+        let mut map = Keymap::default();
+        map.add_bindings([
+            crate::app::file_enter_binding(),
+            super::terminal_enter_binding(),
+        ]);
+        let enter = key("enter", false, false, false);
+        for (stack, files, terminal) in [
+            (vec!["Rove", "RoveFiles"], true, false),
+            (vec!["Rove", "RoveFiles", "RoveTextInput"], false, false),
+            (vec!["Rove", "RoveTerminal"], false, true),
+            (vec!["Rove", "RoveTerminal RoveTerminalPaste"], false, false),
+            (vec!["Rove", "RoveModal"], false, false),
+            (vec!["RoveTransfers"], false, false),
+            (vec!["Rove"], false, false),
+        ] {
+            let contexts: Vec<_> = stack
+                .iter()
+                .map(|s| KeyContext::parse(s).unwrap())
+                .collect();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(&enter), &contexts);
+            assert!(!pending);
+            assert_eq!(bindings.len(), usize::from(files || terminal), "{stack:?}");
+            if let Some(binding) = bindings.first() {
+                assert_eq!(binding.action().as_any().is::<crate::app::Open>(), files);
+                assert_eq!(
+                    binding.action().as_any().is::<super::TerminalEnter>(),
+                    terminal
+                );
+            }
+        }
+        assert_eq!(encode_key(&enter, TermMode::NONE).unwrap(), b"\r");
     }
 
     #[test]

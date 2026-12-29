@@ -129,6 +129,14 @@ pub(crate) const TAB_KEYS: [&str; 9] = [
     "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
 ];
 
+pub(crate) fn file_enter_binding() -> KeyBinding {
+    KeyBinding::new(
+        "enter",
+        Open,
+        Some("RoveFiles && !RoveTextInput && !RoveModal"),
+    )
+}
+
 pub fn init(cx: &mut App) {
     crate::workflow_ui::controls::init(cx);
     let manager = Some(
@@ -246,7 +254,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousTab, manager),
         KeyBinding::new("tab", NextPane, files),
         KeyBinding::new("shift-tab", NextPane, files),
-        KeyBinding::new("enter", Open, files),
+        file_enter_binding(),
         KeyBinding::new("secondary-down", Open, files),
         KeyBinding::new("backspace", Parent, files),
         KeyBinding::new("escape", Escape, manager),
@@ -761,7 +769,7 @@ impl Tab {
             scroll: UniformListScrollHandle::new(),
         }
     }
-    fn clear_listing(&mut self) {
+    pub(crate) fn clear_listing(&mut self) {
         self.range = None;
         self.directory_id = None;
         self.git.clear();
@@ -1432,6 +1440,8 @@ pub(crate) struct Rove {
     pub terminals: Vec<TerminalTab>,
     pub active_terminal: usize,
     pub terminal_visible: bool,
+    // A transfer dialog may briefly interrupt a docked terminal.
+    pub terminal_return: Option<gpui::EntityId>,
     pub terminal_height: f32,
     pub terminal_expanded: bool,
     pub terminal_scroll: ScrollHandle,
@@ -1744,6 +1754,7 @@ impl Rove {
             terminals: Vec::new(),
             active_terminal: 0,
             terminal_visible: false,
+            terminal_return: None,
             terminal_expanded: false,
             terminal_scroll: ScrollHandle::new(),
             terminal_resize: None,
@@ -1776,6 +1787,7 @@ impl Rove {
     }
 
     pub fn activate(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_return = None;
         self.panes[self.active].tab_mut().range = None;
         self.active = pane;
         self.focus.focus(window);

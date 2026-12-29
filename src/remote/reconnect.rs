@@ -69,11 +69,12 @@ impl Rove {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(remote) = &mut self.panes[pane].tab_mut().remote else {
+        let tab = self.panes[pane].tab_mut();
+        let Some(remote) = &tab.remote else {
             return;
         };
-        remote.issue = Some(crate::tr::remote::CONNECTION_LOST.get().into());
         let address = remote.uri(&remote.directory);
+        RemoteTab::invalidate(tab, crate::tr::remote::CONNECTION_LOST.get().into());
         self.remote.dialog = None;
         self.activate(pane, window, cx);
         self.show_connect(&address, window, cx);

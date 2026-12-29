@@ -1,5 +1,6 @@
 //! Remote paths belong to an SFTP session. The underlying local path remains
 //! the only path eligible for session restore, file watchers and local tools.
+mod listing;
 mod permissions;
 pub(crate) mod profiles;
 pub(crate) mod progress;
@@ -709,8 +710,11 @@ impl Rove {
                 }
                 let cancelled = job.cancel.load(Ordering::Acquire);
                 let lost = dialog.connection_lost();
-                if lost && let Some(remote) = &mut this.panes[pane].tab_mut().remote {
-                    remote.issue = Some(crate::tr::remote::CONNECTION_LOST.get().into());
+                if lost {
+                    RemoteTab::invalidate(
+                        this.panes[pane].tab_mut(),
+                        crate::tr::remote::CONNECTION_LOST.get().into(),
+                    );
                 }
                 match result {
                     Ok(Outcome::Connected(client, authority, directory, entries)) if !cancelled => {
@@ -731,7 +735,7 @@ impl Rove {
                         this.terminal_visible = false;
                         this.shell_visible = false;
                     }
-                    Ok(Outcome::Listed(path, entries)) if !cancelled => {
+                    Ok(Outcome::Listed(path, entries)) if !cancelled && !lost => {
                         let Action::Navigate { mode, .. } = dialog.action else {
                             return;
                         };
@@ -792,13 +796,12 @@ impl Rove {
                             .as_ref()
                             .map(|r| r.authority.clone());
                         for side in 0..2 {
-                            if let Some(r) = &mut this.panes[side].tab_mut().remote
+                            let tab = this.panes[side].tab_mut();
+                            if let Some(r) = &tab.remote
                                 && Some(&r.authority) == authority.as_ref()
                                 && r.directory == dialog.directory
                             {
-                                r.issue = Some(warning.into());
-                                r.listing = false;
-                                r.refresh = None;
+                                RemoteTab::invalidate(tab, warning.into());
                                 this.refresh_remote(side, cx);
                             }
                         }
@@ -812,7 +815,9 @@ impl Rove {
                     }
                     // A cancelled chmod can still leave an unconfirmed write.
                     Err(error) if !cancelled || matches!(dialog.action, Action::Permissions(_)) => {
-                        if matches!(dialog.action, Action::Permissions(_) | Action::Rename(_)) {
+                        // A child or the current directory may have vanished
+                        // between the last poll and an explicit open or write.
+                        if !lost && !matches!(dialog.action, Action::Connect | Action::Trash(_)) {
                             this.refresh_remote(pane, cx);
                         }
                         dialog.error = Some(error);
@@ -886,7 +891,7 @@ impl Rove {
     fn replace_remote_rows(
         &mut self,
         pane: usize,
-        mut entries: Vec<FileEntry>,
+        entries: Vec<FileEntry>,
         reveal: Option<PathBuf>,
         reset: bool,
         cx: &mut Context<Self>,
@@ -901,37 +906,31 @@ impl Rove {
         let tab = side.tab_mut();
         if reset {
             tab.revision += 1;
-            tab.entries = Default::default();
-            tab.counts = Default::default();
-            tab.visible.clear();
-            tab.clear_selection();
-            tab.cursor = None;
+            tab.clear_listing();
             tab.filter.clear();
             tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
-        if let Some(remote) = &mut tab.remote {
-            remote.issue = None;
-            remote.listing = false;
-            remote.refresh = None;
-            remote.pending_reveal = None;
-        }
-        tab.error = None;
-        tab.dirty = false;
-        tab.loading = false;
-        if !self.show_hidden {
-            entries.retain(|entry| !entry.name.starts_with('.'));
-        }
-        tab.replace_entries(entries);
-        if let Some(reveal) = reveal
-            && let Some(row) = tab
-                .visible
-                .iter()
-                .position(|&i| tab.entries[i].path == reveal)
-        {
-            tab.cursor = Some(row);
-            tab.scroll.scroll_to_item(row, ScrollStrategy::Center);
-        }
+        RemoteTab::apply_rows(tab, entries, reveal, self.show_hidden);
         cx.notify();
+    }
+
+    /// Retry targets the pane containing the button, even if it is inactive.
+    pub(crate) fn retry_listing(
+        &mut self,
+        pane: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panes[pane]
+            .tab()
+            .remote
+            .as_ref()
+            .is_some_and(|r| !r.client.is_connected())
+        {
+            self.review_reconnect(pane, window, cx);
+        } else {
+            self.reload(pane, cx);
+        }
     }
 
     pub fn refresh_remote(&mut self, pane: usize, cx: &mut Context<Self>) {
@@ -957,15 +956,13 @@ impl Rove {
             return;
         }
         if !remote.client.is_connected() && !remote.client.can_reconnect() {
-            remote.issue = Some(crate::tr::remote::CONNECTION_LOST.get().into());
+            RemoteTab::invalidate(tab, crate::tr::remote::CONNECTION_LOST.get().into());
             cx.notify();
             return;
         }
         let dir = remote.directory.clone();
         let client = remote.client.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        remote.refresh = Some(cancel.clone());
-        remote.listing = true;
+        let cancel = remote.begin_refresh();
         let id = tab.id;
         let worker = cancel.clone();
         let task = cx
@@ -974,55 +971,24 @@ impl Rove {
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
-                let Some(pane) = this.panes.iter().position(|p| p.tab().id == id) else {
-                    if let Some(old) = this
-                        .panes
-                        .iter_mut()
-                        .flat_map(|p| &mut p.tabs)
-                        .find(|tab| tab.id == id)
-                        && let Some(remote) = &mut old.remote
-                        && remote
-                            .refresh
-                            .as_ref()
-                            .is_some_and(|c| Arc::ptr_eq(c, &cancel))
-                    {
-                        remote.listing = false;
-                        remote.refresh = None;
-                    }
+                // A tab may have become hidden, closed or moved to the
+                // opposite pane while its directory was being listed.
+                let Some((pane, index)) = this.panes.iter().enumerate().find_map(|(pane, side)| {
+                    side.tabs
+                        .iter()
+                        .position(|tab| tab.id == id)
+                        .map(|index| (pane, index))
+                }) else {
                     return;
                 };
-                let tab = this.panes[pane].tab_mut();
-                let repeat = tab.dirty;
-                let Some(remote) = &mut tab.remote else {
-                    return;
-                };
-                if !remote
-                    .refresh
-                    .as_ref()
-                    .is_some_and(|c| Arc::ptr_eq(c, &cancel))
-                {
+                let visible = this.panes[pane].active_tab == index;
+                let tab = &mut this.panes[pane].tabs[index];
+                let outcome =
+                    RemoteTab::finish_refresh(tab, &cancel, result, reveal, this.show_hidden);
+                if !visible || matches!(outcome, listing::Refresh::Stale) {
                     return;
                 }
-                remote.listing = false;
-                remote.refresh = None;
-                let pending = remote.pending_reveal.take();
-                tab.dirty = false;
-                match result {
-                    Ok((dir, entries)) if dir == remote.directory => {
-                        this.replace_remote_rows(pane, entries, reveal, false, cx)
-                    }
-                    Ok(_) => {
-                        remote.issue = Some(crate::tr::remote::SERVER_PATH_CHANGED.get().into())
-                    }
-                    Err(error) => remote.issue = Some(error.to_string()),
-                }
-                if repeat
-                    && this.panes[pane]
-                        .tab()
-                        .remote
-                        .as_ref()
-                        .is_some_and(|r| r.issue.is_none())
-                {
+                if let listing::Refresh::Repeat(pending) = outcome {
                     this.refresh_remote_at(pane, pending, cx);
                 }
                 cx.notify();

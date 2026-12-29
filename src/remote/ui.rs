@@ -36,14 +36,21 @@ impl Rove {
         let offline = problem && !remote.client.is_connected();
         let info = if offline {
             crate::tr::remote::RECONNECT_HINT.get().to_owned()
+        } else if remote.listing {
+            crate::tr::remote::REFRESHING_LIST.get().into()
+        } else if problem && self.panes[self.active].tab().error.is_some() {
+            // The detailed error is already in the pane. Keep navigation
+            // discoverable when the directory itself has gone away.
+            format!(
+                "{}   ·   {}",
+                crate::tr::panels::PARENT_FOLDER_HINT.get(),
+                crate::tr::panels::REFRESH_HINT.get()
+            )
         } else {
-            remote.issue.clone().unwrap_or_else(|| {
-                if remote.listing {
-                    crate::tr::remote::REFRESHING_LIST.get().into()
-                } else {
-                    crate::tr::remote::REFRESH_INTERVAL.get().into()
-                }
-            })
+            remote
+                .issue
+                .clone()
+                .unwrap_or_else(|| crate::tr::remote::REFRESH_INTERVAL.get().into())
         };
         div()
             .flex_none()

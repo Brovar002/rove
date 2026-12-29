@@ -195,6 +195,7 @@ impl Rove {
         if self.overlay_open() {
             return;
         }
+        self.remember_terminal_focus(w, cx);
         let focus = cx.focus_handle();
         focus.focus(w);
         self.transfers.focus = Some(focus);
