@@ -89,6 +89,7 @@ fn queueing_requires_explicit_review_and_cannot_be_repeated() {
         endpoint: RemoteSide {
             index: 0,
             authority: "example.invalid".to_owned(),
+            login: crate::sftp::Login::Password,
             client: f.session(),
         },
         source: 0,
@@ -107,6 +108,7 @@ fn queueing_requires_explicit_review_and_cannot_be_repeated() {
         plan,
         selected,
         authority,
+        login,
     }) = remote.confirm()
     else {
         panic!("Expected a confirmed download");
@@ -114,6 +116,7 @@ fn queueing_requires_explicit_review_and_cannot_be_repeated() {
     assert_eq!(selected, [true]);
     assert!(!plan.upload);
     assert_eq!(authority, "example.invalid");
+    assert_eq!(login, crate::sftp::Login::Password);
     assert_eq!(remote.stage, Stage::Queued);
     assert!(remote.confirm().is_none());
     assert_eq!(fs::read(f.0.join("local/file")).unwrap(), b"before");
@@ -151,6 +154,7 @@ fn direct_sync_and_compare_then_enter_both_start_from_the_active_pane() {
                 let side = RemoteSide {
                     index,
                     authority: "host".to_owned(),
+                    login: crate::sftp::Login::Keys,
                     client: client.clone(),
                 };
                 let mut view = RemoteView::new(side, active, direct);

@@ -57,7 +57,7 @@ The table uses macOS shortcuts. On Linux, use **Ctrl** for Command and **Alt** f
 | `⌥F7` · `⌥P` | Search a folder tree and work with the matches in a [search tab](docs/guide.md#search-tabs) |
 | `⌘P` · `⌘K` | Find a file or search for a command in either language |
 | `⌘⇧S` · `⌘I` | Open SFTP connections or change permissions on a remote item |
-| `F12` | Pause a transfer, reorder the queue or inspect [recent operations](docs/guide.md#background-operations) |
+| `F12` | Pause, reorder or [review saved transfers after restarting](docs/guide.md#after-a-restart) |
 | `⌘G` · `⌘⇧T` | Review local Git changes or open a local or [SSH terminal](docs/guide.md#ssh-terminals) |
 | `⌘,` | Choose Arch, Dusk or Pine, change the language or remap function keys |
 

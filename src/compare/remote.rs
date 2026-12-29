@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct RemoteSide {
     pub index: usize,
     pub authority: String,
+    pub login: crate::sftp::Login,
     pub client: Sftp,
 }
 
@@ -181,6 +182,7 @@ impl RemoteView {
             plan: selection.plan.clone(),
             selected: selection.marks.clone(),
             authority: self.endpoint.authority.clone(),
+            login: self.endpoint.login.clone(),
         };
         // One click or Enter can enqueue a given review at most once.
         self.stage = Stage::Queued;

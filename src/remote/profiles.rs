@@ -30,6 +30,14 @@ pub(super) struct Fields {
     pub login: Login,
 }
 
+/// Persist only the canonical server and user. Path data is stored separately
+/// as native components and profile passwords never form part of an address.
+pub(crate) fn valid_authority(value: &str) -> bool {
+    value.len() <= MAX_ADDRESS
+        && parse_address(value)
+            .is_ok_and(|(endpoint, path)| path == Path::new(".") && authority(&endpoint) == value)
+}
+
 pub(super) fn uri(host: &str, path: &Path) -> String {
     if path == Path::new(".") {
         return format!("sftp://{host}");

@@ -110,6 +110,7 @@ fn prepare(
         }
     }
     Ok(OperationDraft {
+        restored: None,
         kind: if source_ids.is_some() {
             OperationKind::Move
         } else {

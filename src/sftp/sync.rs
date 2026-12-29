@@ -244,6 +244,13 @@ fn item_for(path: &Path, pair: &[Option<Revision>; 2], upload: bool) -> Option<I
 }
 
 impl Plan {
+    pub(crate) fn local_id(&self) -> crate::operations::volume::Id {
+        // The local scan always pins a directory before constructing a plan.
+        self.index.ids[LOCAL]
+            .id
+            .expect("local directory has an inode")
+    }
+
     pub(crate) fn session(&self) -> &Sftp {
         &self.index.client
     }

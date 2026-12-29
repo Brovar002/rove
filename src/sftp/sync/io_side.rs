@@ -33,7 +33,7 @@ impl<'a> Connection<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Meta {
     pub node: Node,
-    id: Option<(u64, u64)>,
+    pub(super) id: Option<(u64, u64)>,
     owner: (u32, u32),
     mode: u32,
     modified: (i64, i64),

@@ -36,25 +36,29 @@ pub(crate) struct CommandContext {
     pub multiple: bool,
 }
 
+// A private stage makes the destination listing dirty until the active
+// transfer finishes. Queuing another F5/F6 needs the pinned folder identity,
+// never one of its stale rows. Sources still require a current listing.
+fn listing_ready(tab: &Tab, queued_target: bool) -> bool {
+    !tab.loading
+        && !tab.projecting()
+        && tab.error.is_none()
+        && (!tab.dirty || (queued_target && tab.is_folder() && tab.directory_id.is_some()))
+        && !tab
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.listing || r.issue.is_some())
+}
+
 impl Rove {
     pub(crate) fn command_context(&self) -> CommandContext {
         let tab = self.panes[self.active].tab();
         let other = self.panes[1 - self.active].tab();
-        let ready = |tab: &Tab| {
-            !tab.loading
-                && !tab.projecting()
-                && !tab.dirty
-                && tab.error.is_none()
-                && !tab
-                    .remote
-                    .as_ref()
-                    .is_some_and(|r| r.listing || r.issue.is_some())
-        };
         CommandContext {
             here: Location::of(tab),
             there: Location::of(other),
-            source_ready: ready(tab),
-            target_ready: ready(other),
+            source_ready: listing_ready(tab, false),
+            target_ready: listing_ready(other, self.operation_job.is_some()),
             writing: self.operation_job.is_some()
                 || !self.operation_queue.is_empty()
                 || self.ai.writing(),
@@ -338,6 +342,23 @@ mod tests {
                 .check(Command::Copy)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn only_a_pinned_destination_can_accept_queued_writes_while_dirty() {
+        let mut tab = Tab::new(1, "/test".into());
+        tab.loading = false;
+        tab.dirty = true;
+        tab.directory_id = None;
+        assert!(!listing_ready(&tab, true));
+        tab.directory_id = Some((1, 2));
+        assert!(listing_ready(&tab, true));
+        assert!(!listing_ready(&tab, false));
+        tab.loading = true;
+        assert!(!listing_ready(&tab, true));
+        tab.loading = false;
+        tab.error = Some("missing".into());
+        assert!(!listing_ready(&tab, true));
     }
 
     #[test]

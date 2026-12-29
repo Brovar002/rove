@@ -685,7 +685,14 @@ impl Rove {
                             .flex()
                             .gap_2()
                             .items_center()
-                            .child(glyph(Icon::Edit, MUTED))
+                            .child(glyph(
+                                if draft.restored.is_some() {
+                                    Icon::Folder
+                                } else {
+                                    Icon::Edit
+                                },
+                                MUTED,
+                            ))
                             .child(label(dest_label)),
                     )
                     .child(
@@ -716,7 +723,20 @@ impl Rove {
                             .when(input.width() > 76, |field| {
                                 field.hoverable_tooltip(move |_, cx| paths::tooltip(&input, cx))
                             })
-                            .child(self.operation_input.clone()),
+                            .map(|field| {
+                                if draft.restored.is_some() {
+                                    field.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .text_color(rgb(TEXT))
+                                            .truncate()
+                                            .child(self.operation_input.read(cx).text()),
+                                    )
+                                } else {
+                                    field.child(self.operation_input.clone())
+                                }
+                            }),
                     ),
             );
         }
@@ -724,6 +744,9 @@ impl Rove {
             body = body.child(controls.view(draft.kind == OperationKind::Move, window, cx));
         }
         let heading = header(symbol, if trash { RED } else { ACCENT }, title)
+            .when(draft.restored.is_some(), |row| {
+                row.child(label(tr::saved_queue::WAS_SAVED.get()))
+            })
             .child(div().flex_1())
             .when(count > 1, |v| {
                 v.child(

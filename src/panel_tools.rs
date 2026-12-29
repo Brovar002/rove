@@ -286,6 +286,15 @@ impl Rove {
     }
 
     pub fn open_compare(&mut self, sync: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.compare_saved(None, sync, window, cx);
+    }
+    pub(crate) fn compare_saved(
+        &mut self,
+        restored: Option<u128>,
+        sync: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.operation_job.is_some() {
             self.status = Some(crate::tr::common::FILE_OPERATION_BUSY.get().into());
             return;
@@ -327,6 +336,7 @@ impl Rove {
             let side = crate::compare::RemoteSide {
                 index,
                 authority: remote.authority.clone(),
+                login: remote.login.clone(),
                 client: remote.client(),
             };
             cx.new(|cx| {
@@ -338,7 +348,7 @@ impl Rove {
         self.tools.subscription = Some(cx.subscribe_in(
             &compare,
             window,
-            |this, _, event, window, cx| {
+            move |this, _, event, window, cx| {
                 if this.has_conflict() || this.viewer.is_some() {
                     return;
                 }
@@ -347,13 +357,16 @@ impl Rove {
                         plan,
                         selected,
                         authority,
+                        login,
                     } => {
                         this.close_foreground(window, cx);
-                        this.enqueue(
+                        this.enqueue_saved(
+                            restored,
                             crate::transfers::Work::Sync {
                                 plan: plan.clone(),
                                 selected: selected.clone(),
                                 authority: authority.clone(),
+                                login: login.clone(),
                             },
                             cx,
                         );

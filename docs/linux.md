@@ -80,6 +80,7 @@ The [file manager guide](guide.md) uses macOS labels. On Linux, Command generall
 | Start or stop recording, play macro | Ctrl+Alt+R, Ctrl+Alt+P |
 | [Background operations](guide.md#background-operations) | F12 |
 | Pause or resume, reorder waiting jobs, cancel | Space, Alt+↑ or Alt+↓, Delete |
+| [Review a saved transfer](guide.md#after-a-restart), keep it for later, forget it | Enter, Esc, Delete in F12 |
 | Open SFTP connections | Ctrl+Shift+S |
 | Compare folders, plan a [one-way sync](guide.md#sync-with-an-sftp-folder) | Ctrl+Shift+D, Ctrl+Shift+Y |
 | Open or hide a local or [SSH terminal](guide.md#ssh-terminals) | Ctrl+Shift+T |

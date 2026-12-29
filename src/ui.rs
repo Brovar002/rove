@@ -1622,7 +1622,7 @@ impl Render for Rove {
                     .when(self.operation_snapshot.is_some(), |element| {
                         element.child(self.operation_progress(cx))
                     })
-                    .when(self.recovery.visible(), |view| {
+                    .when(self.show_recovery_strip(), |view| {
                         view.child(self.recovery_strip(cx))
                     })
                     .when(

@@ -1,6 +1,33 @@
 //! One ordered write queue for local and SFTP operations. History never holds
 //! live SFTP clients, task snapshots or passwords.
+pub(crate) mod local;
+mod remote;
+pub(crate) mod saved;
+mod store;
 use crate::app::Tab;
+
+/// Preserve the exact Unix name even when it cannot be converted to UTF-8.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+pub(super) struct Native(pub PathBuf);
+
+impl From<Native> for Vec<u8> {
+    fn from(path: Native) -> Self {
+        use std::os::unix::ffi::OsStringExt;
+        path.0.into_os_string().into_vec()
+    }
+}
+impl TryFrom<Vec<u8>> for Native {
+    type Error = &'static str;
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        use std::os::unix::ffi::OsStringExt;
+        if bytes.is_empty() || bytes.len() > 16384 || bytes.contains(&0) {
+            return Err("invalid path");
+        }
+        Ok(Self(std::ffi::OsString::from_vec(bytes).into()))
+    }
+}
+
 use crate::everyday::QueuedOperation;
 use crate::operations::{OperationKind, OperationSnapshot, Pause, volume};
 use crate::sftp::{Sftp, sync};
@@ -120,6 +147,7 @@ pub(crate) enum Work {
         plan: Arc<sync::Plan>,
         selected: Vec<bool>,
         authority: String,
+        login: crate::sftp::Login,
     },
 }
 
@@ -243,6 +271,7 @@ impl Work {
                 plan,
                 selected,
                 authority,
+                ..
             } => {
                 let local = display(&plan.local);
                 let remote = server_path(authority, &plan.remote);
@@ -295,6 +324,8 @@ pub(crate) enum Retry {
     Relay(Arc<crate::sftp::relay::Plan>),
     Transfer(Arc<RemoteCopy>),
     Review {
+        login: crate::sftp::Login,
+        local_id: volume::Id,
         authority: String,
         local: PathBuf,
         remote: PathBuf,
@@ -326,8 +357,13 @@ impl Work {
             Self::Relay(_, _, r) if r.sources.len() <= 4096 => Some(Retry::Relay(r.clone())),
             Self::Transfer(_, r) if r.sources.len() <= 4096 => Some(Retry::Transfer(r.clone())),
             Self::Sync {
-                plan, authority, ..
+                plan,
+                authority,
+                login,
+                ..
             } => Some(Retry::Review {
+                login: login.clone(),
+                local_id: plan.local_id(),
                 authority: authority.clone(),
                 local: plan.local.clone(),
                 remote: plan.remote.clone(),
@@ -380,6 +416,7 @@ impl Active {
 
 #[derive(Default)]
 pub(crate) struct Manager {
+    pub saved: saved::Queue,
     next: u64,
     pub active: Option<Active>,
     pub recent: VecDeque<Record>,
@@ -389,6 +426,12 @@ pub(crate) struct Manager {
 }
 
 impl Manager {
+    pub(crate) fn admit(&mut self, key: Option<u128>, work: Work) -> Pending {
+        let pending = self.add(work);
+        self.saved.admit(pending.summary.id, key, &pending.work);
+        pending
+    }
+
     pub fn add(&mut self, work: Work) -> Pending {
         self.next += 1;
         Pending {

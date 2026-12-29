@@ -497,6 +497,16 @@ impl ResumeIndex {
 }
 
 impl Item {
+    pub(crate) fn resumable_source(&self) -> Option<&Path> {
+        if self.state == Status::Partial
+            && let Kind::Resume(copy) = &self.record.kind
+        {
+            Some(&copy.source)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn is_batch(&self) -> bool {
         matches!(self.record.kind, Kind::Batch(_))
     }

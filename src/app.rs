@@ -1569,12 +1569,15 @@ impl Rove {
                 eprintln!("Rove session: {error}");
             }
             let job = this.operation_job.clone();
+            let id = this.transfers.active_id();
+            let shutdown = this.transfers.saved.shutdown(id);
             async move {
-                if let Some(job) = job {
+                if let Some(job) = &job {
                     while !job.snapshot().finished {
                         Timer::after(Duration::from_millis(20)).await;
                     }
                 }
+                shutdown.flush(job.map(|job| job.snapshot())).await;
             }
         }));
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
@@ -1767,6 +1770,7 @@ impl Rove {
         this.reload(0, cx);
         this.reload(1, cx);
         this.load_ai_history(cx);
+        this.load_saved_transfers(cx);
         this.scan_recovery(cx);
         this
     }

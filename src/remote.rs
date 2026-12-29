@@ -273,6 +273,7 @@ struct Job {
 }
 
 pub(crate) struct RemoteState {
+    pub(crate) restored: Option<u128>,
     dialog: Option<Dialog>,
     job: Option<Arc<Job>>,
     input: Entity<TextInput>,
@@ -316,6 +317,7 @@ impl RemoteState {
             });
         Self {
             dialog: None,
+            restored: None,
             job: None,
             input,
             focus: cx.focus_handle(),
@@ -478,6 +480,7 @@ impl Rove {
             Action::Relay(plan) => Some(Controls::new(plan.options.clone(), false, window, cx)),
             _ => None,
         };
+        self.remote.restored = None;
         self.remote.dialog = Some(Dialog {
             login,
             pane,
@@ -599,7 +602,8 @@ impl Rove {
                 }
                 self.transfer_controls = None;
                 self.focus.focus(window);
-                self.enqueue(work, cx);
+                let restored = self.remote.restored.take();
+                self.enqueue_saved(restored, work, cx);
             }
             Err(error) => {
                 if let Some(dialog) = self.remote.dialog.as_mut() {

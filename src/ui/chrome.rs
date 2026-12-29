@@ -290,13 +290,32 @@ impl Rove {
                         tool(
                             "show-transfers",
                             Icon::Clock,
-                            tr::transfers::OPEN_HINT.get(),
-                            if self.operation_job.is_some() {
+                            if self.transfers.saved.rows.is_empty() {
+                                tr::transfers::OPEN_HINT.get()
+                            } else {
+                                tr::saved_queue::BADGE.get()
+                            },
+                            if self.transfers.saved.warning {
+                                MARKED
+                            } else if self.operation_job.is_some()
+                                || !self.transfers.saved.rows.is_empty()
+                            {
                                 ACCENT
                             } else {
                                 MUTED
                             },
                         )
+                        .when(!self.transfers.saved.rows.is_empty(), |v| {
+                            v.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(ACCENT))
+                                    .child(self.transfers.saved.rows.len().to_string()),
+                            )
+                        })
+                        .when(self.transfers.saved.warning, |v| {
+                            v.child(div().text_color(rgb(MARKED)).child("!"))
+                        })
                         .on_click(
                             cx.listener(|this, _, w, cx| this.execute(Command::Transfers, w, cx)),
                         ),

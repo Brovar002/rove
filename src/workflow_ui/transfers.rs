@@ -1,7 +1,8 @@
 //! The activity bar stays compact. F12 opens the full queue and session history.
 use super::*;
 use crate::operations::{OperationSnapshot, Pause, volume};
-use crate::tr::transfers as text;
+use crate::tr::{saved_queue as saved, transfers as text};
+use crate::transfers::saved::{Review, Saved};
 use crate::transfers::{Retry, Summary, Work};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ enum Action {
 enum Stage<'a> {
     Active(&'a OperationSnapshot, Duration),
     Queued(usize),
+    Saved(usize, &'a Saved, bool),
     Recent(&'a OperationSnapshot, Duration, Option<&'a Retry>),
 }
 
@@ -29,6 +31,14 @@ struct Row<'a> {
 impl Row<'_> {
     fn state(&self) -> (&'static str, Icon, u32) {
         match self.stage {
+            Stage::Saved(_, _, true) => (saved::CHECKING.get(), Icon::Clock, ACCENT),
+            Stage::Saved(_, row, _) if row.issue.is_some() => {
+                (text::REVIEW.get(), Icon::Alert, GOLD)
+            }
+            Stage::Saved(_, row, _) if row.started() => {
+                (saved::INTERRUPTED.get(), Icon::Pause, GOLD)
+            }
+            Stage::Saved(..) => (saved::SAVED.get(), Icon::Clock, ACCENT),
             Stage::Queued(_) => (text::WAITING.get(), Icon::Clock, MUTED),
             Stage::Active(s, _) if s.cancelled => (tr::remote::STOPPING.get(), Icon::Stop, GOLD),
             Stage::Active(s, _) if s.pause == Pause::Requested => {
@@ -56,13 +66,13 @@ impl Row<'_> {
     fn snapshot(&self) -> Option<&OperationSnapshot> {
         match self.stage {
             Stage::Active(s, _) | Stage::Recent(s, ..) => Some(s),
-            Stage::Queued(_) => None,
+            Stage::Queued(_) | Stage::Saved(..) => None,
         }
     }
 
     fn metrics(&self) -> String {
         match self.stage {
-            Stage::Queued(index) => format!("#{}", index + 1),
+            Stage::Queued(index) | Stage::Saved(index, ..) => format!("#{}", index + 1),
             Stage::Active(s, _) if s.total_bytes > 0 => {
                 format!("{:.0}%", super::progress::fraction(s) * 100.)
             }
@@ -86,7 +96,9 @@ impl Row<'_> {
                 }
                 buttons.push((Action::Cancel, tr::common::CANCEL.get(), "Del", Icon::Stop));
             }
-            Stage::Queued(index) => {
+            Stage::Saved(_, _, true) => {}
+            Stage::Queued(index) | Stage::Saved(index, ..) => {
+                let restored = matches!(self.stage, Stage::Saved(..));
                 if index > 0 {
                     buttons.push((
                         Action::Earlier,
@@ -98,7 +110,19 @@ impl Row<'_> {
                 if index + 1 < waiting {
                     buttons.push((Action::Later, text::LATER.get(), "Alt+↓", Icon::Down));
                 }
-                buttons.push((Action::Cancel, text::REMOVE.get(), "Del", Icon::Close));
+                buttons.push((
+                    Action::Cancel,
+                    if restored {
+                        saved::FORGET.get()
+                    } else {
+                        text::REMOVE.get()
+                    },
+                    "Del",
+                    Icon::Close,
+                ));
+                if restored {
+                    buttons.push((Action::Retry, saved::REVIEW.get(), "↵", Icon::ChevronRight));
+                }
             }
             Stage::Recent(_, _, Some(retry)) => {
                 let label = if matches!(retry, Retry::Review { .. }) {
@@ -118,6 +142,7 @@ impl Rove {
     fn transfer_count(&self) -> usize {
         usize::from(self.transfers.active.is_some())
             + self.operation_queue.len()
+            + self.transfers.saved.rows.len()
             + self.transfers.recent.len()
     }
     fn transfer_row(&self, mut i: usize) -> Option<Row<'_>> {
@@ -136,7 +161,21 @@ impl Rove {
                 stage: Stage::Queued(i),
             });
         }
-        let record = self.transfers.recent.get(i - self.operation_queue.len())?;
+        i -= self.operation_queue.len();
+        if let Some(record) = self.transfers.saved.rows.get(i) {
+            return Some(Row {
+                info: &record.summary,
+                stage: Stage::Saved(
+                    i,
+                    record,
+                    self.transfers.saved.checking == Some(record.summary.id),
+                ),
+            });
+        }
+        let record = self
+            .transfers
+            .recent
+            .get(i - self.transfers.saved.rows.len())?;
         Some(Row {
             info: &record.summary,
             stage: Stage::Recent(&record.snapshot, record.elapsed, record.retry.as_ref()),
@@ -164,6 +203,7 @@ impl Rove {
 
     pub(crate) fn close_transfers(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.transfers.focus = None;
+        self.transfers.saved.checking = None;
         self.transfers.selected = None;
         self.restore_list_focus(w, cx);
         cx.notify();
@@ -228,35 +268,140 @@ impl Rove {
             {
                 self.cancel_operation(cx)
             }
+            (Stage::Saved(_, _, true), _) => {}
+            (Stage::Saved(_, entry, false), Action::Retry) => {
+                self.check_saved_transfer(entry.clone(), w, cx)
+            }
+            (Stage::Saved(_, _, false), Action::Cancel) => {
+                self.transfers.saved.remove(id);
+                self.select_transfer(index, cx);
+            }
+            (Stage::Saved(i, _, _), Action::Earlier) if i > 0 => {
+                self.transfers.saved.reorder(i, i - 1);
+                self.select_transfer(index - 1, cx);
+            }
+            (Stage::Saved(i, _, _), Action::Later) if i + 1 < self.transfers.saved.rows.len() => {
+                self.transfers.saved.reorder(i, i + 1);
+                self.select_transfer(index + 1, cx);
+            }
             (Stage::Queued(i), Action::Cancel) => {
+                self.transfers.saved.remove(id);
                 self.operation_queue.remove(i);
                 self.select_transfer(index, cx);
             }
             (Stage::Queued(i), Action::Earlier) if i > 0 => {
+                self.transfers
+                    .saved
+                    .swap(id, self.operation_queue[i - 1].summary.id);
                 self.operation_queue.swap(i, i - 1);
                 self.select_transfer(index - 1, cx);
             }
             (Stage::Queued(i), Action::Later) if i + 1 < self.operation_queue.len() => {
+                self.transfers
+                    .saved
+                    .swap(id, self.operation_queue[i + 1].summary.id);
                 self.operation_queue.swap(i, i + 1);
                 self.select_transfer(index + 1, cx);
             }
             (Stage::Recent(_, _, Some(retry)), Action::Retry) => {
                 let retry = retry.clone();
                 self.close_transfers(w, cx);
-                self.retry_operation(retry, w, cx);
+                self.retry_operation(retry, None, w, cx);
             }
             _ => {}
         }
         cx.notify();
     }
 
-    fn retry_operation(&mut self, retry: Retry, w: &mut Window, cx: &mut Context<Self>) {
+    fn check_saved_transfer(&mut self, row: Saved, w: &mut Window, cx: &mut Context<Self>) {
+        if self.transfers.saved.checking.is_some() {
+            return;
+        }
+        let id = row.summary.id;
+        self.transfers.saved.checking = Some(id);
+        let task = cx.background_executor().spawn(async move { row.review() });
+        cx.spawn_in(w, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, w, cx| {
+                if this.transfers.saved.checking != Some(id) {
+                    return;
+                }
+                this.transfers.saved.checking = None;
+                cx.notify();
+                if this.quitting
+                    || this.has_conflict()
+                    || !this.transfers.open()
+                    || !this
+                        .transfer_row(this.transfer_index())
+                        .is_some_and(|r| r.info.id == id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(Review::Local(request, guard, options)) => {
+                        this.close_transfers(w, cx);
+                        this.review_local_transfer(request, guard, options, w, cx);
+                    }
+                    Ok(Review::Remote(key, retry)) => this.retry_operation(retry, Some(key), w, cx),
+                    Err(error) => this.saved_issue(
+                        id,
+                        match error.kind() {
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                                saved::UNAVAILABLE.get().into()
+                            }
+                            _ => error.to_string(),
+                        },
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn saved_issue(&mut self, id: u64, message: String) {
+        if let Some(row) = self
+            .transfers
+            .saved
+            .rows
+            .iter_mut()
+            .find(|row| row.summary.id == id)
+        {
+            row.issue = Some(message);
+        }
+    }
+
+    fn missing_transfer_panes(&mut self, key: Option<u128>) {
+        if let Some(key) = key
+            && let Some(row) = self
+                .transfers
+                .saved
+                .rows
+                .iter_mut()
+                .find(|row| row.key == key)
+        {
+            row.issue = Some(text::REOPEN.get().into());
+        } else {
+            self.status = Some(text::REOPEN.get().into());
+        }
+    }
+
+    fn retry_operation(
+        &mut self,
+        retry: Retry,
+        key: Option<u128>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (authority, local, remote) = match &retry {
             Retry::Relay(plan) => {
                 if let Some(pane) = (0..2).find(|&side| self.relay_sessions(side, plan).is_some()) {
+                    if key.is_some() {
+                        self.close_transfers(w, cx);
+                    }
                     self.review_relay(pane, plan.clone(), w, cx);
+                    self.remote.restored = key;
                 } else {
-                    self.status = Some(text::REOPEN.get().into());
+                    self.missing_transfer_panes(key);
                 }
                 return;
             }
@@ -285,22 +430,39 @@ impl Rove {
         };
         let Some(pane) = (0..2).find(|&i| {
             let other = self.panes[1 - i].tab();
-            self.panes[i].tab().remote.as_ref().is_some_and(|r| {
-                &r.authority == authority && &r.directory == remote && r.client().is_connected()
-                    && r.issue.is_none()
-                    && !matches!(&retry,Retry::Transfer(copy) if copy.login!=r.login || Some(copy.local_id)!=other.directory_id || !other.is_folder())
-            }) && other.remote.is_none()
-                && other.archive.is_none()
+            let Some(r) = &self.panes[i].tab().remote else {
+                return false;
+            };
+            let (login, local_id) = match &retry {
+                Retry::Transfer(copy) => (&copy.login, copy.local_id),
+                Retry::Review {
+                    login, local_id, ..
+                } => (login, *local_id),
+                _ => unreachable!(),
+            };
+            &r.authority == authority
+                && &r.directory == remote
+                && &r.login == login
+                && r.client().is_connected()
+                && r.issue.is_none()
+                && other.is_folder()
                 && &other.path == local
+                && other.directory_id == Some(local_id)
         }) else {
-            self.status = Some(text::REOPEN.get().into());
+            self.missing_transfer_panes(key);
             return;
         };
+        if key.is_some() {
+            self.close_transfers(w, cx);
+        }
         match retry {
-            Retry::Transfer(copy) => self.review_transfer(pane, copy, w, cx),
+            Retry::Transfer(copy) => {
+                self.review_transfer(pane, copy, w, cx);
+                self.remote.restored = key;
+            }
             Retry::Review { upload, .. } => {
                 self.active = if upload { 1 - pane } else { pane };
-                self.open_compare(true, w, cx);
+                self.compare_saved(key, true, w, cx);
             }
             Retry::Local(..) | Retry::Relay(_) => unreachable!(),
         }
@@ -385,6 +547,7 @@ impl Rove {
         let id = selected.as_ref().map(|r| r.info.id);
         let queued = self.operation_queue.len();
         let recent = self.transfers.recent.len();
+        let held = self.transfers.saved.rows.len();
         let focus = self.transfers.focus.as_ref().unwrap();
         let height = (f32::from(w.viewport_size().height) - 160.).clamp(335., 536.);
         let list_h = (count.clamp(1, 7) as f32 * 38.).min(height - 230.);
@@ -422,6 +585,14 @@ impl Rove {
                                 .child(tr::workflow::queued(&queued)),
                         )
                     })
+                    .when(held > 0, |v| {
+                        v.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(ACCENT))
+                                .child(saved::held(&held)),
+                        )
+                    })
                     .child(div().flex_1())
                     .when(queued > 0, |v| {
                         v.child(
@@ -433,7 +604,9 @@ impl Rove {
                                         .into()
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.operation_queue.clear();
+                                    for pending in this.operation_queue.drain(..) {
+                                        this.transfers.saved.remove(pending.summary.id);
+                                    }
                                     this.select_transfer(0, cx);
                                 })),
                         )
@@ -458,6 +631,17 @@ impl Rove {
                             .on_click(cx.listener(|this, _, w, cx| this.close_transfers(w, cx))),
                     ),
             );
+        if self.transfers.saved.warning {
+            content = content.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .text_color(rgb(GOLD))
+                    .text_size(px(11.))
+                    .whitespace_normal()
+                    .child(saved::WARNING.get()),
+            );
+        }
         if let Some(row) = selected {
             let item = row.info.id;
             let info = row.info;
@@ -505,6 +689,31 @@ impl Rove {
                         })
                         .when(!info.target.is_empty(), |el| {
                             el.child(detail(tr::common::TO.get(), info.target.clone()))
+                        })
+                        .map(|el| {
+                            let Stage::Saved(_, entry, _) = row.stage else {
+                                return el;
+                            };
+                            let detail = entry.description();
+                            let hint = match entry.summary.kind {
+                                crate::transfers::Kind::Local(_) => saved::LOCAL_HINT.get(),
+                                crate::transfers::Kind::Sync => saved::SYNC_HINT.get(),
+                                _ => saved::REMOTE_HINT.get(),
+                            };
+                            el.when(!detail.is_empty(), |el| {
+                                el.child(div().truncate().text_color(rgb(ACCENT)).child(detail))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .whitespace_normal()
+                                    .text_color(rgb(if entry.issue.is_some() {
+                                        GOLD
+                                    } else {
+                                        DETAIL
+                                    }))
+                                    .child(entry.issue.clone().unwrap_or_else(|| hint.to_owned())),
+                            )
                         })
                         .when_some(row.snapshot(), |el, s| {
                             el.when_some(s.detail.as_ref(), |v, detail| {
@@ -582,34 +791,45 @@ impl Rove {
                                             crate::kit::duration(duration.as_secs())
                                         )
                                     }
+                                    Stage::Saved(..) => saved::SAVED_HINT.get().to_owned(),
                                     _ => text::KEYS.get().to_owned(),
                                 }),
                         )
-                        .children(row.actions(queued).into_iter().map(
-                            |(action, caption, shortcut, symbol)| {
-                                button(
-                                    ("transfer-action", action as usize),
-                                    if matches!(action, Action::Cancel) {
-                                        Tone::Danger
-                                    } else {
-                                        Tone::Standard
-                                    },
-                                )
-                                .child(glyph(
-                                    symbol,
-                                    if matches!(action, Action::Cancel) {
-                                        RED
-                                    } else {
-                                        ACCENT
-                                    },
-                                ))
-                                .child(caption)
-                                .child(key(shortcut))
-                                .on_click(cx.listener(
-                                    move |this, _, w, cx| this.act_on_transfer(item, action, w, cx),
-                                ))
-                            },
-                        )),
+                        .children(
+                            row.actions(if matches!(row.stage, Stage::Saved(..)) {
+                                held
+                            } else {
+                                queued
+                            })
+                            .into_iter()
+                            .map(
+                                |(action, caption, shortcut, symbol)| {
+                                    button(
+                                        ("transfer-action", action as usize),
+                                        if matches!(action, Action::Cancel) {
+                                            Tone::Danger
+                                        } else {
+                                            Tone::Standard
+                                        },
+                                    )
+                                    .child(glyph(
+                                        symbol,
+                                        if matches!(action, Action::Cancel) {
+                                            RED
+                                        } else {
+                                            ACCENT
+                                        },
+                                    ))
+                                    .child(caption)
+                                    .child(key(shortcut))
+                                    .on_click(cx.listener(
+                                        move |this, _, w, cx| {
+                                            this.act_on_transfer(item, action, w, cx)
+                                        },
+                                    ))
+                                },
+                            ),
+                        ),
                 );
         } else {
             content = content.child(

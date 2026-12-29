@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) struct OperationDraft {
+    pub restored: Option<crate::transfers::saved::Guard>,
     pub kind: OperationKind,
     pub sources: Vec<PathBuf>,
     pub source_ids: Option<SourceIds>,
@@ -291,6 +292,7 @@ impl Rove {
             && matches!(kind, OperationKind::Copy | OperationKind::Move))
         .then(|| crate::workflow_ui::controls::Controls::new(Default::default(), true, window, cx));
         self.operation_draft = Some(OperationDraft {
+            restored: None,
             parent: OperationDraft::parent_for(&sources),
             scroll: Default::default(),
             kind,
@@ -364,6 +366,35 @@ impl Rove {
         cx.notify();
     }
 
+    pub(crate) fn review_local_transfer(
+        &mut self,
+        request: OperationRequest,
+        guard: crate::transfers::saved::Guard,
+        options: crate::transfer_options::Options,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let destination = destination_label(&request.destination, &self.home);
+        self.operation_input
+            .update(cx, |field, cx| field.set_text(&destination, cx));
+        self.operation_error = None;
+        self.operation_draft = Some(OperationDraft {
+            restored: Some(guard),
+            parent: OperationDraft::parent_for(&request.sources),
+            scroll: Default::default(),
+            kind: request.kind,
+            sources: request.sources,
+            source_ids: request.source_ids,
+            initial_destination: Some(request.destination.clone()),
+            archive: None,
+            base: request.destination,
+        });
+        self.transfer_controls = (request.kind != OperationKind::PasteCopy)
+            .then(|| crate::workflow_ui::controls::Controls::new(options, true, window, cx));
+        self.dialog_focus.focus(window);
+        cx.notify();
+    }
+
     pub fn confirm_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .operation_snapshot
@@ -423,9 +454,25 @@ impl Rove {
                 return;
             }
         };
+        let key = draft.restored.as_ref().map(|g| g.key);
+        let expected = if let Some(guard) = &draft.restored {
+            if draft.initial_destination.as_ref() != Some(&destination) {
+                self.operation_error = Some(crate::tr::saved_queue::FIXED_TARGET.get().into());
+                cx.notify();
+                return;
+            }
+            if let Err(error) = guard.check_options(&options) {
+                self.operation_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+            Some(guard.expected())
+        } else {
+            self.expected_destination(draft.kind, &destination, cx)
+        };
         let pending = QueuedOperation {
             options,
-            expected: self.expected_destination(draft.kind, &destination, cx),
+            expected,
             request: OperationRequest {
                 kind: draft.kind,
                 archive: draft.archive.clone(),
@@ -439,15 +486,20 @@ impl Rove {
         self.transfer_controls = None;
         self.operation_error = None;
         self.focus.focus(window);
-        self.enqueue(Work::Local(pending), cx);
+        self.enqueue_saved(key, Work::Local(pending), cx);
         cx.notify();
     }
 
     pub(crate) fn enqueue(&mut self, work: Work, cx: &mut Context<Self>) {
+        self.enqueue_saved(None, work, cx);
+    }
+
+    pub(crate) fn enqueue_saved(&mut self, key: Option<u128>, work: Work, cx: &mut Context<Self>) {
         if self.operation_job.is_none() && self.operation_queue.is_empty() {
             self.operation_errors.clear();
         }
-        self.operation_queue.push_back(self.transfers.add(work));
+        self.operation_queue
+            .push_back(self.transfers.admit(key, work));
         self.start_next_operation(cx);
         cx.notify();
     }
@@ -457,6 +509,11 @@ impl Rove {
             return;
         }
         if self.operation_job.is_some() {
+            return;
+        }
+        if let Some(front) = self.operation_queue.front()
+            && !self.transfers.saved.ready(front.summary.id)
+        {
             return;
         }
         let Some(pending) = self.operation_queue.pop_front() else {
@@ -519,6 +576,9 @@ impl Rove {
                                     tick || this.operation_snapshot.as_ref() != Some(&snapshot);
                                 if finished {
                                     let done_id = this.transfers.active_id();
+                                    if let Some(id) = done_id {
+                                        this.transfers.saved.finish(id, &snapshot, this.quitting);
+                                    }
                                     this.transfers.finish(&snapshot);
                                     if let Some(id) = done_id
                                         && !snapshot.can_undo
@@ -549,7 +609,8 @@ impl Rove {
                                     // Progress, failures and Undo have a single home in the activity strip.
                                     this.operation_job = None;
                                     if this.operation_queue.is_empty()
-                                        && !this.operation_errors.is_empty()
+                                        && (!this.operation_errors.is_empty()
+                                            || this.recovery.visible())
                                     {
                                         this.scan_recovery(cx);
                                     }
@@ -591,6 +652,9 @@ impl Rove {
                 failed
                     .errors
                     .push(crate::tr::workflow::start_failed(&error));
+                if let Some(id) = self.transfers.active_id() {
+                    self.transfers.saved.finish(id, &failed, self.quitting);
+                }
                 self.transfers.finish(&failed);
                 self.operation_snapshot = Some(failed);
                 self.status = Some(crate::tr::workflow::start_failed(&error));

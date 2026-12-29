@@ -85,6 +85,7 @@ pub enum CompareEvent {
         plan: Arc<crate::sftp::sync::Plan>,
         selected: Vec<bool>,
         authority: String,
+        login: crate::sftp::Login,
     },
     Reveal(Option<PathBuf>, Option<PathBuf>),
     Preview(PathBuf),

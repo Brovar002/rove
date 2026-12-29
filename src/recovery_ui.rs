@@ -333,6 +333,30 @@ impl Rove {
             .into_any_element()
     }
 
+    // The F12 row already offers the useful action for this exact partial
+    // file. Unrelated receipts, including backups, must remain visible.
+    pub(crate) fn show_recovery_strip(&self) -> bool {
+        let state = &self.recovery;
+        if !state.visible() {
+            return false;
+        }
+        if state.problem.is_none()
+            && let [item] = state.items.as_slice()
+            && let Some(source) = item.resumable_source()
+        {
+            return !self
+                .transfers
+                .saved
+                .rows
+                .iter()
+                .any(|row| row.covers(source, &item.target))
+                && self.operation_job.is_none()
+                && self.operation_queue.is_empty()
+                && !state.pending();
+        }
+        true
+    }
+
     pub(crate) fn recovery_strip(&self, cx: &Context<Self>) -> AnyElement {
         let s = &self.recovery;
         let (details, name, label) = if let Some(error) = &s.problem {

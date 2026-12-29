@@ -164,11 +164,11 @@ Separate masks with `;` or `,`. Use `?` for one character, `*` within one path c
 
 For local folders, enabling any of these options merges matching directories file by file. Unrelated files in the destination survive. If a folder collides with a file or link, the merge stops. A filtered move leaves the source directory structure in place for excluded files and undo. Merges are limited to 16,384 entries. A move of a whole folder to a free name on the same volume can still use a single rename.
 
-**After interruption**, check the destination for completed files first. For an eligible job, use `F12` and `Enter`. After restarting Rove, select the same source and destination and enable **Resume** again. A visible destination file never serves as a partial copy. Private staging files use disk space until a successful retry or manual cleanup. Keep the staging area intact if you plan to continue.
+**After interruption**, check the destination for completed files first. For an eligible job, use `F12` and `Enter`. After restarting Rove, [review the saved job](#after-a-restart) in F12. If no entry is available, choose the same source, destination and options manually. A visible destination file never serves as a partial copy. Private staging files use disk space until a successful retry or manual cleanup. Keep the staging area intact if you plan to continue.
 
 ### Background operations
 
-Press `F12` or click the clock to see the running job, waiting jobs and the last 32 results in this session. Local operations, SFTP transfers and SFTP sync plans share one queue. Press `Esc` to return to the files while work continues.
+Press `F12` or click the clock to see the running job, waiting jobs, transfers saved for review and the last 32 results in this session. Local operations, SFTP transfers and SFTP sync plans share one queue. Press `Esc` to return to the files while work continues.
 
 | Key | Action |
 | --- | --- |
@@ -176,9 +176,25 @@ Press `F12` or click the clock to see the running job, waiting jobs and the last
 | `Space` | Pause or resume the active job when available |
 | `⌥↑` / `⌥↓` | Move a waiting job earlier or later |
 | `Delete` or `⌫` | Request cancellation or remove a waiting job |
-| `Enter` | Retry an eligible copy or review an interrupted SFTP sync again |
+| `Enter` | Review a saved job, retry an eligible copy or compare folders again for SFTP sync |
 
-A pause takes effect at a safe stopping point. Some stages, including the final rename, must finish first. Creating a folder and packing an archive do not support pause. Rove offers a retry for eligible copies, resumable local moves and archive creation jobs that stopped before publishing any items and have no undo actions. For remote jobs, reopen the same folders with the original login methods first. Clearing history leaves files and backups in place. The queue does not resume after a restart.
+A pause takes effect at a safe stopping point. Some stages, including the final rename, must finish first. Creating a folder and packing an archive do not support pause. Rove offers a retry for eligible copies, resumable local moves and archive creation jobs that stopped before publishing any items and have no undo actions. For remote jobs, reopen the same folders with the original login methods first. Clearing history leaves saved transfers, files and backups in place.
+
+### After a restart
+
+A count by the clock means that transfers are available for review. Rove opens the file panes as usual. It waits for your confirmation before starting any saved transfer.
+
+1. Press `F12`. **Interrupted** identifies an operation that had started. **Saved** identifies work that was still waiting. Select a row to check its paths and masks. Use `⌥↑` / `⌥↓` (Linux `Alt+↑` / `Alt+↓`) to reorder the saved list.
+2. Press `Enter` to recheck the selected job. For local operations Rove verifies the original destination and selected sources. Review the remaining items and options, then confirm. `Esc` keeps the saved job. Other saved jobs stay idle.
+3. To forget an entry, select it in `F12` and press `Delete` or `Backspace`. This removes only the task description. Files, partial data and backups stay where they are.
+
+**File safety.** F5 scans folders again. F6 also checks the recorded directory contents. Rove omits individual items it can verify as completed. After an interruption **Skip identical** starts enabled to protect existing work. A partially merged folder requires this option. **Resume** reuses a verified private prefix only if the original job saved one. A copy without a checkpoint may need to start from the beginning. An unavailable volume, a changed source, or a move with an uncertain result can block review. Inspect both folders before starting a new operation.
+
+**SFTP.** Reconnect the original folders with the same server addresses and login methods. For two servers, reconnect both panes. Loading the queue does not launch SSH. Remote copies keep the original selection and options. A sync opens a fresh comparison so you can select the changes again. Existing server directories still block a copy. Inspect an incomplete directory transfer before retrying.
+
+**What is saved.** Local F5/F6, clipboard copies, SFTP uploads, downloads, transfers between servers and SFTP sync directions are eligible. Archive actions, folder creation, Trash and clipboard cuts stay in the current session. A same-folder clipboard copy with an uncertain generated name requires manual review. History and Undo remain session-only.
+
+Rove stores job descriptions in a private `transfers` directory under its state folder. They include paths, file metadata, masks, SFTP addresses and login methods, which can include a configured identity file path. They contain no password, key material or live connection. A window holds its own jobs exclusively. Limits are 4,096 selected roots per job, 4 MiB per record and 128 jobs or 32 MiB per window. A warning in F12 indicates a persistence problem. Normal transfers remain available.
 
 ### Undo and recovery
 

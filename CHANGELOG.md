@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Review interrupted and waiting transfers in F12 after restarting Rove. Check paths, masks and remaining files before continuing. SFTP connections and sync changes require a fresh confirmation.
+
 - Filter F5 copies and F6 local moves with include and exclude masks. Skip identical files by content and resume verified partial copies.
 - Copy between SFTP sessions through Rove. Recover an interrupted single-file upload or download with Resume, with one automatic reconnect attempt for key-based sessions.
 

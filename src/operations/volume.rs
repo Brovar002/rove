@@ -26,13 +26,15 @@ pub(crate) fn folder(kind: OperationKind, destination: &Path) -> Option<&Path> {
 // path waiting behind another job, start the lookup at enqueue time off the UI.
 pub(crate) enum Expected {
     Listed(Id),
+    // A recovered job must still match the selection shown after restart.
+    Restored(Id, Arc<crate::transfers::local::Local>),
     Pending(mpsc::Receiver<io::Result<Id>>),
 }
 
 impl Expected {
     fn resolve(self, shared: &Shared) -> io::Result<Id> {
         match self {
-            Self::Listed(id) => Ok(id),
+            Self::Listed(id) | Self::Restored(id, _) => Ok(id),
             Self::Pending(receiver) => loop {
                 shared.check_cancelled()?;
                 match receiver.recv_timeout(std::time::Duration::from_millis(100)) {

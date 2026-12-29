@@ -766,6 +766,12 @@ fn execute(
     options: &Options,
 ) -> io::Result<()> {
     shared.check_cancelled()?;
+    let restored = if let Some(volume::Expected::Restored(id, guard)) = &expected {
+        guard.validate(&request, *id, options)?;
+        Some(guard.clone())
+    } else {
+        None
+    };
     let folder = volume::folder(request.kind, &request.destination)
         .map(|path| volume::Destination::open(path, expected, shared))
         .transpose()?;
@@ -868,6 +874,11 @@ fn execute(
         request.kind,
         advanced.then_some(options),
     )?;
+    // The confirmation may have waited in the queue. Check all captured
+    // sources and targets again before this worker writes its first byte.
+    if let Some(guard) = restored {
+        guard.recheck(&shared.cancelled)?;
+    }
     {
         let mut state = shared.lock();
         state.snapshot.phase = OperationPhase::Running;

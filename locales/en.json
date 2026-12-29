@@ -1886,5 +1886,27 @@
     "via": "Through this computer, without a local copy.",
     "reconnecting": "Reconnecting…",
     "partial": "Partial copy saved. Retry with Resume enabled."
+  },
+  "saved_queue": {
+    "fixed_target": "Destination changed. Start a new transfer for a different folder.",
+    "badge": "Saved transfers · F12",
+    "saved": "Saved",
+    "interrupted": "Interrupted",
+    "checking": "Checking…",
+    "held": "Saved · %{count}",
+    "review": "Review",
+    "forget": "Forget",
+    "saved_hint": "Esc · keep for later",
+    "local_hint": "Review sources and destination. Folders will be scanned again.",
+    "remote_hint": "Connect the same SFTP folders before review.",
+    "sync_hint": "Compare again and select changes to apply.",
+    "warning": "Some transfers could not be saved or restored. Check the folders before retrying.",
+    "was_saved": "From F12",
+    "unavailable": "Check the source files and destination. Reconnect any missing drive and review again."
+  },
+  "queue_local": {
+    "check_copies": "A copy in this folder may already exist. Check the names before starting a new copy.",
+    "nothing_left": "No remaining items could be identified. Check the destination and remove this task from F12.",
+    "require_merge": "Keep Skip identical enabled to continue a partially copied folder."
   }
 }

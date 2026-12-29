@@ -74,12 +74,46 @@ fn children(root: &Path, cancel: &AtomicBool, owned: Option<&Manifest>) -> io::R
     Ok(digest.finalize().into())
 }
 
-pub(super) struct Stamp {
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Stamp {
     root: Fingerprint,
     tree: Option<[u8; 32]>,
 }
 
 impl Stamp {
+    pub(crate) fn for_queue(path: &Path, deep: bool, cancel: &AtomicBool) -> io::Result<Self> {
+        Self::before_publish(path, !deep, cancel)
+    }
+
+    pub(crate) fn identity(&self) -> volume::Id {
+        (self.root.device, self.root.inode)
+    }
+
+    pub(crate) fn directory(&self) -> bool {
+        self.root.is_directory()
+    }
+
+    pub(crate) fn valid_source(&self, deep: bool) -> bool {
+        (self.root.is_file()
+            || self.directory()
+            || self.root.mode & mode_bits(libc::S_IFMT) == mode_bits(libc::S_IFLNK))
+            && self.tree.is_some() == (deep && self.directory())
+    }
+
+    pub(crate) fn matches_move(&self, path: &Path) -> bool {
+        self.check(path, &AtomicBool::new(false)).is_ok()
+    }
+
+    pub(crate) fn matches_copy(
+        &self,
+        source: &Path,
+        other: &Self,
+        target: &Path,
+    ) -> io::Result<bool> {
+        resume::same_contents(source, &self.root, target, &other.root, None)
+    }
+
     // Validation is mandatory even if retaining a later undo action fails.
     pub(super) fn before_publish(
         path: &Path,

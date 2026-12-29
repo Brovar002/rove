@@ -34,13 +34,15 @@ fn compare(
     left: &mut File,
     right: &mut File,
     mut remaining: u64,
-    shared: &Shared,
+    shared: Option<&Shared>,
 ) -> io::Result<bool> {
     let mut a = vec![0; remaining.min(BLOCK as u64) as usize];
     let mut b = vec![0; a.len()];
     while remaining > 0 {
-        shared.checkpoint();
-        shared.check_cancelled()?;
+        if let Some(shared) = shared {
+            shared.checkpoint();
+            shared.check_cancelled()?;
+        }
         let n = remaining.min(BLOCK as u64) as usize;
         left.read_exact(&mut a[..n])?;
         right.read_exact(&mut b[..n])?;
@@ -75,19 +77,33 @@ pub(super) fn identical(source: &Source, path: &Path, shared: &Shared) -> io::Re
     let Some(target) = optional_fingerprint(path)? else {
         return Ok(false);
     };
+    same_contents(&source.path, stamp, path, &target, Some(shared))
+}
+
+pub(super) fn same_contents(
+    source: &Path,
+    stamp: &Fingerprint,
+    path: &Path,
+    target: &Fingerprint,
+    shared: Option<&Shared>,
+) -> io::Result<bool> {
     if !stamp.is_file() || !target.is_file() || stamp.size != target.size {
         return Ok(false);
     }
-    let mut input = read_file(&source.path, stamp)?;
-    let mut output = read_file(path, &target)?;
+    let mut input = read_file(source, stamp)?;
+    let mut output = read_file(path, target)?;
     #[cfg(target_os = "macos")]
     if !data_fork_only(&input) || !data_fork_only(&output) {
         return Ok(false);
     }
-    shared.lock().snapshot.detail = Some(local_extra::VERIFYING.get().to_owned());
+    if let Some(shared) = shared {
+        shared.lock().snapshot.detail = Some(local_extra::VERIFYING.get().to_owned());
+    }
     let equal = compare(&mut input, &mut output, stamp.size, shared);
-    shared.lock().snapshot.detail = None;
-    if fingerprint(&source.path)? != *stamp || fingerprint(path)? != target {
+    if let Some(shared) = shared {
+        shared.lock().snapshot.detail = None;
+    }
+    if fingerprint(source)? != *stamp || fingerprint(path)? != *target {
         return Err(io::Error::other(text::REPLACEMENT_CONFLICT.get()));
     }
     equal
@@ -156,7 +172,7 @@ pub(super) fn copy(
     let result = (|| -> io::Result<()> {
         if initial.size > 0 {
             shared.lock().snapshot.detail = Some(local_extra::VERIFYING.get().to_owned());
-            if !compare(&mut input, &mut output, initial.size, shared)?
+            if !compare(&mut input, &mut output, initial.size, Some(shared))?
                 || private_file(&output, id)? != initial
             {
                 return Err(changed());
@@ -190,7 +206,7 @@ pub(super) fn copy(
         output.rewind()?;
         shared.lock().snapshot.detail = Some(local_extra::VERIFYING.get().to_owned());
         if before.size != stamp.size
-            || !compare(&mut input, &mut output, stamp.size, shared)?
+            || !compare(&mut input, &mut output, stamp.size, Some(shared))?
             || private_file(&output, id)? != before
             || fingerprint(&payload)? != before
         {

@@ -46,6 +46,54 @@ fn changed() -> io::Error {
 }
 
 impl Plan {
+    /// Export the same untrusted listing attributes checked by an ordinary F5.
+    /// No session, open handle or cached file content is part of this snapshot.
+    pub(crate) fn listing(&self) -> impl Iterator<Item = (&Path, u64, u32, u32)> {
+        self.stamps
+            .iter()
+            .map(|s| (s.path.as_path(), s.size, s.mode, s.modified))
+    }
+
+    pub(crate) fn restore(
+        (from, from_login, source): (String, Login, PathBuf),
+        (to, to_login, target): (String, Login, PathBuf),
+        rows: Vec<(PathBuf, u64, u32, u32)>,
+    ) -> io::Result<Self> {
+        remote_path(&source)?;
+        remote_path(&target)?;
+        if reserved(&target) {
+            return Err(invalid(tr::remote_trash::UNSAFE_FOLDER.get()));
+        }
+        let sources: Vec<_> = rows.iter().map(|r| r.0.clone()).collect();
+        validate_sources(&sources)?;
+        let mut stamps = Vec::with_capacity(rows.len());
+        for (path, size, mode, modified) in rows {
+            if path.parent() != Some(&source)
+                || (from == to && target.starts_with(&path))
+                || !matches!(mode & 0o170000, 0o040000 | 0o100000)
+            {
+                return Err(changed());
+            }
+            stamps.push(RenameSource {
+                path,
+                size,
+                mode,
+                modified,
+            });
+        }
+        Ok(Self {
+            from,
+            to,
+            from_login,
+            to_login,
+            source,
+            target,
+            sources,
+            stamps,
+            options: Options::default(),
+        })
+    }
+
     pub(crate) fn prepare(
         source: &Tab,
         target: &Tab,

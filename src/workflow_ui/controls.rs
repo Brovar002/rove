@@ -264,6 +264,12 @@ impl Rove {
             options.fields[0].read(cx).focus_handle.focus(w);
         } else if self.remote.is_open() {
             self.remote.focus.focus(w);
+        } else if self
+            .operation_draft
+            .as_ref()
+            .is_some_and(|d| d.restored.is_some())
+        {
+            self.dialog_focus.focus(w);
         } else {
             self.operation_input.read(cx).focus_handle.focus(w);
         }
@@ -280,6 +286,12 @@ impl Rove {
         }
         let main = if self.remote.is_open() {
             &self.remote.focus
+        } else if self
+            .operation_draft
+            .as_ref()
+            .is_some_and(|d| d.restored.is_some())
+        {
+            &self.dialog_focus
         } else {
             &self.operation_input.read(cx).focus_handle
         };
