@@ -464,16 +464,12 @@ impl Directory {
         {
             return Err(io::Error::other(text::PROTECTED_FILE.get()));
         }
-        let mode = content.old.map_or_else(
-            || {
-                if content.source.meta.mode & 0o100 != 0 {
-                    0o700
-                } else {
-                    0o600
-                }
-            },
-            |old| old.meta.mode & 0o777,
-        );
+        let new_mode = if content.source.meta.mode & 0o100 != 0 {
+            0o700
+        } else {
+            0o600
+        };
+        let mode = content.old.map_or(new_mode, |old| old.meta.mode & 0o777);
         if content.parent.lookup(content.name, cx)? != Some(content.source.meta) {
             return Err(stale(&content.parent.path.join(content.name)));
         }

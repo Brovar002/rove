@@ -44,32 +44,6 @@ impl PatchPreview {
     }
 }
 
-#[cfg(test)]
-mod preview_tests {
-    use super::PatchPreview;
-    #[test]
-    fn proposals_hide_only_the_generated_header_and_keep_prefixed_code() {
-        let preview = PatchPreview::new(
-            "x.rs\n--- baseline\n+++ working\n@@ -12,2 +12,2 @@\n--- old\n+++ new\n context\n",
-            Some("x.rs"),
-            10,
-        );
-        assert_eq!(preview.len(), 4);
-        assert_eq!(preview.totals(), (1, 1));
-        assert_eq!(preview.0.rows[1].old, Some(12));
-        assert_eq!(preview.0.rows[2].new, Some(12));
-        assert_eq!(preview.0.rows[3].new, Some(13));
-        assert!(!preview.clipped());
-        let meta = PatchPreview::new(
-            "x.rs\nBinary content\nPermissions 644 → 755\n",
-            Some("x.rs"),
-            1,
-        );
-        assert!(meta.clipped());
-        assert_eq!(meta.0.rows[0].text, "Binary content");
-    }
-}
-
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace=rove_git,no_json)]
 struct GitKey(&'static str);
@@ -713,5 +687,31 @@ fn side_at(index: usize) -> Side {
         0 => Side::Ours,
         1 => Side::Theirs,
         _ => Side::Manual,
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::PatchPreview;
+    #[test]
+    fn proposals_hide_only_the_generated_header_and_keep_prefixed_code() {
+        let preview = PatchPreview::new(
+            "x.rs\n--- baseline\n+++ working\n@@ -12,2 +12,2 @@\n--- old\n+++ new\n context\n",
+            Some("x.rs"),
+            10,
+        );
+        assert_eq!(preview.len(), 4);
+        assert_eq!(preview.totals(), (1, 1));
+        assert_eq!(preview.0.rows[1].old, Some(12));
+        assert_eq!(preview.0.rows[2].new, Some(12));
+        assert_eq!(preview.0.rows[3].new, Some(13));
+        assert!(!preview.clipped());
+        let meta = PatchPreview::new(
+            "x.rs\nBinary content\nPermissions 644 → 755\n",
+            Some("x.rs"),
+            1,
+        );
+        assert!(meta.clipped());
+        assert_eq!(meta.0.rows[0].text, "Binary content");
     }
 }

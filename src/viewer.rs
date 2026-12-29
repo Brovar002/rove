@@ -499,10 +499,10 @@ impl FileViewer {
         self.stop_follow();
         self.panel_match = None;
         let Some(page) = self.page() else { return };
-        let from = self.hit.map_or_else(
-            || if backwards { page.end } else { page.start },
-            |h| if backwards { h.start } else { h.end },
-        );
+        let edge = if backwards { page.end } else { page.start };
+        let from = self
+            .hit
+            .map_or(edge, |h| if backwards { h.start } else { h.end });
         let request = Request {
             query: self.query.clone(),
             codec: (!page.hex).then_some(page.codec),
