@@ -8,6 +8,7 @@ use gpui::{AppContext as _, Context, Window};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct QueuedOperation {
+    pub options: crate::transfer_options::Options,
     pub expected: Option<operations::volume::Expected>,
     pub request: OperationRequest,
     pub cut: Option<isize>,
@@ -189,6 +190,7 @@ impl Rove {
         };
         self.enqueue(
             crate::transfers::Work::Local(QueuedOperation {
+                options: Default::default(),
                 expected,
                 request: OperationRequest {
                     kind,

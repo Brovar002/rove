@@ -1,5 +1,6 @@
 //! File action dialogs. All filesystem work, including conflict metadata,
 //! stays in the workers. Rendering uses only the draft and the latest snapshot.
+pub(crate) mod controls;
 pub(crate) mod paths;
 mod progress;
 mod sessions;
@@ -431,8 +432,9 @@ impl Rove {
     }
 
     pub(crate) fn page_sources(&self, direction: isize, cx: &mut Context<Self>) {
+        let visible = self.visible_sources();
         if let Some(draft) = &self.operation_draft
-            && draft.sources.len() > VISIBLE_SOURCES
+            && draft.sources.len() > visible
             && !self.has_conflict()
         {
             let first = {
@@ -446,8 +448,8 @@ impl Rove {
                     })
             };
             let next = first
-                .saturating_add_signed(direction * VISIBLE_SOURCES as isize)
-                .min(draft.sources.len() - VISIBLE_SOURCES);
+                .saturating_add_signed(direction * visible as isize)
+                .min(draft.sources.len() - visible);
             draft
                 .scroll
                 .scroll_to_item_strict(next, ScrollStrategy::Top);
@@ -504,7 +506,16 @@ impl Rove {
         )
     }
 
-    fn operation_dialog(&self, draft: &OperationDraft, cx: &Context<Self>) -> Div {
+    fn visible_sources(&self) -> usize {
+        if self.transfer_controls.as_ref().is_some_and(|c| c.expanded) {
+            2
+        } else if self.transfer_controls.is_some() {
+            4
+        } else {
+            VISIBLE_SOURCES
+        }
+    }
+    fn operation_dialog(&self, draft: &OperationDraft, window: &Window, cx: &Context<Self>) -> Div {
         let (title, symbol) = if draft.archive.is_some() {
             (tr::workflow::EXTRACT_FROM_ARCHIVE.get(), Icon::Package)
         } else {
@@ -576,7 +587,7 @@ impl Rove {
                                         .text_size(px(11.)),
                                     )
                                 })
-                                .when(count > VISIBLE_SOURCES, |v| {
+                                .when(count > self.visible_sources(), |v| {
                                     v.when(draft.parent.is_none(), |s| s.child(div().flex_1()))
                                         .child(key("PgUp"))
                                         .child(key("PgDn"))
@@ -589,7 +600,9 @@ impl Rove {
                                 .rounded(px(2.))
                                 .border_1()
                                 .border_color(rgb(LINE))
-                                .h(px(2. + SOURCE_HEIGHT * count.min(VISIBLE_SOURCES) as f32))
+                                .h(px(
+                                    2. + SOURCE_HEIGHT * count.min(self.visible_sources()) as f32
+                                ))
                                 .overflow_hidden()
                                 .child(
                                     uniform_list(
@@ -680,11 +693,25 @@ impl Rove {
                             .p(px(3.))
                             .rounded(px(2.))
                             .border_1()
-                            .border_color(rgb(if self.operation_error.is_some() {
-                                RED
-                            } else {
-                                ACCENT
-                            }))
+                            .border_color(rgb(
+                                if self.operation_error.is_some()
+                                    && self
+                                        .transfer_controls
+                                        .as_ref()
+                                        .is_none_or(|c| c.invalid.is_none())
+                                {
+                                    RED
+                                } else if !self
+                                    .operation_input
+                                    .read(cx)
+                                    .focus_handle
+                                    .is_focused(window)
+                                {
+                                    LINE
+                                } else {
+                                    ACCENT
+                                },
+                            ))
                             .id("operation-destination")
                             .when(input.width() > 76, |field| {
                                 field.hoverable_tooltip(move |_, cx| paths::tooltip(&input, cx))
@@ -692,6 +719,9 @@ impl Rove {
                             .child(self.operation_input.clone()),
                     ),
             );
+        }
+        if let Some(controls) = &self.transfer_controls {
+            body = body.child(controls.view(draft.kind == OperationKind::Move, window, cx));
         }
         let heading = header(symbol, if trash { RED } else { ACCENT }, title)
             .child(div().flex_1())
@@ -757,7 +787,7 @@ impl Rove {
         }
     }
 
-    pub fn operation_overlay(&self, cx: &Context<Self>) -> AnyElement {
+    pub fn operation_overlay(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let conflict = self
             .operation_snapshot
             .as_ref()
@@ -765,7 +795,7 @@ impl Rove {
         let content = if let Some(c) = conflict {
             self.conflict_dialog(c, cx)
         } else if let Some(draft) = &self.operation_draft {
-            self.operation_dialog(draft, cx)
+            self.operation_dialog(draft, window, cx)
         } else {
             return div().into_any_element();
         };
@@ -786,6 +816,8 @@ impl Rove {
                 .is_some_and(|d| matches!(d.kind, OperationKind::PackArchive(_)))
             {
                 "RoveModal RoveOperation RovePack"
+            } else if self.transfer_controls.is_some() {
+                "RoveModal RoveOperation RoveOptions"
             } else {
                 "RoveModal RoveOperation"
             })
@@ -797,6 +829,7 @@ impl Rove {
                     this.cycle_format(true, w, cx)
                 }),
             )
+            .map(|overlay| controls::bind(overlay, cx))
             .track_focus(&self.dialog_focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(

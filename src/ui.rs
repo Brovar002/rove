@@ -1844,7 +1844,7 @@ impl Render for Rove {
                 element.child(self.transfer_panel(window, cx))
             })
             .when(self.operation_draft.is_some() || conflict, |element| {
-                element.child(self.operation_overlay(cx))
+                element.child(self.operation_overlay(window, cx))
             })
     }
 }

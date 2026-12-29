@@ -1121,7 +1121,7 @@
     "ipv6_missing_bracket": "Close the IPv6 address with ]",
     "ipv6_port_syntax": "You can add :port after ]",
     "keep_existing_notice": "Existing items are kept. Nested Rove backups and trash are skipped.",
-    "local_panel_required": "Open a local folder in the other panel for SFTP transfers",
+    "local_panel_required": "Choose a local or SFTP folder in each pane",
     "measuring": "Calculating transfer size…",
     "more": "%{count} more",
     "name_not_editable": "This name cannot be edited",
@@ -1150,7 +1150,7 @@
     "symlink_open_disabled": "Opening links on the server is disabled",
     "transfer_estimate": "%{rate}/s   ·   ~%{eta} left",
     "transfer_requires_copy": "Choose Copy to transfer files over SFTP",
-    "transfer_skipped": "%{title} · done · Rove folders skipped · %{count}",
+    "transfer_skipped": "%{title} · %{count} skipped",
     "transferred": "Transferred · %{size}",
     "upload": "Upload  ↵",
     "upload_title": "Upload to server",
@@ -1621,7 +1621,7 @@
     "paused": "Paused",
     "pausing": "Pausing…",
     "remove": "Remove",
-    "reopen": "Reopen the same local and SFTP folders to review this job.",
+    "reopen": "Reopen the same folders with the original SFTP login method.",
     "review": "Review again",
     "sync": "SFTP sync",
     "title": "Background operations",
@@ -1855,5 +1855,36 @@
     "destination": "Choose a destination folder in the other pane.",
     "summary": "%{checked} checked · %{skipped} skipped",
     "empty": "No results. Edit the search or refresh."
+  },
+  "local_extra": {
+    "resume_saved": "Partial copy kept at %{path}. Repeat the transfer with Resume enabled.",
+    "resume_invalid": "The partial copy has changed. Its contents were preserved. Retry without Resume.",
+    "verifying": "Comparing file contents…",
+    "merge_blocked": "Cannot merge a folder into a file or symbolic link at %{path}."
+  },
+  "relay_extra": {
+    "separate_sessions": "Open a separate SFTP connection in each panel.",
+    "overlap": "Choose a destination outside the selected folder and its contents.",
+    "changed": "The source or destination changed. Check both panels before retrying."
+  },
+  "sftp_extra": {
+    "resume_changed": "The partial transfer changed. Rove left the files untouched. Retry with resume turned off.",
+    "resume_busy": "This file is already being transferred."
+  },
+  "transfer_controls": {
+    "invalid_mask": "Check your masks. Use up to 64 names or relative paths.",
+    "options": "Options",
+    "include": "Include",
+    "exclude": "Exclude",
+    "skip": "Skip identical",
+    "resume": "Resume",
+    "filtered": "Masks",
+    "move_hint": "Skipped files stay in the source folder.",
+    "resume_hint": "Keep partial files for verified resume after interruption.",
+    "mask_hint": "Separate masks with a semicolon · **/ matches subfolders",
+    "relay": "SFTP → SFTP",
+    "via": "Through this computer, without a local copy.",
+    "reconnecting": "Reconnecting…",
+    "partial": "Partial copy saved. Retry with Resume enabled."
   }
 }

@@ -36,6 +36,7 @@ pub(crate) struct Item {
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub(super) enum Kind {
     Copy,
+    Resume(Box<PartialCopy>),
     #[serde(alias = "Zip")]
     Archive,
     Replacement {
@@ -45,6 +46,16 @@ pub(super) enum Kind {
     Batch(crate::bulk::RenameBatch),
     Rename(Fingerprint),
     Undo(Fingerprint),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub(super) struct PartialCopy {
+    #[serde(with = "session::stored_path")]
+    pub(super) source: PathBuf,
+    pub(super) stamp: Fingerprint,
+    pub(super) moving: bool,
+    pub(super) replaced: Option<Fingerprint>,
+    pub(super) incoming: Id,
 }
 
 type Id = (u64, u64);
@@ -377,6 +388,114 @@ fn read_locked(path: &Path) -> io::Result<Option<(ReceiptLock, Record)>> {
     Ok(Some((file, record)))
 }
 
+// Read the private receipt directory once per command, even when merging
+// thousands of small files. Reopen and lock the matching receipt before use.
+#[derive(Default)]
+pub(super) struct ResumeIndex(HashMap<PathBuf, Vec<PathBuf>>);
+
+impl ResumeIndex {
+    pub(super) fn load(shared: &Shared) -> io::Result<Self> {
+        let mut index = Self::default();
+        #[cfg(test)]
+        if std::env::var_os("ROVE_TEST_TRANSFER_CHILD").is_none() {
+            return Ok(index);
+        }
+        let root = store();
+        if let Err(e) = private_dir(&root) {
+            return if e.kind() == io::ErrorKind::NotFound {
+                Ok(index)
+            } else {
+                Err(e)
+            };
+        }
+        for entry in fs::read_dir(root)? {
+            shared.checkpoint();
+            shared.check_cancelled()?;
+            let path = entry?.path();
+            if stage_name(&path).is_some_and(|s| s.starts_with(".rove-operation-"))
+                && let Ok(Some((_, record))) = read_locked(&path)
+                && matches!(record.kind, Kind::Resume(_))
+            {
+                index.0.entry(record.target).or_default().push(path);
+            }
+        }
+        Ok(index)
+    }
+
+    pub(super) fn take(
+        &mut self,
+        source: &Source,
+        target: &Target,
+        moving: bool,
+    ) -> io::Result<Option<(Stage, Id)>> {
+        let parent = target.path.parent().ok_or_else(changed)?;
+        #[cfg(test)]
+        if std::env::var_os("ROVE_TEST_TRANSFER_CHILD").is_none() {
+            for entry in fs::read_dir(parent)? {
+                let stage = entry?.path();
+                let path = store_for(&stage)
+                    .join(stage.file_name().unwrap())
+                    .with_extension("json");
+                if stage_name(&path).is_some() && path.exists() {
+                    self.0.entry(target.path.clone()).or_default().push(path);
+                }
+            }
+        }
+        for receipt in self.0.remove(&target.path).unwrap_or_default() {
+            let Ok(Some((lock, record))) = read_locked(&receipt) else {
+                continue;
+            };
+            let Kind::Resume(part) = record.kind else {
+                continue;
+            };
+            if record.target != target.path
+                || part.source != source.path
+                || part.stamp != source.manifest[Path::new("")]
+                || part.moving != moving
+                || part.replaced != target.replace
+                || directory_id(parent)? != record.parent
+            {
+                continue;
+            }
+            let path = parent.join(stage_name(&receipt).ok_or_else(changed)?);
+            let Some(identity) = optional_fingerprint(&path)? else {
+                continue;
+            };
+            private_dir(&path)?;
+            if id(&identity) != record.stage || path.canonicalize()? != path {
+                return Err(changed());
+            }
+            let incoming = path.join("incoming");
+            let Some(file) = optional_fingerprint(&incoming)? else {
+                continue;
+            };
+            if !file.is_file() || id(&file) != part.incoming {
+                return Err(changed());
+            }
+            let ticket = Ticket {
+                path: receipt,
+                lock,
+                parent: record.parent,
+            };
+            return Ok(Some((
+                Stage {
+                    pending: Some(incoming),
+                    owned: Manifest::new(),
+                    #[cfg(test)]
+                    fixture: false,
+                    archive_list: None,
+                    ticket: Some(ticket),
+                    path,
+                    identity,
+                    preserve: true,
+                },
+                part.incoming,
+            )));
+        }
+        Ok(None)
+    }
+}
+
 impl Item {
     pub(crate) fn is_batch(&self) -> bool {
         matches!(self.record.kind, Kind::Batch(_))
@@ -411,7 +530,7 @@ impl Record {
         let mut item = Item {
             target: self.target.clone(),
             held: match self.kind {
-                Kind::Copy | Kind::Rename(_) => stage.join("incoming"),
+                Kind::Copy | Kind::Resume(_) | Kind::Rename(_) => stage.join("incoming"),
                 Kind::Archive => stage.join(
                     crate::archive::Format::from_path(&self.target)
                         .ok_or_else(changed)?
@@ -458,7 +577,10 @@ impl Record {
                 return self.remaining(&stage);
             };
             let original = match &self.kind {
-                Kind::Copy | Kind::Archive => return Ok(Some(Status::Partial)),
+                Kind::Resume(part) if !held.is_file() || part.incoming != id(&held) => {
+                    return Ok(Some(Status::Changed));
+                }
+                Kind::Copy | Kind::Resume(_) | Kind::Archive => return Ok(Some(Status::Partial)),
                 Kind::Batch(_) => unreachable!(),
                 Kind::Replacement { existing, .. }
                 | Kind::Rename(existing)
@@ -587,7 +709,7 @@ pub(crate) fn restore(item: &Item) -> io::Result<PathBuf> {
             Some(pinned_directory(&stage.join("previous"), *previous_dir)?)
         }
         Kind::Rename(_) | Kind::Undo(_) => None,
-        Kind::Copy | Kind::Archive => return Err(changed()),
+        Kind::Copy | Kind::Resume(_) | Kind::Archive => return Err(changed()),
     };
     let input = previous.as_ref().unwrap_or(&stage_dir);
     let dest = if item.state == Status::Occupied {

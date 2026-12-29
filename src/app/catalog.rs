@@ -83,6 +83,7 @@ impl CommandContext {
         match (self.here, self.there) {
             (Local | Results, Local) => Some(tr::panels::COPY_TO_PANE),
             (Local, Remote) => Some(tr::shortcuts::UPLOAD),
+            (Remote, Remote) => Some(tr::transfer_controls::RELAY),
             (Remote, Local) => Some(tr::shortcuts::DOWNLOAD),
             (Archive, Local) => Some(tr::common::EXTRACT),
             _ => None,
@@ -274,7 +275,7 @@ mod tests {
                 );
                 assert_eq!(
                     allowed(Command::Copy),
-                    there == Local || here == Local && there == Remote
+                    there == Local || matches!(here, Local | Remote) && there == Remote
                 );
                 assert_eq!(
                     allowed(Command::Compare),

@@ -41,7 +41,17 @@ impl Case {
         for dir in ["home", "state", "tmp"] {
             fs::create_dir(case.0.join(dir)).unwrap();
         }
-        let result = Command::new(std::env::current_exe().unwrap())
+        let result = case.child(kind, checkpoint);
+        assert_eq!(
+            result.status.code(),
+            Some(73),
+            "{kind:?} did not exit at {checkpoint}: {result:?}"
+        );
+        case
+    }
+
+    fn child(&self, kind: OperationKind, checkpoint: &str) -> std::process::Output {
+        Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "operations::crash_tests::transfer_child",
@@ -49,10 +59,10 @@ impl Case {
                 "--nocapture",
             ])
             .env_clear()
-            .current_dir(&case.0)
-            .env("HOME", case.0.join("home"))
-            .env("TMPDIR", case.0.join("tmp"))
-            .env("ROVE_STATE_DIR", case.0.join("state"))
+            .current_dir(&self.0)
+            .env("HOME", self.0.join("home"))
+            .env("TMPDIR", self.0.join("tmp"))
+            .env("ROVE_STATE_DIR", self.0.join("state"))
             .env("ROVE_TEST_CRASH_POINT", checkpoint)
             .env(
                 CHILD_KIND,
@@ -63,13 +73,12 @@ impl Case {
                 },
             )
             .output()
-            .unwrap();
-        assert_eq!(
-            result.status.code(),
-            Some(73),
-            "{kind:?} did not exit at {checkpoint}: {result:?}"
-        );
-        case
+            .unwrap()
+    }
+
+    fn retry(&self, checkpoint: &str) {
+        let result = self.child(OperationKind::Copy, checkpoint);
+        assert!(result.status.success(), "{checkpoint}: {result:?}");
     }
 
     fn source(&self) -> PathBuf {
@@ -140,7 +149,12 @@ fn transfer_child() {
         PathBuf::from(std::env::var_os("ROVE_STATE_DIR").unwrap()),
         root.join("state")
     );
-    let partial = std::env::var("ROVE_TEST_CRASH_POINT").unwrap() == "copy_started";
+    let checkpoint = std::env::var("ROVE_TEST_CRASH_POINT").unwrap();
+    if checkpoint.starts_with("resum") {
+        resume_child(&root, &checkpoint);
+        return;
+    }
+    let partial = checkpoint == "copy_started";
     let destination = root.join("destination");
     fs::create_dir(&destination).unwrap();
     fs::create_dir(root.join("source")).unwrap();
@@ -299,4 +313,106 @@ fn discovery_preserves_the_record_if_a_backup_was_renamed_inside_the_stage() {
     fs::rename(&renamed, &stale.held).unwrap();
     let item = case.item(Status::Recoverable);
     assert_eq!(recovery::restore(&item).unwrap(), case.target());
+}
+
+fn resume_child(root: &Path, checkpoint: &str) {
+    let source = root.join("source").join(NAME);
+    let destination = root.join("destination");
+    if checkpoint == "resumable_block" {
+        fs::create_dir(root.join("source")).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(&source, vec![42u8; 800_000]).unwrap();
+    }
+    let request = OperationRequest {
+        kind: OperationKind::Copy,
+        source_ids: None,
+        archive: None,
+        sources: vec![source],
+        destination,
+    };
+    let job = OperationJob::start_guarded(
+        request,
+        None,
+        super::Options::new("", "", false, true).unwrap(),
+        Arc::new(|_, _| panic!("retry must not overwrite existing data")),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = job.snapshot();
+        if snapshot.finished {
+            match checkpoint {
+                "resume_complete" => assert!(
+                    snapshot.errors.is_empty() && snapshot.published_items == 1,
+                    "{snapshot:?}"
+                ),
+                "resume_blocked" => assert!(
+                    !snapshot.errors.is_empty() && snapshot.published_items == 0,
+                    "{snapshot:?}"
+                ),
+                "resume_conflict" => assert_eq!(snapshot.skipped_items, 1),
+                _ => panic!("expected a crash, got {snapshot:?}"),
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "{snapshot:?}");
+        if let Some(conflict) = snapshot.conflict {
+            assert_eq!(checkpoint, "resume_conflict");
+            job.resolve_conflict(conflict.id, ConflictChoice::Skip);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn retry_after_restart_publishes_the_same_staging_inode_and_retires_its_receipt() {
+    let case = Case::crash(OperationKind::Copy, "resumable_block");
+    let item = case.item(Status::Partial);
+    let held = fs::metadata(&item.held).unwrap();
+    assert!(held.len() > 0 && held.len() < 800_000);
+    assert!(!case.target().exists());
+    case.retry("resume_complete");
+    assert_eq!(fs::metadata(case.target()).unwrap().ino(), held.ino());
+    assert_eq!(
+        fs::read(case.target()).unwrap(),
+        fs::read(case.source()).unwrap()
+    );
+    assert!(case.items().is_empty());
+}
+
+#[test]
+fn retry_rejects_modified_prefix_and_never_opens_exchanged_links() {
+    for attack in ["modified", "symbolic", "hard"] {
+        let case = Case::crash(OperationKind::Copy, "resumable_block");
+        let item = case.item(Status::Partial);
+        let other = case.0.join("other");
+        match attack {
+            "modified" => fs::write(&item.held, b"unrelated").unwrap(),
+            "symbolic" => {
+                fs::write(&other, b"unrelated").unwrap();
+                fs::remove_file(&item.held).unwrap();
+                std::os::unix::fs::symlink(&other, &item.held).unwrap();
+            }
+            _ => fs::hard_link(&item.held, &other).unwrap(),
+        }
+        let held = fs::read(&item.held).unwrap();
+        case.retry("resume_blocked");
+        assert!(!case.target().exists());
+        assert_eq!(fs::read(&item.held).unwrap(), held);
+        assert_eq!(fs::read(case.source()).unwrap(), vec![42u8; 800_000]);
+    }
+}
+
+#[test]
+fn retry_never_replaces_a_new_destination_or_claims_a_different_source() {
+    let case = Case::crash(OperationKind::Copy, "resumable_block");
+    let item = case.item(Status::Partial);
+    fs::write(case.target(), ORIGINAL).unwrap();
+    case.retry("resume_conflict");
+    assert_eq!(fs::read(case.target()).unwrap(), ORIGINAL);
+    fs::remove_file(case.target()).unwrap();
+    fs::write(case.source(), INCOMING).unwrap();
+    case.retry("resume_complete");
+    assert_eq!(fs::read(case.target()).unwrap(), INCOMING);
+    assert!(item.held.exists());
 }

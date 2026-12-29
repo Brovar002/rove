@@ -44,7 +44,9 @@ impl Row<'_> {
             Stage::Recent(s, _, _) if s.cancelled => {
                 (tr::common::CANCELLED.get(), Icon::Stop, GOLD)
             }
-            Stage::Recent(s, _, _) if s.skipped_items > 0 => {
+            // Filters can skip many nested entries while successfully
+            // publishing a whole tree. Reserve "Skipped" for a true no-op.
+            Stage::Recent(s, _, _) if s.skipped_items > 0 && s.published_items == 0 => {
                 (tr::operations::SKIPPED.get(), Icon::Check, GOLD)
             }
             Stage::Recent(..) => (tr::common::DONE.get(), Icon::Check, GREEN),
@@ -250,13 +252,22 @@ impl Rove {
 
     fn retry_operation(&mut self, retry: Retry, w: &mut Window, cx: &mut Context<Self>) {
         let (authority, local, remote) = match &retry {
-            Retry::Local(_, _) => {
-                let Retry::Local(request, expected) = retry else {
+            Retry::Relay(plan) => {
+                if let Some(pane) = (0..2).find(|&side| self.relay_sessions(side, plan).is_some()) {
+                    self.review_relay(pane, plan.clone(), w, cx);
+                } else {
+                    self.status = Some(text::REOPEN.get().into());
+                }
+                return;
+            }
+            Retry::Local(..) => {
+                let Retry::Local(request, expected, options) = retry else {
                     unreachable!()
                 };
                 self.enqueue(
                     Work::Local(crate::everyday::QueuedOperation {
                         expected: Some(volume::Expected::Listed(expected)),
+                        options,
                         request,
                         cut: None,
                     }),
@@ -276,6 +287,8 @@ impl Rove {
             let other = self.panes[1 - i].tab();
             self.panes[i].tab().remote.as_ref().is_some_and(|r| {
                 &r.authority == authority && &r.directory == remote && r.client().is_connected()
+                    && r.issue.is_none()
+                    && !matches!(&retry,Retry::Transfer(copy) if copy.login!=r.login || Some(copy.local_id)!=other.directory_id || !other.is_folder())
             }) && other.remote.is_none()
                 && other.archive.is_none()
                 && &other.path == local
@@ -289,7 +302,7 @@ impl Rove {
                 self.active = if upload { 1 - pane } else { pane };
                 self.open_compare(true, w, cx);
             }
-            Retry::Local(..) => unreachable!(),
+            Retry::Local(..) | Retry::Relay(_) => unreachable!(),
         }
     }
 
@@ -506,8 +519,20 @@ impl Rove {
                             .when(s.skipped_items > 0, |v| {
                                 v.child(
                                     div()
-                                        .text_color(rgb(GOLD))
-                                        .child(tr::workflow::skipped(&s.skipped_items)),
+                                        .flex()
+                                        .gap_3()
+                                        .when(s.published_items > 0, |line| {
+                                            line.child(
+                                                div().text_color(rgb(GREEN)).child(
+                                                    tr::workflow::completed(&s.published_items),
+                                                ),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_color(rgb(GOLD))
+                                                .child(tr::workflow::skipped(&s.skipped_items)),
+                                        ),
                                 )
                             })
                         }),
@@ -636,4 +661,37 @@ fn detail(title: &'static str, path: String) -> Div {
                 .text_color(rgb(DETAIL))
                 .child(path),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, OperationSnapshot, Row, Stage, Summary, text, tr};
+    #[test]
+    fn history_distinguishes_filtered_success_from_a_fully_skipped_job() {
+        let summary = Summary {
+            id: 1,
+            kind: crate::transfers::Kind::Relay,
+            source: "a".into(),
+            target: "b".into(),
+            server: None,
+            count: 1,
+        };
+        let mut snapshot = OperationSnapshot::start_error();
+        snapshot.skipped_items = 6;
+        let label = |s: &OperationSnapshot| {
+            Row {
+                info: &summary,
+                stage: Stage::Recent(s, Duration::ZERO, None),
+            }
+            .state()
+            .0
+        };
+        assert_eq!(label(&snapshot), tr::operations::SKIPPED.get());
+        snapshot.published_items = 1;
+        assert_eq!(label(&snapshot), tr::common::DONE.get());
+        snapshot.cancelled = true;
+        assert_eq!(label(&snapshot), tr::common::CANCELLED.get());
+        snapshot.errors.push("failed".into());
+        assert_eq!(label(&snapshot), text::FAILED.get());
+    }
 }

@@ -4,6 +4,8 @@ pub(crate) mod askpass;
 mod edit;
 pub(crate) mod permissions;
 pub(crate) use edit::RemoteDocument;
+mod reconnect;
+pub(crate) mod relay;
 pub(crate) mod sync;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -304,7 +306,7 @@ fn transport(endpoint: &Endpoint, login: &Login, directory: Option<&Path>) -> io
 }
 
 #[derive(Clone)]
-pub(crate) struct Sftp(Arc<Mutex<Wire>>);
+pub(crate) struct Sftp(Arc<Mutex<Wire>>, Option<reconnect::Connector>);
 
 impl std::fmt::Debug for Sftp {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -319,13 +321,19 @@ impl Sftp {
         cancel: &AtomicBool,
     ) -> io::Result<Self> {
         let command = ssh_command(endpoint, login)?;
-        Self::start(command, cancel)
+        let mut session = Self::start(command, cancel)?;
+        if !matches!(login, Login::Password) {
+            let endpoint = endpoint.clone();
+            let login = login.clone();
+            session.1 = Some(Arc::new(move || ssh_command(&endpoint, &login)));
+        }
+        Ok(session)
     }
 
     fn start(command: Command, cancel: &AtomicBool) -> io::Result<Self> {
         check(cancel)?;
         let wire = Wire::start(command, cancel)?;
-        Ok(Self(Arc::new(Mutex::new(wire))))
+        Ok(Self(Arc::new(Mutex::new(wire)), None))
     }
 
     pub(crate) fn same_session(&self, other: &Self) -> bool {
@@ -341,17 +349,20 @@ impl Sftp {
     }
 
     fn lock(&self, cancel: &AtomicBool) -> io::Result<MutexGuard<'_, Wire>> {
+        let mut wire = self.exclusive(cancel)?;
+        if wire.alive() {
+            Ok(wire)
+        } else {
+            Err(disconnected())
+        }
+    }
+
+    fn exclusive(&self, cancel: &AtomicBool) -> io::Result<MutexGuard<'_, Wire>> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             check(cancel)?;
             match self.0.try_lock() {
-                Ok(mut wire) => {
-                    return if wire.alive() {
-                        Ok(wire)
-                    } else {
-                        Err(disconnected())
-                    };
-                }
+                Ok(wire) => return Ok(wire),
                 Err(TryLockError::Poisoned(_)) => return Err(disconnected()),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20))

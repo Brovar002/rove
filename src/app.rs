@@ -130,6 +130,7 @@ pub(crate) const TAB_KEYS: [&str; 9] = [
 ];
 
 pub fn init(cx: &mut App) {
+    crate::workflow_ui::controls::init(cx);
     let manager = Some(
         "Rove && !RoveTerminal && !RoveViewer && !RoveEditor && !RoveSearch && !RoveBulk && !RoveOrganize && !RoveDuplicates && !RoveCompare && !RoveRemote && !RoveGit && !RoveAI && !RoveModal",
     );
@@ -1403,6 +1404,7 @@ pub(crate) struct Rove {
     pub shell_visible: bool,
     pub shell_label: String,
     pub operation_input: Entity<TextInput>,
+    pub transfer_controls: Option<crate::workflow_ui::controls::Controls>,
     pub operation_draft: Option<OperationDraft>,
     pub operation_error: Option<String>,
     pub operation_snapshot: Option<OperationSnapshot>,
@@ -1712,6 +1714,7 @@ impl Rove {
             command_scroll: ScrollHandle::new(),
             status: None,
             operation_input,
+            transfer_controls: None,
             operation_draft: None,
             operation_error: None,
             operation_snapshot: None,

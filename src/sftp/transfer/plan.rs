@@ -53,7 +53,8 @@ fn private_folder(name: &OsStr) -> bool {
         }
 }
 
-pub(super) struct Node<T> {
+pub(in crate::sftp) struct Node<T> {
+    pub selected: bool,
     pub stamp: T,
     pub children: Vec<(OsString, Node<T>)>,
 }
@@ -62,10 +63,10 @@ pub(super) struct Node<T> {
 pub(super) struct LocalStamp {
     dev: u64,
     ino: u64,
-    size: u64,
+    pub(super) size: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
-    directory: bool,
+    pub(super) directory: bool,
 }
 
 impl LocalStamp {
@@ -91,7 +92,8 @@ impl LocalStamp {
 }
 
 #[derive(Default)]
-pub(super) struct Plan {
+pub(in crate::sftp) struct Plan {
+    options: crate::transfer_options::Options,
     pub total: u64,
     pub skipped: usize,
     entries: usize,
@@ -99,6 +101,65 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub fn with_options(options: &crate::transfer_options::Options) -> Self {
+        Self {
+            options: options.clone(),
+            ..Self::default()
+        }
+    }
+
+    // Keep root slots aligned with the user's selection and queued stamps.
+    // Test a root directory by its own name, then match files relative to it.
+    fn root<T>(
+        &mut self,
+        name: &OsStr,
+        directory: bool,
+        stamp: T,
+        walk: impl FnOnce(&mut Self, &Path, T) -> io::Result<Node<T>>,
+    ) -> io::Result<Node<T>> {
+        let skipped = self.skipped;
+        let node = if directory && self.options.excludes_dir(Path::new(name)) {
+            Node {
+                stamp,
+                selected: false,
+                children: Vec::new(),
+            }
+        } else {
+            let relative = if directory {
+                Path::new("")
+            } else {
+                Path::new(name)
+            };
+            walk(self, relative, stamp)?
+        };
+        if !node.selected && self.skipped == skipped {
+            self.skipped += 1;
+        }
+        Ok(node)
+    }
+
+    fn included(&mut self, relative: &Path) -> bool {
+        if self.options.includes(relative) {
+            return true;
+        }
+        self.skipped += 1;
+        false
+    }
+
+    fn excluded(&mut self, name: &OsStr, relative: &Path) -> bool {
+        if !private_folder(name) && !self.options.excludes_dir(relative) {
+            return false;
+        }
+        self.skipped += 1;
+        true
+    }
+
+    pub(in crate::sftp) fn skip_file<T>(&mut self, node: &mut Node<T>, size: u64) {
+        self.total -= size;
+        self.skipped += 1;
+        node.selected = false;
+    }
+
     fn add(&mut self, size: u64) -> io::Result<()> {
         self.total = self
             .total
@@ -118,7 +179,7 @@ impl Plan {
         Ok(())
     }
 
-    pub fn upload(
+    pub(super) fn upload(
         &mut self,
         sources: &[PathBuf],
         cancel: &AtomicBool,
@@ -134,7 +195,9 @@ impl Plan {
                     .open(source.parent().unwrap())?;
                 let name = source.file_name().unwrap();
                 let stamp = local_stat(&parent, &component(name)?)?;
-                self.local_node(&parent, name, stamp, 1, cancel)
+                self.root(name, stamp.directory, stamp, |plan, relative, stamp| {
+                    plan.local_node(&parent, name, stamp, relative, cancel)
+                })
             })
             .collect()
     }
@@ -144,31 +207,49 @@ impl Plan {
         parent: &File,
         name: &OsStr,
         stamp: LocalStamp,
-        depth: usize,
+        relative: &Path,
         cancel: &AtomicBool,
     ) -> io::Result<Node<LocalStamp>> {
-        if depth > MAX_DEPTH {
+        if relative.components().count() >= MAX_DEPTH {
             return Err(too_many());
         }
         let mut children = Vec::new();
+        let selected;
         if stamp.directory {
             let dir = local_source(parent, &component(name)?, stamp)?;
             let names = local_names(&dir, cancel)?;
             self.reserve(names.len(), names.iter().map(|s| s.len()).sum())?;
             for name in names {
                 check(cancel)?;
-                let child = local_stat(&dir, &component(&name)?)?;
-                if child.directory && private_folder(&name) {
-                    self.skipped += 1;
+                let relative = relative.join(&name);
+                let stat = super::platform_fs::stat_at(&dir, &component(&name)?)?;
+                if !matches!(stat.st_mode & libc::S_IFMT, libc::S_IFDIR | libc::S_IFREG) {
+                    if self.included(&relative) {
+                        return Err(special());
+                    }
                     continue;
                 }
-                let node = self.local_node(&dir, &name, child, depth + 1, cancel)?;
-                children.push((name, node));
+                let child = LocalStamp::from_stat(&stat);
+                if child.directory && self.excluded(&name, &relative) {
+                    continue;
+                }
+                let node = self.local_node(&dir, &name, child, &relative, cancel)?;
+                if node.selected {
+                    children.push((name, node));
+                }
             }
+            selected = !self.options.filtered() || !children.is_empty();
         } else {
-            self.add(stamp.size)?;
+            selected = self.included(relative);
+            if selected {
+                self.add(stamp.size)?;
+            }
         }
-        Ok(Node { stamp, children })
+        Ok(Node {
+            stamp,
+            selected,
+            children,
+        })
     }
 
     pub fn download(
@@ -188,7 +269,12 @@ impl Plan {
                 {
                     return Err(invalid(crate::tr::sftp::PREVIEW_REQUIREMENTS.get()));
                 }
-                self.remote_node(wire, source, stamp, 1, cancel)
+                self.root(
+                    source.file_name().ok_or_else(special)?,
+                    stamp.is_dir(),
+                    stamp,
+                    |plan, relative, stamp| plan.remote_node(wire, source, stamp, relative, cancel),
+                )
             })
             .collect()
     }
@@ -198,14 +284,15 @@ impl Plan {
         wire: &mut Wire,
         path: &Path,
         mut stamp: Attr,
-        depth: usize,
+        relative: &Path,
         cancel: &AtomicBool,
     ) -> io::Result<Node<Attr>> {
         remote_entry(path)?;
-        if depth > MAX_DEPTH {
+        if relative.components().count() >= MAX_DEPTH {
             return Err(too_many());
         }
         let mut children = Vec::new();
+        let selected;
         if stamp.is_dir() {
             if wire.realpath(path, cancel)? != path {
                 return Err(special());
@@ -214,30 +301,43 @@ impl Plan {
             self.reserve(entries.len(), entries.iter().map(|(s, _)| s.len()).sum())?;
             for (name, attr) in entries {
                 check(cancel)?;
-                if attr.is_dir() && private_folder(&name) {
-                    self.skipped += 1;
+                let relative = relative.join(&name);
+                if !attr.is_dir() && !attr.is_file() && !self.included(&relative) {
                     continue;
                 }
-                let node = self.remote_node(wire, &path.join(&name), attr, depth + 1, cancel)?;
-                children.push((name, node));
+                if attr.is_dir() && self.excluded(&name, &relative) {
+                    continue;
+                }
+                let node = self.remote_node(wire, &path.join(&name), attr, &relative, cancel)?;
+                if node.selected {
+                    children.push((name, node));
+                }
             }
+            selected = !self.options.filtered() || !children.is_empty();
         } else if stamp.is_file() {
+            selected = self.included(relative);
             // Some servers omit the size in READDIR replies. Ask for LSTAT
             // only in that case, and always revalidate on the way to OPEN.
-            if stamp.size.is_none() {
+            if selected && stamp.size.is_none() {
                 stamp = wire.stat(path, cancel)?;
                 if !stamp.is_file() {
                     return Err(changed());
                 }
             }
-            self.add(
-                stamp
-                    .size
-                    .ok_or_else(|| invalid(crate::tr::sftp::MISSING_FILE_SIZE.get()))?,
-            )?;
+            if selected {
+                self.add(
+                    stamp
+                        .size
+                        .ok_or_else(|| invalid(crate::tr::sftp::MISSING_FILE_SIZE.get()))?,
+                )?;
+            }
         } else {
             return Err(special());
         }
-        Ok(Node { stamp, children })
+        Ok(Node {
+            stamp,
+            selected,
+            children,
+        })
     }
 }

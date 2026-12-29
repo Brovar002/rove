@@ -1,8 +1,10 @@
+mod advanced;
 mod background;
 #[cfg(test)]
 mod crash_tests;
 pub(crate) mod journal;
 pub(crate) mod recovery;
+mod resume;
 pub(crate) mod volume;
 use crate::archive::Format;
 use crate::platform::{
@@ -11,6 +13,7 @@ use crate::platform::{
     trash,
 };
 use crate::tr::archive_actions;
+use crate::transfer_options::Options;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Metadata};
@@ -97,7 +100,7 @@ pub struct OperationSnapshot {
     pub current_path: Option<PathBuf>,
     pub completed_bytes: u64,
     pub total_bytes: u64,
-    /// Counts selected top-level items, including skipped and failed items.
+    /// Counts top-level items or individual merge entries, including skips.
     pub completed_items: usize,
     pub published_items: usize,
     pub skipped_items: usize,
@@ -262,7 +265,15 @@ impl OperationJob {
         request: OperationRequest,
         expected: Option<volume::Expected>,
     ) -> io::Result<Self> {
-        Self::start_guarded(request, expected, Arc::new(trash::recycle))
+        Self::start_with_options(request, expected, Options::default())
+    }
+
+    pub(crate) fn start_with_options(
+        request: OperationRequest,
+        expected: Option<volume::Expected>,
+        options: Options,
+    ) -> io::Result<Self> {
+        Self::start_guarded(request, expected, options, Arc::new(trash::recycle))
     }
     /// Duplicate cleanup must compare the retained file again immediately
     /// before recycling a marked copy. Keep the normal Trash and undo journal.
@@ -277,6 +288,7 @@ impl OperationJob {
         Self::start_guarded(
             request,
             None,
+            Options::default(),
             Arc::new(move |path, _| {
                 check(path)?;
                 trash::recycle_guarded(path, path, || before_move(path))
@@ -290,12 +302,13 @@ impl OperationJob {
 
     #[cfg(test)]
     fn start_with_trash(request: OperationRequest, trash: TrashHandler) -> io::Result<Self> {
-        Self::start_guarded(request, None, trash)
+        Self::start_guarded(request, None, Options::default(), trash)
     }
 
     fn start_guarded(
         request: OperationRequest,
         expected: Option<volume::Expected>,
+        options: Options,
         trash: TrashHandler,
     ) -> io::Result<Self> {
         if request.kind != OperationKind::CreateDirectory && request.sources.is_empty() {
@@ -308,7 +321,7 @@ impl OperationJob {
             request.sources.len()
         };
         Self::spawn(total_items, move |worker| {
-            execute(request, expected, worker, &trash)
+            execute(request, expected, worker, &trash, &options)
         })
     }
 
@@ -611,12 +624,24 @@ fn scan_limited(path: &Path, shared: &Shared, limit: usize, message: &str) -> io
     Ok(result)
 }
 
+#[cfg(test)]
 fn prepare_sources(
     paths: Vec<PathBuf>,
     source_ids: Option<&SourceIds>,
     destination: Option<&Path>,
     shared: &Shared,
     kind: OperationKind,
+) -> io::Result<Vec<Source>> {
+    prepare_with_options(paths, source_ids, destination, shared, kind, None)
+}
+
+fn prepare_with_options(
+    paths: Vec<PathBuf>,
+    source_ids: Option<&SourceIds>,
+    destination: Option<&Path>,
+    shared: &Shared,
+    kind: OperationKind,
+    options: Option<&Options>,
 ) -> io::Result<Vec<Source>> {
     check_action_count(kind, paths.len())?;
     let mut normalized = Vec::with_capacity(paths.len());
@@ -659,11 +684,32 @@ fn prepare_sources(
                 &path.display(),
             )));
         }
-        let full_manifest = matches!(kind, OperationKind::Copy | OperationKind::PasteCopy)
+        // An unfiltered same-device move to an unused name is already atomic.
+        // Do not turn it into a per-file merge just because Resume is on.
+        let rename_tree = kind == OperationKind::Move
+            && root.is_directory()
+            && options.is_some_and(|o| !o.filtered())
+            && destination_device == Some(root.device)
+            && destination.is_some_and(|dir| {
+                matches!(
+                    optional_fingerprint(&dir.join(path.file_name().unwrap())),
+                    Ok(None)
+                )
+            });
+        let full_manifest = (options.is_some() && !rename_tree)
+            || matches!(kind, OperationKind::Copy | OperationKind::PasteCopy)
             || (kind == OperationKind::Move
                 && destination_device.is_some_and(|device| device != root.device));
         let manifest = if full_manifest {
-            let scanned = scan(&path, shared)?;
+            let scanned = if let Some(options) = options {
+                let tree = advanced::scan(&path, &root, shared, options)?;
+                if tree.is_empty() {
+                    continue;
+                }
+                tree
+            } else {
+                scan(&path, shared)?
+            };
             // Cross-volume moves scan a second time. Never adopt a replacement
             // that appeared between the first identity check and that scan.
             if !root.same_object(&scanned[Path::new("")]) {
@@ -717,6 +763,7 @@ fn execute(
     expected: Option<volume::Expected>,
     shared: &Shared,
     trash: &TrashHandler,
+    options: &Options,
 ) -> io::Result<()> {
     shared.check_cancelled()?;
     let folder = volume::folder(request.kind, &request.destination)
@@ -811,17 +858,30 @@ fn execute(
         return Ok(());
     }
     let destination = folder.as_ref().map(|dir| dir.path.as_path());
-    let sources = prepare_sources(
+    let advanced = matches!(request.kind, OperationKind::Copy | OperationKind::Move)
+        && (options.filtered() || options.skip_identical || options.resume);
+    let sources = prepare_with_options(
         request.sources,
         request.source_ids.as_ref(),
         destination,
         shared,
         request.kind,
+        advanced.then_some(options),
     )?;
     {
         let mut state = shared.lock();
         state.snapshot.phase = OperationPhase::Running;
         state.snapshot.status = crate::tr::operations::IN_PROGRESS;
+    }
+    if advanced {
+        return advanced::run(
+            sources,
+            folder.as_ref().unwrap(),
+            request.kind,
+            shared,
+            trash,
+            options,
+        );
     }
     // A rename changes ctime on every hard link to the inode. Refresh only
     // from a just-committed name, keeping all other fingerprint checks.
@@ -852,6 +912,7 @@ fn execute(
                 request.kind,
                 shared,
                 trash,
+                None,
             )
         };
         if let Ok(Some(path)) = &result
@@ -1301,6 +1362,7 @@ fn transfer(
     kind: OperationKind,
     shared: &Shared,
     trash: &TrashHandler,
+    mut advanced: Option<&mut advanced::Settings>,
 ) -> io::Result<Option<PathBuf>> {
     folder.check()?;
     let destination = folder.path.as_path();
@@ -1310,11 +1372,18 @@ fn transfer(
     } else {
         initial_target
     };
+    if let Some(settings) = &advanced {
+        advanced::check_parents(source, folder)?;
+        if settings.skip_identical && resume::identical(source, &initial_target, shared)? {
+            shared.lock().snapshot.skipped_items += 1;
+            return Ok(None);
+        }
+        advanced::check_collision(&initial_target, source)?;
+    }
     let Some(mut target) = choose_target(folder, source, initial_target, shared)? else {
         return Ok(None);
     };
     folder.check()?;
-    let mut stage = Stage::new(destination)?;
     let source_identity = &source.manifest[Path::new("")];
     let direct_move = kind == OperationKind::Move && source_identity.device == folder.device();
     if !direct_move && !source.full_manifest {
@@ -1322,8 +1391,19 @@ fn transfer(
             crate::tr::operations::TARGET_VOLUME_CHANGED.get(),
         ));
     }
+    let resume = advanced
+        .as_mut()
+        .and_then(|settings| settings.resume.as_mut())
+        .filter(|_| !direct_move && source_identity.is_file());
+    let mut stage = if let Some(index) = resume {
+        resume::copy(index, source, &target, kind, shared, folder)?
+    } else {
+        Stage::new(destination)?
+    };
     let payload = if direct_move {
         source.path.clone()
+    } else if let Some(payload) = stage.pending.as_ref() {
+        payload.clone()
     } else {
         stage.track(&target.path, recovery::Kind::Copy)?;
         let payload = stage.payload();
@@ -1348,6 +1428,10 @@ fn transfer(
     loop {
         shared.check_cancelled()?;
         folder.check_stage(&stage)?;
+        if advanced.is_some() {
+            advanced::check_parents(source, folder)?;
+            advanced::check_collision(&target.path, source)?;
+        }
         if optional_fingerprint(&target.path)? != target.replace {
             let Some(revised) = choose_target(folder, source, target.path, shared)? else {
                 return Ok(None);
@@ -1407,9 +1491,13 @@ fn transfer(
 
         if let Err(error) = folder.check_stage(&stage).and_then(|_| {
             shared.check_cancelled()?;
+            if advanced.is_some() {
+                advanced::check_parents(source, folder)?;
+            }
             // Writing the recovery record may have taken time. Recheck
             // the source at the final rename, while rollback is possible.
-            if direct_move && fingerprint(&payload)? != *source_identity {
+            if (direct_move || advanced.is_some()) && fingerprint(&source.path)? != *source_identity
+            {
                 return Err(io::Error::other(
                     crate::tr::operations::SOURCE_REPLACED.get(),
                 ));
@@ -1740,6 +1828,9 @@ fn copy_entry(
 
 #[cfg(test)]
 mod tests {
+    mod advanced_tests {
+        include!("operations/advanced_tests.rs");
+    }
     mod undo_tests {
         include!("operations/undo_tests.rs");
     }

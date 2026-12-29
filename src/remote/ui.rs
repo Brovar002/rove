@@ -129,6 +129,7 @@ impl Rove {
                 crate::tr::common::FOLDER_NAME.get(),
                 crate::tr::remote::CREATE.get(),
             ),
+            Action::Relay(_) => ("", crate::tr::common::COPY.get()),
             Action::Transfer(copy) if copy.upload => ("", crate::tr::remote::UPLOAD.get()),
             Action::Transfer(_) => ("", crate::tr::remote::DOWNLOAD.get()),
             Action::Preview(_) | Action::Navigate { .. } => ("", crate::tr::remote::RETRY.get()),
@@ -155,7 +156,13 @@ impl Rove {
                     .items_center()
                     .gap_3()
                     .bg(rgb(0x1b2b30))
-                    .child(div().text_color(rgb(LINK)).child("SFTP"))
+                    .child(div().text_color(rgb(LINK)).child(
+                        if matches!(dialog.action, Action::Relay(_)) {
+                            crate::tr::transfer_controls::RELAY.get()
+                        } else {
+                            "SFTP"
+                        },
+                    ))
                     .child(
                         div()
                             .text_size(px(14.))
@@ -170,7 +177,8 @@ impl Rove {
                     .flex_col()
                     .gap_2()
                     .when(
-                        !dialog.context.is_empty() && !matches!(dialog.action, Action::Transfer(_)),
+                        !dialog.context.is_empty()
+                            && !matches!(dialog.action, Action::Transfer(_) | Action::Relay(_)),
                         |el| {
                             el.child(
                                 paths::label("server-location", dialog.context.clone(), 72)
@@ -180,50 +188,68 @@ impl Rove {
                     )
                     .when_some(
                         match &dialog.action {
-                            Action::Transfer(copy) => Some(copy),
+                            Action::Transfer(copy) => Some((
+                                &copy.sources,
+                                paths::transfer(
+                                    &copy.local,
+                                    &copy.remote,
+                                    &copy.authority,
+                                    copy.upload,
+                                ),
+                            )),
+                            Action::Relay(plan) => Some((&plan.sources, paths::relay(plan))),
                             _ => None,
                         },
-                        |el, copy| {
-                            let sources = &copy.sources;
-                            el.child(paths::transfer(
-                                &copy.local,
-                                &copy.remote,
-                                &copy.authority,
-                                copy.upload,
-                            ))
-                            .child(
-                                div()
-                                    .text_color(rgb(MUTED))
-                                    .child(crate::tr::remote::selected(&sources.len())),
-                            )
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .bg(rgb(BASE))
-                                    .flex()
-                                    .flex_col()
-                                    .children(sources.iter().take(5).enumerate().map(|(i, p)| {
-                                        let name =
-                                            std::path::Path::new(p.file_name().unwrap_or_default());
-                                        paths::label(("remote-source", i), clean(name), 68)
-                                    }))
-                                    .when(sources.len() > 5, |row| {
-                                        row.child(
-                                            div().text_color(rgb(MUTED)).child(
-                                                crate::tr::remote::more(&(sources.len() - 5)),
-                                            ),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED))
-                                    .whitespace_normal()
-                                    .child(crate::tr::remote::KEEP_EXISTING_NOTICE.get()),
-                            )
+                        |el, (sources, route)| {
+                            let limit =
+                                if self.transfer_controls.as_ref().is_some_and(|c| c.expanded) {
+                                    1
+                                } else {
+                                    4
+                                };
+                            el.child(route)
+                                .child(
+                                    div()
+                                        .text_color(rgb(MUTED))
+                                        .child(crate::tr::remote::selected(&sources.len())),
+                                )
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .bg(rgb(BASE))
+                                        .flex()
+                                        .flex_col()
+                                        .children(sources.iter().take(limit).enumerate().map(
+                                            |(i, p)| {
+                                                let name = std::path::Path::new(
+                                                    p.file_name().unwrap_or_default(),
+                                                );
+                                                paths::label(("remote-source", i), clean(name), 68)
+                                            },
+                                        ))
+                                        .when(sources.len() > limit, |row| {
+                                            row.child(div().text_color(rgb(MUTED)).child(
+                                                crate::tr::remote::more(&(sources.len() - limit)),
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(MUTED))
+                                        .whitespace_normal()
+                                        .line_height(px(16.))
+                                        .child(crate::tr::remote::KEEP_EXISTING_NOTICE.get())
+                                        .when(matches!(dialog.action, Action::Relay(_)), |d| {
+                                            d.child(crate::tr::transfer_controls::VIA.get())
+                                        }),
+                                )
                         },
+                    )
+                    .when_some(
+                        self.transfer_controls.as_ref().filter(|_| !reconnect),
+                        |el, c| el.child(c.view(false, window, cx)),
                     )
                     .map(|el| match &dialog.action {
                         Action::Trash(plan) => el.child(plan.details()),
@@ -328,6 +354,7 @@ impl Rove {
                 }),
         );
         div()
+            .id("remote-overlay")
             .absolute()
             .inset_0()
             .occlude()
@@ -337,9 +364,12 @@ impl Rove {
             .justify_center()
             .key_context(if protected {
                 "RoveRemote RoveProtected"
+            } else if self.transfer_controls.is_some() && !reconnect {
+                "RoveRemote RoveOptions"
             } else {
                 "RoveRemote"
             })
+            .map(|overlay| crate::workflow_ui::controls::bind(overlay, cx))
             .track_focus(&self.remote.focus)
             .on_action(
                 cx.listener(|this, _: &RemoteAccept, window, cx| this.run_remote(window, cx)),

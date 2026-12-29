@@ -71,6 +71,7 @@ The [file manager guide](guide.md) uses macOS labels. On Linux, Command generall
 | [Organize files](guide.md#organize-files) / choose a rule / review | Ctrl+Shift+O / Alt+1 through Alt+4 / Ctrl+Enter |
 | Save or load a preset inside either tool | Ctrl+S or Ctrl+P |
 | Copy, move, create folder, Trash | F5, F6, F7, F8 |
+| [Transfer options](guide.md#transfer-options), skip identical, resume | Alt+O, Alt+I, Alt+R in the F5 or F6 dialog |
 | Quick open, command palette, settings | Ctrl+P, Ctrl+K, Ctrl+, |
 | Go to a folder, filter, refresh | Ctrl+L, Ctrl+F, Ctrl+R |
 | Preview in the other pane | Ctrl+Q |

@@ -154,7 +154,7 @@ fn authority(endpoint: &Endpoint) -> String {
 }
 
 pub(crate) struct RemoteTab {
-    login: Login,
+    pub(crate) login: Login,
     pub authority: String,
     pub directory: PathBuf,
     client: Sftp,
@@ -218,6 +218,7 @@ enum Action {
     Permissions(crate::sftp::permissions::Target),
     Trash(trash::Plan),
     Transfer(Arc<crate::transfers::RemoteCopy>),
+    Relay(Arc<crate::sftp::relay::Plan>),
 }
 
 impl Action {
@@ -229,7 +230,7 @@ impl Action {
     }
 
     fn conflicts(&self, remote: &RemoteTab, jobs: &crate::transfers::Manager) -> bool {
-        !matches!(self, Self::Transfer(_) | Self::Connect)
+        !matches!(self, Self::Transfer(_) | Self::Relay(_) | Self::Connect)
             && (jobs.session_busy(&remote.client)
                 || (self.writes() && jobs.write_conflict(&remote.authority, &remote.directory)))
     }
@@ -246,6 +247,7 @@ impl Action {
             Self::Mkdir => crate::tr::remote::NEW_FOLDER_TITLE.get(),
             Self::Rename(_) => crate::tr::remote::RENAME_TITLE.get(),
             Self::Permissions(_) => crate::tr::remote_permissions::TITLE.get(),
+            Self::Relay(_) => crate::tr::common::COPY.get(),
             Self::Transfer(copy) if copy.upload => crate::tr::remote::UPLOAD_TITLE.get(),
             Self::Transfer(_) => crate::tr::remote::DOWNLOAD_TITLE.get(),
         }
@@ -274,7 +276,7 @@ pub(crate) struct RemoteState {
     dialog: Option<Dialog>,
     job: Option<Arc<Job>>,
     input: Entity<TextInput>,
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
     _input: Subscription,
     polling: bool,
     sites: sites::Sites,
@@ -397,7 +399,9 @@ impl Dialog {
                     }
                     Ok(Outcome::Changed(Some(new)))
                 }
-                Action::Transfer(_) => unreachable!("F5 transfers run on the file queue"),
+                Action::Transfer(_) | Action::Relay(_) => {
+                    unreachable!("F5 transfers run on the file queue")
+                }
             }
         };
         match result() {
@@ -463,6 +467,17 @@ impl Rove {
             .filter(|r| r.uri(&r.directory) == initial)
             .map(|r| r.login.clone())
             .unwrap_or_default();
+        use crate::workflow_ui::controls::Controls;
+        self.transfer_controls = match &action {
+            Action::Transfer(copy) => Some(Controls::new(
+                copy.options.clone(),
+                copy.stamps.iter().all(|s| !s.directory),
+                window,
+                cx,
+            )),
+            Action::Relay(plan) => Some(Controls::new(plan.options.clone(), false, window, cx)),
+            _ => None,
+        };
         self.remote.dialog = Some(Dialog {
             login,
             pane,
@@ -498,6 +513,101 @@ impl Rove {
             self.run_remote(window, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn clear_transfer_error(&mut self) {
+        if let Some(dialog) = self.remote.dialog.as_mut()
+            && matches!(dialog.action, Action::Transfer(_) | Action::Relay(_))
+        {
+            dialog.error = None;
+        }
+    }
+
+    pub(crate) fn relay_sessions(
+        &self,
+        pane: usize,
+        plan: &crate::sftp::relay::Plan,
+    ) -> Option<(Sftp, Sftp)> {
+        let source = self.panes[pane].tab().remote.as_ref()?;
+        let target = self.panes[1 - pane].tab().remote.as_ref()?;
+        (source.authority == plan.from
+            && target.authority == plan.to
+            && source.login == plan.from_login
+            && target.login == plan.to_login
+            && source.directory == plan.source
+            && target.directory == plan.target
+            && source.issue.is_none()
+            && target.issue.is_none()
+            && source.client.is_connected()
+            && target.client.is_connected()
+            && !source.client.same_session(&target.client))
+        .then(|| (source.client(), target.client()))
+    }
+
+    fn enqueue_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::transfers::Work;
+        let Some(dialog) = &self.remote.dialog else {
+            return;
+        };
+        let Some(controls) = &mut self.transfer_controls else {
+            return;
+        };
+        let pane = dialog.pane;
+        let tab = self.panes[pane].tab();
+        let other = self.panes[1 - pane].tab();
+        let work = controls.read(window, cx).and_then(|options| {
+            let stale = || crate::tr::relay_extra::CHANGED.get().to_owned();
+            let remote = tab.remote.as_ref().ok_or_else(stale)?;
+            if tab.id != dialog.tab_id
+                || remote.issue.is_some()
+                || !dialog
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| c.same_session(&remote.client))
+            {
+                return Err(stale());
+            }
+            match &dialog.action {
+                Action::Transfer(original) => {
+                    if !other.is_folder()
+                        || other.path != original.local
+                        || other.directory_id != Some(original.local_id)
+                        || remote.directory != original.remote
+                        || remote.login != original.login
+                        || remote.authority != original.authority
+                    {
+                        return Err(stale());
+                    }
+                    Ok((Work::Transfer(remote.client(), original.clone()), options))
+                }
+                Action::Relay(original) => {
+                    let (from, to) = self.relay_sessions(pane, original).ok_or_else(stale)?;
+                    Ok((Work::Relay(from, to, original.clone()), options))
+                }
+                _ => Err(stale()),
+            }
+        });
+        match work {
+            Ok((mut work, options)) => {
+                // Release the dialog's Arc first so large selections do not
+                // clone every path and stamp when the user confirms.
+                self.remote.dialog = None;
+                match &mut work {
+                    Work::Transfer(_, copy) => Arc::make_mut(copy).options = options,
+                    Work::Relay(_, _, plan) => Arc::make_mut(plan).options = options,
+                    _ => unreachable!(),
+                }
+                self.transfer_controls = None;
+                self.focus.focus(window);
+                self.enqueue(work, cx);
+            }
+            Err(error) => {
+                if let Some(dialog) = self.remote.dialog.as_mut() {
+                    dialog.error = Some(error);
+                }
+                cx.notify();
+            }
+        }
     }
 
     pub fn run_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -561,14 +671,8 @@ impl Rove {
                 .input
                 .update(cx, |field, cx| field.set_text(&value, cx));
         }
-        if let Action::Transfer(copy) = &dialog.action {
-            let Some(client) = dialog.client.clone() else {
-                return;
-            };
-            let copy = copy.clone();
-            self.remote.dialog = None;
-            self.focus.focus(window);
-            self.enqueue(crate::transfers::Work::Transfer(client, copy), cx);
+        if matches!(&dialog.action, Action::Transfer(_) | Action::Relay(_)) {
+            self.enqueue_transfer(window, cx);
             return;
         }
         let show_progress = matches!(dialog.action, Action::Preview(_));
@@ -740,6 +844,7 @@ impl Rove {
             job.cancel.store(true, Ordering::Release);
         } else {
             self.remote.dialog = None;
+            self.transfer_controls = None;
             self.focus.focus(window);
         }
         cx.notify();
@@ -847,7 +952,7 @@ impl Rove {
             tab.dirty = true;
             return;
         }
-        if !remote.client.is_connected() {
+        if !remote.client.is_connected() && !remote.client.can_reconnect() {
             remote.issue = Some(crate::tr::remote::CONNECTION_LOST.get().into());
             cx.notify();
             return;
@@ -861,7 +966,7 @@ impl Rove {
         let worker = cancel.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { client.list(&dir, &worker) });
+            .spawn(async move { client.refresh(&dir, &worker) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
@@ -907,7 +1012,13 @@ impl Rove {
                     }
                     Err(error) => remote.issue = Some(error.to_string()),
                 }
-                if repeat {
+                if repeat
+                    && this.panes[pane]
+                        .tab()
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.issue.is_none())
+                {
                     this.refresh_remote_at(pane, pending, cx);
                 }
                 cx.notify();
@@ -991,6 +1102,16 @@ impl Rove {
         true
     }
 
+    pub(crate) fn review_relay(
+        &mut self,
+        pane: usize,
+        plan: Arc<crate::sftp::relay::Plan>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_remote_dialog(pane, Action::Relay(plan), "", window, cx);
+    }
+
     pub(crate) fn review_transfer(
         &mut self,
         pane: usize,
@@ -1030,7 +1151,7 @@ impl Rove {
         let incoming = tab.remote.is_some();
         let outgoing = other_tab.remote.is_some();
         if matches!(command, Command::Copy | Command::Move) && (incoming || outgoing) {
-            if incoming && outgoing || tab.archive.is_some() || other_tab.archive.is_some() {
+            if tab.archive.is_some() || other_tab.archive.is_some() {
                 self.status = Some(crate::tr::remote::LOCAL_PANEL_REQUIRED.get().into());
             } else if matches!(command, Command::Move) {
                 self.status = Some(crate::tr::remote::TRANSFER_REQUIRES_COPY.get().into());
@@ -1038,6 +1159,24 @@ impl Rove {
                 let sources = self.selected_paths();
                 if sources.is_empty() {
                     self.status = Some(crate::tr::remote::SELECTION_REQUIRED.get().into());
+                    return true;
+                }
+                for side in [pane, other] {
+                    if let Some(remote) = &self.panes[side].tab().remote
+                        && !remote.client.is_connected()
+                    {
+                        self.review_reconnect(side, window, cx);
+                        return true;
+                    }
+                }
+                if incoming && outgoing {
+                    match crate::sftp::relay::Plan::prepare(tab, other_tab, sources) {
+                        Ok(plan) => self.review_relay(pane, Arc::new(plan), window, cx),
+                        Err(error) => {
+                            self.status = Some(error.into());
+                            cx.notify();
+                        }
+                    }
                     return true;
                 }
                 let remote_pane = if incoming { pane } else { other };
@@ -1072,6 +1211,13 @@ impl Rove {
                 | Command::Rename
         ) && !remote.client.is_connected()
         {
+            if matches!(command, Command::Refresh)
+                && remote.client.can_reconnect()
+                && remote.issue.is_none()
+            {
+                self.refresh_remote(pane, cx);
+                return true;
+            }
             self.review_reconnect(pane, window, cx);
             return true;
         }

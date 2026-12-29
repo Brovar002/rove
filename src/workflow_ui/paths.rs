@@ -80,40 +80,56 @@ fn locations(local: &Path, remote: &Path, authority: &str, upload: bool) -> [Str
 }
 
 pub(crate) fn transfer(local: &Path, remote: &Path, authority: &str, upload: bool) -> Div {
-    let captions = [tr::compare::FROM.get(), tr::common::TO.get()];
-    div().flex().flex_col().gap_1().children(
-        locations(local, remote, authority, upload)
-            .into_iter()
-            .enumerate()
-            .map(|(i, value)| {
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .line_height(px(19.))
-                    .child(
-                        div()
-                            .w(px(76.))
-                            .flex_none()
-                            .text_color(rgb(MUTED))
-                            .child(captions[i]),
-                    )
-                    .child(
-                        div()
-                            .id(("transfer-path", i))
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_color(rgb(if i == usize::from(upload) {
-                                GREEN
-                            } else {
-                                TEXT
-                            }))
-                            .child(preview(&value))
-                            .hoverable_tooltip(move |_, cx| tooltip(&value, cx)),
-                    )
-            }),
+    pair(
+        locations(local, remote, authority, upload),
+        Some(usize::from(upload)),
     )
+}
+
+pub(crate) fn relay(plan: &crate::sftp::relay::Plan) -> Div {
+    pair(
+        [
+            format!("sftp://{}{}", plan.from, clean(&plan.source)),
+            format!("sftp://{}{}", plan.to, clean(&plan.target)),
+        ],
+        None,
+    )
+}
+
+fn pair(paths: [String; 2], server: Option<usize>) -> Div {
+    let captions = [tr::compare::FROM.get(), tr::common::TO.get()];
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(paths.into_iter().enumerate().map(|(i, value)| {
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .line_height(px(19.))
+                .child(
+                    div()
+                        .w(px(76.))
+                        .flex_none()
+                        .text_color(rgb(MUTED))
+                        .child(captions[i]),
+                )
+                .child(
+                    div()
+                        .id(("transfer-path", i))
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(rgb(if server.is_none_or(|index| index == i) {
+                            GREEN
+                        } else {
+                            TEXT
+                        }))
+                        .child(preview(&value))
+                        .hoverable_tooltip(move |_, cx| tooltip(&value, cx)),
+                )
+        }))
 }
 
 #[cfg(test)]

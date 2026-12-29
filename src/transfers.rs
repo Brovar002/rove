@@ -24,6 +24,8 @@ pub(crate) struct Source {
 
 #[derive(Clone)]
 pub(crate) struct RemoteCopy {
+    pub options: crate::transfer_options::Options,
+    pub login: crate::sftp::Login,
     pub authority: String,
     pub upload: bool,
     pub sources: Vec<PathBuf>,
@@ -98,6 +100,8 @@ impl RemoteCopy {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             authority: remote.authority.clone(),
+            options: Default::default(),
+            login: remote.login.clone(),
             upload,
             sources,
             stamps,
@@ -111,6 +115,7 @@ impl RemoteCopy {
 pub(crate) enum Work {
     Local(QueuedOperation),
     Transfer(Sftp, Arc<RemoteCopy>),
+    Relay(Sftp, Sftp, Arc<crate::sftp::relay::Plan>),
     Sync {
         plan: Arc<sync::Plan>,
         selected: Vec<bool>,
@@ -123,6 +128,7 @@ pub(crate) enum Kind {
     Local(OperationKind),
     Upload,
     Download,
+    Relay,
     Sync,
 }
 
@@ -142,6 +148,7 @@ impl Kind {
             Self::Local(OperationKind::PackArchive(_)) => tr::archive_actions::TITLE.get(),
             Self::Local(OperationKind::CreateDirectory) => tr::common::NEW_FOLDER.get(),
             Self::Upload => tr::transfers::UPLOAD.get(),
+            Self::Relay => tr::transfer_controls::RELAY.get(),
             Self::Download => tr::transfers::DOWNLOAD.get(),
             Self::Sync => tr::transfers::SYNC.get(),
         }
@@ -175,8 +182,17 @@ fn server_path(authority: &str, path: &Path) -> String {
 }
 
 impl Work {
+    fn peer(&self) -> Option<(&Sftp, &str, &Path)> {
+        if let Self::Relay(_, to, plan) = self {
+            Some((to, &plan.to, &plan.target))
+        } else {
+            None
+        }
+    }
+
     fn remote(&self) -> Option<(&Sftp, &Path)> {
         match self {
+            Self::Relay(from, _, plan) => Some((from, &plan.source)),
             Self::Transfer(client, copy) => Some((client, &copy.remote)),
             Self::Sync { plan, .. } => Some((plan.session(), &plan.remote)),
             Self::Local(_) => None,
@@ -199,6 +215,12 @@ impl Work {
                     r.sources.len().max(1),
                 )
             }
+            Self::Relay(_, _, plan) => (
+                Kind::Relay,
+                server_path(&plan.from, &plan.sources[0]),
+                server_path(&plan.to, &plan.target),
+                plan.sources.len(),
+            ),
             Self::Transfer(_, r) => {
                 let source = &r.sources[0];
                 if r.upload {
@@ -233,6 +255,7 @@ impl Work {
             }
         };
         let server = match self {
+            Self::Relay(_, _, plan) => Some(plan.from.clone()),
             Self::Transfer(_, copy) => Some(copy.authority.clone()),
             Self::Sync { authority, .. } => Some(authority.clone()),
             Self::Local(_) => None,
@@ -264,7 +287,12 @@ impl Pending {
 
 #[derive(Clone)]
 pub(crate) enum Retry {
-    Local(crate::operations::OperationRequest, volume::Id),
+    Local(
+        crate::operations::OperationRequest,
+        volume::Id,
+        crate::transfer_options::Options,
+    ),
+    Relay(Arc<crate::sftp::relay::Plan>),
     Transfer(Arc<RemoteCopy>),
     Review {
         authority: String,
@@ -282,18 +310,20 @@ impl Work {
                     && op.request.sources.len() <= 4096
                     && op.request.archive.is_none()
                     && op.request.source_ids.is_some()
-                    && matches!(
-                        op.request.kind,
-                        OperationKind::Copy
-                            | OperationKind::PasteCopy
-                            | OperationKind::PackArchive(_)
-                    ) =>
+                    && ((op.request.kind == OperationKind::Move && op.options.resume)
+                        || matches!(
+                            op.request.kind,
+                            OperationKind::Copy
+                                | OperationKind::PasteCopy
+                                | OperationKind::PackArchive(_)
+                        )) =>
             {
                 let Some(volume::Expected::Listed(id)) = op.expected.as_ref() else {
                     return None;
                 };
-                Some(Retry::Local(op.request.clone(), *id))
+                Some(Retry::Local(op.request.clone(), *id, op.options.clone()))
             }
+            Self::Relay(_, _, r) if r.sources.len() <= 4096 => Some(Retry::Relay(r.clone())),
             Self::Transfer(_, r) if r.sources.len() <= 4096 => Some(Retry::Transfer(r.clone())),
             Self::Sync {
                 plan, authority, ..
@@ -319,6 +349,7 @@ pub(crate) struct Active {
     pub summary: Summary,
     // Keep the session alive only for the active job, never in history.
     remote: Option<(Sftp, PathBuf)>,
+    peer: Option<(Sftp, String, PathBuf)>,
     retry: Option<Retry>,
     started: Instant,
     held: Duration,
@@ -373,6 +404,9 @@ impl Manager {
                 .work
                 .remote()
                 .map(|(client, path)| (client.clone(), path.to_owned())),
+            peer: pending.work.peer().map(|(client, authority, path)| {
+                (client.clone(), authority.to_owned(), path.to_owned())
+            }),
             retry: pending.work.retry(),
             started: Instant::now(),
             held: Duration::ZERO,
@@ -407,18 +441,26 @@ impl Manager {
     }
 
     pub fn session_busy(&self, client: &Sftp) -> bool {
-        self.active
-            .as_ref()
-            .and_then(|job| job.remote.as_ref())
-            .is_some_and(|(active, _)| active.same_session(client))
+        self.active.as_ref().is_some_and(|job| {
+            job.remote
+                .as_ref()
+                .is_some_and(|(active, _)| active.same_session(client))
+                || job
+                    .peer
+                    .as_ref()
+                    .is_some_and(|(active, _, _)| active.same_session(client))
+        })
     }
 
     pub fn write_conflict(&self, authority: &str, directory: &Path) -> bool {
+        let overlaps = |root: &Path| directory.starts_with(root) || root.starts_with(directory);
         self.active.as_ref().is_some_and(|job| {
-            job.summary.server.as_deref() == Some(authority)
-                && job.remote.as_ref().is_some_and(|(_, root)| {
-                    directory.starts_with(root) || root.starts_with(directory)
-                })
+            (job.summary.server.as_deref() == Some(authority)
+                && job.remote.as_ref().is_some_and(|(_, root)| overlaps(root)))
+                || job
+                    .peer
+                    .as_ref()
+                    .is_some_and(|(_, host, root)| host == authority && overlaps(root))
         })
     }
 
@@ -445,8 +487,12 @@ impl crate::app::Rove {
         if self.transfers.session_busy(&client)
             || self.operation_queue.iter().any(|op| {
                 op.work
-                    .remote()
-                    .is_some_and(|(queued, _)| queued.same_session(&client))
+                    .peer()
+                    .is_some_and(|(queued, _, _)| queued.same_session(&client))
+                    || op
+                        .work
+                        .remote()
+                        .is_some_and(|(queued, _)| queued.same_session(&client))
             })
         {
             self.status = Some(tr::transfers::KEEP_CONNECTION.get().into());
@@ -465,6 +511,7 @@ mod tests {
     fn local(kind: OperationKind) -> Work {
         let path = PathBuf::from("/example/file");
         Work::Local(QueuedOperation {
+            options: Default::default(),
             request: OperationRequest {
                 source_ids: Some(Arc::new(HashMap::from([(path.clone(), (1, 2))]))),
                 kind,
@@ -488,6 +535,8 @@ mod tests {
         assert!(!manager.session_busy(&client));
         manager.finish(&OperationSnapshot::start_error());
         let copy = Arc::new(RemoteCopy {
+            options: Default::default(),
+            login: Default::default(),
             authority: "host".into(),
             upload: true,
             sources: vec!["/src/file".into()],
@@ -538,6 +587,39 @@ mod tests {
         }
         assert_eq!(manager.recent.len(), HISTORY_LIMIT);
         assert_eq!(manager.recent.back().unwrap().summary.id, 4);
+    }
+
+    #[test]
+    fn history_preserves_masks_but_never_repeats_a_partially_published_move() {
+        for kind in [OperationKind::Copy, OperationKind::Move] {
+            for (published, undo) in [(0, false), (0, true), (1, false)] {
+                let mut manager = Manager::default();
+                let Work::Local(mut op) = local(kind) else {
+                    unreachable!()
+                };
+                op.options =
+                    crate::transfer_options::Options::new("*.rs", "target/", true, true).unwrap();
+                let pending = manager.add(Work::Local(op));
+                manager.begin(pending);
+                let mut snapshot = OperationSnapshot::start_error();
+                snapshot.cancelled = true;
+                snapshot.published_items = published;
+                snapshot.can_undo = undo;
+                manager.finish(&snapshot);
+                let retry = manager.recent.front().unwrap().retry.as_ref();
+                if published > 0 || undo {
+                    assert!(retry.is_none());
+                } else {
+                    let Some(Retry::Local(request, id, options)) = retry else {
+                        panic!("missing retry")
+                    };
+                    assert_eq!(*id, (2, 3));
+                    assert_eq!(request.kind, kind);
+                    assert_eq!(options.patterns(), ("*.rs", "target/"));
+                    assert!(options.resume && options.skip_identical);
+                }
+            }
+        }
     }
 
     #[test]

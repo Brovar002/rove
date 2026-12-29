@@ -42,6 +42,19 @@ impl Rove {
         // completed_bytes measures progress through the plan. It includes
         // skipped files, so never report it as the number of bytes copied.
         let skipped = s.finished && s.skipped_items > 0 && !s.cancelled && s.errors.is_empty();
+        let remote_job = self
+            .transfers
+            .recent
+            .front()
+            .map(|job| job.summary.kind)
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    crate::transfers::Kind::Upload
+                        | crate::transfers::Kind::Download
+                        | crate::transfers::Kind::Relay
+                )
+            });
         let status = if s.finished && !s.errors.is_empty() {
             tr::transfers::FAILED.get().to_owned()
         } else if !s.finished && s.cancelled {
@@ -50,19 +63,11 @@ impl Rove {
             tr::transfers::PAUSED.get().to_owned()
         } else if s.pause == crate::operations::Pause::Requested {
             tr::transfers::PAUSING.get().to_owned()
-        } else if s.finished
-            && s.skipped_items > 0
-            && !s.cancelled
-            && s.errors.is_empty()
-            && self.transfers.recent.front().is_some_and(|job| {
-                matches!(
-                    job.summary.kind,
-                    crate::transfers::Kind::Upload | crate::transfers::Kind::Download
-                )
-            })
-        {
+        } else if skipped && let Some(kind) = remote_job {
+            // The skipped count includes nested entries. The progress total
+            // counts selected roots, so these numbers have no shared denominator.
             tr::remote::TransferSkipped {
-                title: &s.status(),
+                title: &kind.label(),
                 count: &s.skipped_items,
             }
             .render()
@@ -100,7 +105,7 @@ impl Rove {
             note.clone()
         } else if s.finished && s.total_items > 1 && s.skipped_items > 0 {
             if s.errors.is_empty() && !s.cancelled {
-                tr::workflow::completed(&s.completed_items.saturating_sub(s.skipped_items))
+                tr::workflow::completed(&s.published_items)
             } else {
                 String::new()
             }

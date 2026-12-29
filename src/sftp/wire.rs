@@ -176,8 +176,11 @@ pub(super) struct Wire {
     closed: bool,
     cleanup_until: Option<Instant>,
     supports_fsync: bool,
+    supports_copy_data: bool,
     #[cfg(test)]
     pub(super) lose_mutation_reply: bool,
+    #[cfg(test)]
+    pub(super) disconnect_after_data: bool,
     #[cfg(test)]
     reads: usize,
     #[cfg(test)]
@@ -204,8 +207,11 @@ impl Wire {
             closed: false,
             cleanup_until: None,
             supports_fsync: false,
+            supports_copy_data: false,
             #[cfg(test)]
             lose_mutation_reply: false,
+            #[cfg(test)]
+            disconnect_after_data: false,
             #[cfg(test)]
             reads: 0,
             #[cfg(test)]
@@ -225,9 +231,12 @@ impl Wire {
         }
         reply.take(5)?;
         while reply.pos < reply.bytes.len() {
-            let fsync = reply.string()? == b"fsync@openssh.com";
+            let name = reply.string()?;
+            let fsync = name == b"fsync@openssh.com";
+            let copy_data = name == b"copy-data";
             let version = reply.string()?;
             wire.supports_fsync |= fsync && version == b"1";
+            wire.supports_copy_data |= copy_data && version == b"1";
         }
         check(cancel)?;
         Ok(wire)
@@ -558,6 +567,41 @@ impl Wire {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn disable_copy_data(&mut self) {
+        self.supports_copy_data = false;
+    }
+
+    pub fn supports_copy_data(&self) -> bool {
+        self.supports_copy_data
+    }
+
+    // OpenSSH copy-data lets a fresh, exclusive output handle reuse a verified
+    // prefix without ever opening the old path for writing. Bound each request
+    // so cancellation remains responsive even on slower server volumes.
+    pub fn copy_prefix(
+        &mut self,
+        source: &[u8],
+        destination: &[u8],
+        size: u64,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let mut offset = 0u64;
+        while offset < size {
+            let count = (size - offset).min(8 * 1024 * 1024);
+            let mut message = Message::new(EXTENDED);
+            message.string(b"copy-data");
+            message.string(source);
+            message.0.extend_from_slice(&offset.to_be_bytes());
+            message.0.extend_from_slice(&count.to_be_bytes());
+            message.string(destination);
+            message.0.extend_from_slice(&offset.to_be_bytes());
+            self.request(message, STATUS, cancel)?;
+            offset += count;
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self, handle: &[u8]) -> io::Result<()> {
         let mut message = Message::new(CLOSE);
         message.string(handle);
@@ -718,6 +762,10 @@ impl Wire {
         if bytes.is_empty() || bytes.len() > CHUNK {
             return Err(malformed());
         }
+        #[cfg(test)]
+        if self.disconnect_after_data {
+            self.stop();
+        }
         Ok(bytes.to_vec())
     }
     pub fn write(
@@ -729,7 +777,12 @@ impl Wire {
     ) -> io::Result<()> {
         let mut message = Message::at(WRITE, handle, offset);
         message.string(bytes);
-        self.request(message, STATUS, cancel).map(|_| ())
+        self.request(message, STATUS, cancel)?;
+        #[cfg(test)]
+        if self.disconnect_after_data {
+            self.stop();
+        }
+        Ok(())
     }
 }
 

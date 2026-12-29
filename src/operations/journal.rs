@@ -164,6 +164,12 @@ impl Origin {
 }
 
 enum Action {
+    // Merged children have their own journal entries. Only remove the exact
+    // directory created by this command, and only once it is empty.
+    CreatedDirectory {
+        current: Origin,
+        id: volume::Id,
+    },
     Restore {
         item: Recycled,
         origin: Origin,
@@ -308,6 +314,7 @@ impl Action {
             trash::forget(&entry.path, (entry.expected.device, entry.expected.inode));
         };
         match self {
+            Self::CreatedDirectory { .. } => {}
             Self::Restore { item, .. } => forget(item),
             Self::Published {
                 disposition,
@@ -327,11 +334,17 @@ impl Action {
     fn subject(&self) -> &Path {
         match self {
             Self::Restore { origin, .. } => &origin.path,
-            Self::Published { current, .. } => &current.path,
+            Self::CreatedDirectory { current, .. } | Self::Published { current, .. } => {
+                &current.path
+            }
         }
     }
     fn check(&self, cancel: &AtomicBool) -> io::Result<()> {
         match self {
+            Self::CreatedDirectory { current, id } => {
+                current.check()?;
+                recovery::pinned_directory(&current.path, *id).map(drop)
+            }
             Self::Restore { item, origin } => {
                 origin.available()?;
                 item.check()
@@ -375,6 +388,16 @@ impl Action {
         cancel: &AtomicBool,
     ) -> io::Result<Option<(PathBuf, PathBuf)>> {
         match self {
+            Self::CreatedDirectory { current, .. } => {
+                self.check(cancel)?;
+                match fs::remove_dir(&current.path) {
+                    Ok(()) => {}
+                    // A concurrently created child must survive Undo.
+                    Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(e) => return Err(e),
+                }
+                Ok(None)
+            }
             Self::Restore { item, origin } => {
                 origin.available()?;
                 item.restore(&origin.path)?;
@@ -497,6 +520,12 @@ fn preserved(path: &Path) -> io::Error {
 }
 
 impl Shared {
+    pub(super) fn remember_directory(&self, path: &Path, id: volume::Id) {
+        let action = Origin::new(path)
+            .ok()
+            .map(|current| Action::CreatedDirectory { current, id });
+        self.lock().journal.push(action);
+    }
     pub(super) fn remember_trash(&self, source: &Source, path: Option<PathBuf>) {
         let action = (|| {
             Some(Action::Restore {

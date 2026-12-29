@@ -14,7 +14,7 @@ impl Dialog {
 
 impl RemoteTab {
     /// Returns true if the incoming listing belongs to the same location.
-    pub(super) fn install(
+    pub(crate) fn install(
         tab: &mut Tab,
         client: Sftp,
         authority: String,

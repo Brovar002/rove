@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Filter F5 copies and F6 local moves with include and exclude masks. Skip identical files by content and resume verified partial copies.
+- Copy between SFTP sessions through Rove. Recover an interrupted single-file upload or download with Resume, with one automatic reconnect attempt for key-based sessions.
+
 ## 0.2.0-alpha · 2026-12-23
 
 Rove now brings the same keyboard-driven, two-pane file manager to Apple Silicon Macs and 64-bit Linux desktops.

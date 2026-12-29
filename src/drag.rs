@@ -303,6 +303,12 @@ impl Rove {
                 self.operation_error = None;
                 self.operation_input
                     .update(cx, |input, cx| input.set_text(&text, cx));
+                self.transfer_controls = Some(crate::workflow_ui::controls::Controls::new(
+                    Default::default(),
+                    true,
+                    window,
+                    cx,
+                ));
                 self.operation_draft = Some(draft);
                 self.operation_input.read(cx).focus_handle.focus(window);
             }

@@ -22,43 +22,125 @@ impl OperationJob {
                 state.snapshot.status = tr::remote::MEASURING;
                 state.snapshot.current_path = copy.sources.first().cloned();
             }
-            client.transfer_with_verification(
-                &copy,
+            let mut attempted = false;
+            if client.can_reconnect() && !client.is_connected() {
+                shared.lock().snapshot.status = tr::transfer_controls::RECONNECTING;
+                client.reconnect(&copy.remote, &shared.cancelled)?;
+                attempted = true;
+            }
+            loop {
+                let result = client.transfer_with_verification(
+                    &copy,
+                    &shared.cancelled,
+                    &shared.did_pause,
+                    |done, total, skipped, completed| {
+                        {
+                            let mut state = shared.lock();
+                            let s = &mut state.snapshot;
+                            s.status = label;
+                            s.phase = OperationPhase::Running;
+                            s.completed_bytes = done;
+                            s.total_bytes = total;
+                            s.skipped_items = skipped;
+                            s.completed_items = completed;
+                            s.published_items = completed;
+                            if let Some(path) = copy.sources.get(completed)
+                                && s.current_path.as_ref() != Some(path)
+                            {
+                                s.current_path = Some(path.clone());
+                            }
+                        }
+                        if completed < copy.sources.len() {
+                            shared.checkpoint();
+                        }
+                    },
+                    |done, total| {
+                        {
+                            let mut state = shared.lock();
+                            let s = &mut state.snapshot;
+                            s.status = tr::transport_fixes::VERIFYING;
+                            s.completed_bytes = done;
+                            s.total_bytes = total;
+                        }
+                        shared.checkpoint();
+                    },
+                );
+                if result.is_ok() || !copy.has_partial() {
+                    return result;
+                }
+                // An unconfirmed rename must be inspected by the user. Never
+                // replay a batch, even if a later entry has a valid checkpoint.
+                let unconfirmed = result.as_ref().is_err_and(|e| {
+                    e.get_ref()
+                        .is_some_and(|e| e.is::<crate::sftp::Unconfirmed>())
+                });
+                if attempted
+                    || unconfirmed
+                    || copy.sources.len() != 1
+                    || shared.cancelled.load(Ordering::Acquire)
+                    || !client.can_reconnect()
+                    || client.is_connected()
+                    || shared.lock().snapshot.published_items != 0
+                {
+                    shared.lock().snapshot.detail =
+                        Some(tr::transfer_controls::PARTIAL.get().into());
+                    return result;
+                }
+                attempted = true;
+                shared.lock().snapshot.status = tr::transfer_controls::RECONNECTING;
+                if let Err(e) = client.reconnect(&copy.remote, &shared.cancelled) {
+                    shared.lock().snapshot.detail =
+                        Some(tr::transfer_controls::PARTIAL.get().into());
+                    return Err(e);
+                }
+                shared.checkpoint();
+                shared.check_cancelled()?;
+            }
+        })
+    }
+
+    pub(crate) fn relay(
+        from: Sftp,
+        to: Sftp,
+        plan: Arc<crate::sftp::relay::Plan>,
+    ) -> io::Result<Self> {
+        Self::spawn(plan.sources.len(), move |shared| {
+            shared.checkpoint();
+            shared.check_cancelled()?;
+            for (client, folder) in [(&from, &plan.source), (&to, &plan.target)] {
+                if !client.is_connected() {
+                    shared.lock().snapshot.status = tr::transfer_controls::RECONNECTING;
+                    client.reconnect(folder, &shared.cancelled)?;
+                }
+            }
+            shared.lock().snapshot.status = tr::remote::MEASURING;
+            plan.run(
+                &from,
+                &to,
                 &shared.cancelled,
                 &shared.did_pause,
-                |done, total, skipped, completed| {
+                |published, done, total, skipped, verifying| {
                     {
                         let mut state = shared.lock();
                         let s = &mut state.snapshot;
-                        s.status = label;
+                        s.status = if verifying {
+                            tr::transport_fixes::VERIFYING
+                        } else {
+                            tr::transfer_controls::RELAY
+                        };
                         s.phase = OperationPhase::Running;
                         s.completed_bytes = done;
                         s.total_bytes = total;
+                        s.completed_items = published;
+                        s.published_items = published;
                         s.skipped_items = skipped;
-                        s.completed_items = completed;
-                        s.published_items = completed;
-                        if let Some(path) = copy.sources.get(completed)
-                            && s.current_path.as_ref() != Some(path)
-                        {
-                            s.current_path = Some(path.clone());
-                        }
+                        s.current_path = Some(plan.source.clone());
                     }
-                    if completed < copy.sources.len() {
+                    if published < plan.sources.len() {
                         shared.checkpoint();
                     }
                 },
-                |done, total| {
-                    {
-                        let mut state = shared.lock();
-                        let s = &mut state.snapshot;
-                        s.status = tr::transport_fixes::VERIFYING;
-                        s.completed_bytes = done;
-                        s.total_bytes = total;
-                    }
-                    shared.checkpoint();
-                },
-            )?;
-            Ok(())
+            )
         })
     }
 
@@ -251,6 +333,8 @@ mod tests {
                 .1
                 .remove(0);
             let request = RemoteCopy {
+                options: Default::default(),
+                login: Default::default(),
                 authority: "test.invalid".into(),
                 upload: false,
                 local_id: crate::operations::volume::identity(&local).unwrap(),

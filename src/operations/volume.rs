@@ -73,6 +73,10 @@ impl Destination {
         self.id.0
     }
 
+    pub(super) fn pin(&self) -> io::Result<fs::File> {
+        recovery::pinned_directory(&self.path, self.id)
+    }
+
     pub(super) fn check(&self) -> io::Result<()> {
         let now = fingerprint(&self.path)?;
         if !now.is_directory() || self.id != (now.device, now.inode) {
@@ -281,7 +285,8 @@ mod tests {
             let dest = request.destination.clone();
             let shared = state();
             COPY_FAILURE.with(|fail| fail.set(Some((1, errno))));
-            let result = execute(request, None, &shared, &no_trash()).unwrap_err();
+            let result =
+                execute(request, None, &shared, &no_trash(), &Options::default()).unwrap_err();
             assert_eq!(storage_error(&result), Some(message.get()));
             assert!(describe(&result).contains(message.get()));
             assert_eq!(fs::read(dest.join("first")).unwrap(), b"first");
@@ -303,7 +308,16 @@ mod tests {
         fs::rename(&request.destination, root.path.join("detached")).unwrap();
         fs::create_dir(&request.destination).unwrap();
         for expected in [Expected::Listed(id), Expected::Pending(receiver)] {
-            assert!(execute(request.clone(), Some(expected), &state(), &no_trash()).is_err());
+            assert!(
+                execute(
+                    request.clone(),
+                    Some(expected),
+                    &state(),
+                    &no_trash(),
+                    &Options::default()
+                )
+                .is_err()
+            );
             assert_eq!(fs::read_dir(&request.destination).unwrap().count(), 0);
         }
     }

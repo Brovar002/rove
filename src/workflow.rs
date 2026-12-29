@@ -287,6 +287,9 @@ impl Rove {
                 input.select_name(destination.len() - format.suffix().len(), cx);
             }
         });
+        self.transfer_controls = (archive.is_none()
+            && matches!(kind, OperationKind::Copy | OperationKind::Move))
+        .then(|| crate::workflow_ui::controls::Controls::new(Default::default(), true, window, cx));
         self.operation_draft = Some(OperationDraft {
             parent: OperationDraft::parent_for(&sources),
             scroll: Default::default(),
@@ -407,7 +410,21 @@ impl Rove {
                 &self.home,
             )
         };
+        let options = match self
+            .transfer_controls
+            .as_mut()
+            .map(|controls| controls.read(window, cx))
+            .transpose()
+        {
+            Ok(options) => options.unwrap_or_default(),
+            Err(message) => {
+                self.operation_error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
         let pending = QueuedOperation {
+            options,
             expected: self.expected_destination(draft.kind, &destination, cx),
             request: OperationRequest {
                 kind: draft.kind,
@@ -419,6 +436,7 @@ impl Rove {
             cut: None,
         };
         self.operation_draft = None;
+        self.transfer_controls = None;
         self.operation_error = None;
         self.focus.focus(window);
         self.enqueue(Work::Local(pending), cx);
@@ -457,13 +475,23 @@ impl Rove {
                 roots
             }
             Work::Transfer(_, copy) if !copy.upload => vec![copy.local.clone()],
-            Work::Transfer(..) => Vec::new(),
+            Work::Transfer(..) | Work::Relay(..) => Vec::new(),
             Work::Sync { plan, .. } => vec![plan.local.clone()],
         };
         let job = match self.transfers.begin(pending) {
             Work::Local(QueuedOperation {
-                request, expected, ..
-            }) => OperationJob::start(request, expected),
+                request,
+                expected,
+                options,
+                ..
+            }) => {
+                if options.filtered() || options.skip_identical || options.resume {
+                    OperationJob::start_with_options(request, expected, options)
+                } else {
+                    OperationJob::start(request, expected)
+                }
+            }
+            Work::Relay(from, to, plan) => OperationJob::relay(from, to, plan),
             Work::Transfer(client, copy) => OperationJob::transfer(client, copy),
             Work::Sync { plan, selected, .. } => OperationJob::synchronize(plan, selected),
         };
@@ -641,6 +669,7 @@ impl Rove {
             return;
         }
         self.operation_draft = None;
+        self.transfer_controls = None;
         self.operation_error = None;
         self.focus.focus(window);
         cx.notify();

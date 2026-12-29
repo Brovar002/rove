@@ -70,6 +70,47 @@ for desktop in x11 wayland; do
     done
     test "$colors" -gt 75
     sleep .8
+    # Exercise the actual transfer dialog on both display backends. F5 and
+    # F6 share a mask, but only the latter may remove the selected source.
+    mkdir -p "$base/input/atlas/target"
+    printf 'source' >"$base/input/atlas/app.rs"
+    printf 'cache' >"$base/input/atlas/target/cache.rs"
+    printf 'notes' >"$base/input/atlas/notes.md"
+    sleep 1
+    for action in F5 F6; do
+        xdotool key --delay 100 Home Down "$action"
+        sleep .35
+        xdotool key alt+o
+        sleep .25
+        xdotool type --delay 35 '*.rs'
+        xdotool key Tab
+        sleep .2
+        xdotool type --delay 35 target
+        xdotool key --delay 120 alt+i alt+r Return
+        for _ in $(seq 1 60); do
+            if [ -f "$base/output/atlas/app.rs" ]; then break; fi
+            sleep .15
+        done
+        sleep .45
+        test "$(cat "$base/output/atlas/app.rs")" = source
+        test ! -e "$base/output/atlas/target"
+        test ! -e "$base/output/atlas/notes.md"
+        test "$(cat "$base/input/atlas/target/cache.rs")" = cache
+        test "$(cat "$base/input/atlas/notes.md")" = notes
+        if [ "$action" = F6 ]; then
+            test ! -e "$base/input/atlas/app.rs"
+        else
+            cmp "$base/input/atlas/app.rs" "$base/output/atlas/app.rs"
+        fi
+        xdotool key ctrl+z
+        for _ in $(seq 1 60); do [ -d "$base/output/atlas" ] || break; sleep .15; done
+        test ! -d "$base/output/atlas"
+        test "$(cat "$base/input/atlas/app.rs")" = source
+        sleep .45
+    done
+    echo "$desktop: filtered F5 and F6 with undo passed"
+    mv "$base/input/atlas" "$base/tested-atlas"
+    sleep .7
     xdotool key End
     sleep .2
     xdotool key ctrl+c

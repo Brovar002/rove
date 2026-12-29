@@ -8,7 +8,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 // OpenSSH installs its local protocol server under different libexec paths.
 // Use only the system locations, never an executable from a test directory.
-fn local_server() -> &'static Path {
+pub(super) fn local_server() -> &'static Path {
     #[cfg(target_os = "linux")]
     const SERVERS: &[&str] = &[
         "/usr/lib/openssh/sftp-server",     // Debian and Ubuntu
@@ -576,6 +576,8 @@ fn queued_upload(f: &Fixture, name: &str) -> crate::transfers::RemoteCopy {
     let file = local.join(name);
     let meta = fs::symlink_metadata(&file).unwrap();
     RemoteCopy {
+        options: Default::default(),
+        login: Default::default(),
         authority: "fixture.invalid".into(),
         upload: true,
         sources: vec![file],
@@ -801,6 +803,8 @@ fn queued_download_reports_both_verification_reads_and_can_cancel_before_publica
         let session = f.session();
         let entry = session.list(&remote, &GO).unwrap().1.remove(0);
         let copy = RemoteCopy {
+            options: Default::default(),
+            login: Default::default(),
             authority: "fixture.invalid".into(),
             upload: false,
             local_id: crate::operations::volume::identity(&local).unwrap(),

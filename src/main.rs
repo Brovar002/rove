@@ -42,6 +42,7 @@ mod shell;
 mod shortcuts;
 mod terminal;
 mod theme;
+mod transfer_options;
 mod transfers;
 mod ui;
 mod tr {
